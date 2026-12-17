@@ -6,7 +6,6 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 QUEUE = """
 query Monitor {
   jobQueue { id description status progress subTasks addTime }
-  configuration { general { parallelTasks } }
 }
 """
 LOGS = "query Activity { logs { time level message } }"
@@ -51,9 +50,43 @@ def cancel_jobs(ids):
     return f"mutation StopSelected({arguments}) {{ {fields} }}", variables
 
 
+SETTINGS = """
+query Settings {
+  configuration {
+    general {
+      parallelTasks calculateMD5 previewAudio previewSegments previewSegmentDuration
+      transcodeHardwareAcceleration writeImageThumbnails
+    }
+    defaults {
+      scan {
+        rescan scanGenerateCovers scanGeneratePreviews scanGenerateImagePreviews
+        scanGenerateSprites scanGeneratePhashes scanGenerateImagePhashes
+        scanGenerateThumbnails scanGenerateClipPreviews
+      }
+    }
+  }
+}
+"""
 CONFIGURE = """
-mutation Configure($count: Int!) {
-  configureGeneral(input: {parallelTasks: $count}) { parallelTasks }
+mutation Configure($general: ConfigGeneralInput!) {
+  configureGeneral(input: $general) { parallelTasks }
+}
+"""
+CONFIGURE_SCAN = """
+mutation ConfigureScan($scan: ScanMetadataInput!) {
+  configureDefaults(input: {scan: $scan}) { scan { rescan } }
+}
+"""
+PLUGINS = """
+query Plugins { plugins { id name version enabled description tasks { name } } }
+"""
+SET_PLUGIN = """
+mutation SetPlugin($enabled: BoolMap!) { setPluginsEnabled(enabledMap: $enabled) }
+"""
+RELOAD_PLUGINS = "mutation ReloadPlugins { reloadPlugins }"
+RUN_PLUGIN = """
+mutation RunPlugin($id: ID!, $task: String!) {
+  runPluginTask(plugin_id: $id, task_name: $task)
 }
 """
 

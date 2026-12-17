@@ -1,12 +1,12 @@
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 
 import pytest
 import qt_themes
-from PySide6.QtCore import QSettings, Qt
-from PySide6.QtWidgets import QInputDialog, QMessageBox
+from PySide6.QtCore import QPoint, QSettings, Qt
+from PySide6.QtWidgets import QMessageBox
 
 from stashremote import api, profiles
 from stashremote.app import Window
@@ -49,7 +49,6 @@ def server():
             if query == api.QUEUE:
                 data = {
                     "jobQueue": [job("8", "RUNNING"), job("9", "READY")],
-                    "configuration": {"general": {"parallelTasks": 0}},
                 }
             elif query in (api.SCAN_SETTINGS, api.LIBRARIES):
                 data = {
@@ -70,10 +69,52 @@ def server():
                 data = {
                     "logs": [{"time": TIME, "level": "Info", "message": "Scan started"}]
                 }
-            elif query == api.CONFIGURE:
+            elif query == api.SETTINGS:
                 data = {
-                    "configureGeneral": {"parallelTasks": body["variables"]["count"]}
+                    "configuration": {
+                        "general": {
+                            "parallelTasks": 0,
+                            "previewSegments": 12,
+                            "previewSegmentDuration": 0.75,
+                            "previewAudio": True,
+                            "calculateMD5": False,
+                            "writeImageThumbnails": True,
+                            "transcodeHardwareAcceleration": True,
+                        },
+                        "defaults": {"scan": DEFAULTS},
+                    }
                 }
+            elif query == api.CONFIGURE_SCAN:
+                data = {"configureDefaults": {"scan": {"rescan": True}}}
+            elif query == api.CONFIGURE:
+                data = {"configureGeneral": {"parallelTasks": 3}}
+            elif query == api.PLUGINS:
+                data = {
+                    "plugins": [
+                        {
+                            "id": "test",
+                            "name": "Demo",
+                            "version": "1",
+                            "description": "Demo plugin",
+                            "enabled": True,
+                            "tasks": [{"name": "Index"}],
+                        },
+                        {
+                            "id": "a",
+                            "name": "Another",
+                            "version": None,
+                            "description": None,
+                            "enabled": False,
+                            "tasks": None,
+                        },
+                    ]
+                }
+            elif query == api.SET_PLUGIN:
+                data = {"setPluginsEnabled": True}
+            elif query == api.RUN_PLUGIN:
+                data = {"runPluginTask": "13"}
+            elif query == api.RELOAD_PLUGINS:
+                data = {"reloadPlugins": True}
             elif query == api.STOP:
                 data = {"stopJob": True}
             elif query.startswith("mutation StopSelected"):
@@ -85,7 +126,7 @@ def server():
             self.end_headers()
             self.wfile.write(json.dumps({"data": data}).encode())
 
-    with HTTPServer(("127.0.0.1", 0), Handler) as http:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
         thread = Thread(target=http.serve_forever)
         thread.start()
         yield f"http://127.0.0.1:{http.server_port}", requests
@@ -99,7 +140,8 @@ def test_tasks(qtbot, settings, server, monkeypatch):
     window = Window(settings)
     qtbot.addWidget(window)
     qtbot.waitUntil(window.poll.isActive)
-    assert requests[0] == ("/graphql", None, api.QUEUE, {})
+    qtbot.waitUntil(window.generation.widget().isEnabled)
+    assert ("/graphql", None, api.QUEUE, {}) in requests
     assert window.queue.topLevelItem(0).text(3) == "12.5%"
     window.queue.setCurrentItem(window.queue.topLevelItem(1))
     assert window.stop.isEnabled()
@@ -115,16 +157,157 @@ def test_tasks(qtbot, settings, server, monkeypatch):
     window.add_task.menu().actions()[4].trigger()
     qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (api.TASKS["Generate previews"], {})
-    monkeypatch.setattr(QInputDialog, "getInt", lambda *args: (3, True))
-    window.parallel.trigger()
-    qtbot.waitUntil(window.poll.isActive)
-    assert requests[-2][2:] == (api.CONFIGURE, {"count": 3})
-    window.tabs.setCurrentIndex(1)
-    qtbot.waitUntil(window.poll.isActive)
-    assert window.logs.topLevelItem(0).text(2) == "Scan started"
     window.remove()
     assert not window.poll.isActive()
     assert not window.instances.count()
+
+
+def test_queue_columns(qtbot, settings, server):
+    url, _ = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.log_poll.isActive)
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.generation.widget().isEnabled)
+    window.poll.stop()
+    jobs = [job("10", "READY"), job("9", "RUNNING") | {"progress": 0.9}]
+    window.show_queue(jobs)
+    header = window.queue.header()
+    viewport = header.viewport()
+    button = Qt.MouseButton.LeftButton
+
+    def ids():
+        return [item.text(0) for item in window.rows()]
+
+    def center(column):
+        x = header.sectionViewportPosition(column) + header.sectionSize(column) // 2
+        return QPoint(x, viewport.height() // 2)
+
+    def drag(start, end):
+        qtbot.mousePress(viewport, button, pos=start)
+        qtbot.mouseMove(viewport, start + QPoint(20, 0))
+        qtbot.mouseMove(viewport, end)
+        qtbot.mouseRelease(viewport, button, pos=end)
+
+    assert ids() == ["9", "10"]
+    width = header.sectionSize(0)
+    edge = QPoint(width - 1, viewport.height() // 2)
+    drag(edge, edge + QPoint(30, 0))
+    assert header.sectionSize(0) == width + 30
+    drag(center(0), center(1) + QPoint(30, 0))
+    assert header.visualIndex(0) == 1
+    qtbot.mouseClick(viewport, button, pos=center(3))
+    assert ids() == ["10", "9"]
+    qtbot.mouseClick(viewport, button, pos=center(3))
+    assert ids() == ["9", "10"]
+    window.queue.topLevelItem(0).setSelected(True)
+    jobs[1]["progress"] = 0.05
+    window.show_queue(jobs)
+    assert ids() == ["10", "9"]
+    assert window.queue.selectedItems()[0].text(0) == "9"
+    assert header.visualIndex(0) == 1
+    assert header.sectionSize(0) == width + 30
+
+
+def test_management(qtbot, settings, server):
+    url, requests = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    qtbot.waitUntil(window.poll.isActive)
+    tabs = window.tabs
+    assert tabs.isMovable()
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Queue", "Plugins"]
+    tabs.tabBar().moveTab(1, 0)
+    general, defaults = window.settings_docks
+    for dock in window.settings_docks:
+        assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
+    qtbot.waitUntil(general.widget().isEnabled)
+    assert defaults.values() == DEFAULTS
+    general.hide()
+    general.toggleViewAction().trigger()
+    assert not general.isHidden()
+    parallel = general.numbers["parallelTasks"]
+    parallel.setValue(3)
+    defaults.flags["rescan"].click()
+    general.save.click()
+    qtbot.waitUntil(general.widget().isEnabled)
+    assert (api.CONFIGURE, {"general": {"parallelTasks": 3}}) in [
+        r[2:] for r in requests
+    ]
+    assert defaults.save.isEnabled()
+    assert defaults.flags["rescan"].isChecked()
+    parallel.setValue(4)
+    defaults.save.click()
+    qtbot.waitUntil(defaults.widget().isEnabled)
+    assert (api.CONFIGURE_SCAN, {"scan": DEFAULTS | {"rescan": True}}) in [
+        r[2:] for r in requests
+    ]
+    assert parallel.value() == 4
+    assert general.save.isEnabled()
+    general.reset.click()
+    assert not general.save.isEnabled()
+    qtbot.waitUntil(window.poll.isActive)
+    plugins = window.plugins
+    tabs.setCurrentWidget(plugins)
+    qtbot.waitUntil(plugins.isEnabled)
+    listing = plugins.listing
+    assert listing.headerItem().text(0) == "Enabled"
+    disabled, enabled = (listing.topLevelItem(i) for i in range(2))
+    assert disabled.checkState(0) == Qt.CheckState.Unchecked
+    assert enabled.checkState(0) == Qt.CheckState.Checked
+    combo = plugins.enabled_filter
+    assert combo.placeholderText() == "Filter by Enabled"
+    assert combo.currentIndex() == -1
+    assert not disabled.isHidden() and not enabled.isHidden()
+    combo.setCurrentText("Disabled")
+    assert not disabled.isHidden() and enabled.isHidden()
+    plugins.search.setText("Demo")
+    assert disabled.isHidden() and enabled.isHidden()
+    combo.setCurrentText("Enabled")
+    assert disabled.isHidden() and not enabled.isHidden()
+    combo.setCurrentText("All")
+    plugins.search.clear()
+    assert not disabled.isHidden() and not enabled.isHidden()
+    assert not any(r[2] == api.SET_PLUGIN for r in requests)
+    listing.setCurrentItem(enabled)
+    plugins.run.menu().actions()[0].trigger()
+    qtbot.waitUntil(plugins.isEnabled)
+    assert requests[-2][2:] == (api.RUN_PLUGIN, {"id": "test", "task": "Index"})
+    listing.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
+    qtbot.waitUntil(plugins.isEnabled)
+    assert requests[-2][2:] == (api.SET_PLUGIN, {"enabled": {"a": True}})
+    listing.topLevelItem(1).setCheckState(0, Qt.CheckState.Unchecked)
+    qtbot.waitUntil(plugins.isEnabled)
+    assert requests[-2][2:] == (api.SET_PLUGIN, {"enabled": {"test": False}})
+
+
+def test_activity_dock(qtbot, settings, server):
+    url, requests = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    dock = window.activity
+    assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.BottomDockWidgetArea
+    assert dock.widget() is window.logs
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.log_poll.isActive)
+    assert window.queue.isVisible() and window.logs.isVisible()
+    assert window.logs.topLevelItem(0).text(2) == "Scan started"
+    dock.close()
+    assert not window.log_poll.isActive()
+    window.refresh_button.click()
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.generation.widget().isEnabled)
+    assert [r[2] for r in requests].count(api.LOGS) == 1
+    dock.toggleViewAction().trigger()
+    qtbot.waitUntil(window.log_poll.isActive)
+    assert [r[2] for r in requests].count(api.LOGS) == 2
 
 
 def test_queue_selection(qtbot, settings, server, monkeypatch):
@@ -133,8 +316,10 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
     window = Window(settings)
     qtbot.addWidget(window)
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.activity.hide()
     window.show()
     qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.generation.widget().isEnabled)
     window.poll.stop()
     jobs = [
         job("8", "RUNNING"),
@@ -155,9 +340,9 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
         pos = queue.visualItemRect(queue.topLevelItem(row)).center()
         qtbot.mouseClick(queue.viewport(), Qt.MouseButton.LeftButton, modifier, pos=pos)
 
-    assert window.stop.text() == "Cancel selected tasks (0)"
+    assert window.stop.text() == "Cancel Selected Tasks (0)"
     click(0)
-    assert window.stop.text() == "Cancel selected task"
+    assert window.stop.text() == "Cancel Selected Task"
     window.show_queue(jobs)
     click(2, Qt.KeyboardModifier.ShiftModifier)
     assert selected() == {"8", "9", "10"}
@@ -175,21 +360,28 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
     assert not window.stop.isEnabled()
     window.select_all.click()
     assert len(selected()) == 6
-    assert window.stop.text() == "Cancel selected tasks (2)"
+    assert window.stop.text() == "Cancel Selected Tasks (2)"
     monkeypatch.setattr(
         QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
     )
     window.stop.click()
-    assert len(requests) == 1
+    assert sorted(r[2] for r in requests) == sorted([api.QUEUE, api.SETTINGS])
+    window.select_done.click()
+    window.cancel_all.click()
+    assert selected() == {"8", "10", "11", "12", "13", "14"}
+    assert sorted(r[2] for r in requests) == sorted([api.QUEUE, api.SETTINGS])
+    window.select_done.click()
     monkeypatch.setattr(
         QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
     )
-    window.stop.click()
+    window.cancel_all.click()
     qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == api.cancel_jobs(["8", "10"])
     assert requests[-2][3] == {"id0": "8", "id1": "10"}
     assert window.task_type.currentText() == "Scan library"
     assert selected() == {"8"}
+    window.show_queue(jobs[3:])
+    assert not window.cancel_all.isEnabled()
 
 
 def test_instances(qtbot, settings, server, monkeypatch):
@@ -213,6 +405,7 @@ def test_instances(qtbot, settings, server, monkeypatch):
     assert requests[0][:2] == ("/second/graphql", "sample")
     window.instances.setCurrentIndex(0)
     qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.generation.widget().isEnabled)
     assert requests[-1][:2] == ("/graphql", None)
     assert settings.value("current") == "a"
 
@@ -243,6 +436,7 @@ def task_window(qtbot, settings, server, monkeypatch):
     window = Window(settings)
     qtbot.addWidget(window)
     qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.generation.widget().isEnabled)
     window.poll.stop()
 
     def open_dialog(index):
@@ -335,4 +529,6 @@ def test_dismiss_scan(task_window):
     _, requests, open_dialog = task_window
     dialog = open_dialog(0)
     dialog.reject()
-    assert [r[2] for r in requests] == [api.QUEUE, api.SCAN_SETTINGS]
+    assert sorted(r[2] for r in requests) == sorted(
+        [api.QUEUE, api.SETTINGS, api.SCAN_SETTINGS]
+    )

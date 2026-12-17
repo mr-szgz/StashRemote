@@ -33,6 +33,12 @@ for operation in [
     api.STOP,
     api.cancel_jobs(["1", "2"])[0],
     api.CONFIGURE,
+    api.CONFIGURE_SCAN,
+    api.SETTINGS,
+    api.PLUGINS,
+    api.SET_PLUGIN,
+    api.RELOAD_PLUGINS,
+    api.RUN_PLUGIN,
 ]:
     assert not validate(schema, parse(operation)), validate(schema, parse(operation))
 print("Jobs", len(execute(api.QUEUE)["jobQueue"]))
