@@ -18,11 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added a Plugins tab with search, status filtering, enable checkboxes, plugin reload, and task submission.
 - Added separate Scan & Generation and Scan Defaults docks with independent Save and Revert controls.
 - Added sortable, resizable, and movable queue columns and a Cancel All action for visible tasks.
+- Added a cross-platform Python installer and Windows x64 Setup with a private Python runtime.
+- Added GitHub update checks, downloads, SHA-256 verification, and installation from the Help menu.
+- Added a build script and project skills for building installers and publishing releases.
 
 ### Changed
 
 - Moved Activity into a bottom dock that refreshes independently of the queue.
 - Made the Queue and Plugins tabs draggable.
+- Moved theme selection to View > Theme and added an Apply button.
 
 ### Removed
 

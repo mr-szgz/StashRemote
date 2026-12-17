@@ -1,6 +1,25 @@
 # StashRemote
 
-A PySide6 desktop client for the Stash GraphQL API. Run these commands from the project directory.
+A PySide6 desktop client for the Stash GraphQL API.
+
+## Install
+
+Both installers need internet access. On Windows x64, run `StashRemote-Windows-x64-Setup-0.1.0.exe`. Setup downloads a private Python 3.12.10 runtime, installs the locked packages from PyPI, and adds a Start menu shortcut. The desktop shortcut is optional. Uninstalling preserves preferences and credentials.
+
+On Windows, macOS or Linux with Python 3.12 and venv support, use the Python installer. Keep the downloaded file for launching the app. On systems where the interpreter is named `python3`, use that command.
+
+```sh
+python StashRemote-Setup-0.1.0.pyz
+python StashRemote-Setup-0.1.0.pyz --run
+```
+
+The virtual environment lives under the platform's StashRemote user data directory in `venv`. On Windows, use one installer type at a time because they share this environment.
+
+Use **Help > Check for updates** to check stable GitHub releases. **Download update** verifies the matching SHA-256 file. **Quit and install** starts Windows Setup after the application exits, or runs the Python installer on macOS and Linux. Reopen StashRemote after installation.
+
+## Run from source
+
+Run these commands from the project directory.
 
 ```powershell
 mise run setup
@@ -16,11 +35,13 @@ Use **Instance > Add** to save a server's base URL and optional API key. Choose 
 - **Activity** opens below the queue. Drag its title bar to move or float the dock. Reopen it from **View > Activity**. Closing the dock pauses log requests.
 - **Scan & Generation** and **Scan Defaults** open as separate docks on the right. The first controls parallel tasks, previews, video checksums, hardware acceleration and thumbnail storage. The second sets the defaults for new scans. Each dock has its own **Save** and **Revert** controls. Reopen closed docks from **View**. Switching instances discards unsaved changes.
 - **Plugins** lists loaded plugins. Filter by name or ID, enable or disable a plugin, queue a named task, or reload plugins on the server.
-- **Theme** starts with Stash Brown. The palette uses the brown from the [Stash icon](https://github.com/stashapp/stash/blob/v0.32.1/ui/v2.5/public/stash_icon.svg). System and the bundled qt-themes presets are also available.
+- **View > Theme** starts with Stash Brown. The palette uses the brown from the [Stash icon](https://github.com/stashapp/stash/blob/v0.32.1/ui/v2.5/public/stash_icon.svg). System and the bundled qt-themes presets are also available.
 
 On Windows, settings live in `%LOCALAPPDATA%\StashRemote\settings.ini`. Keys use Windows Credential Manager through keyring. Editing the URL clears the key field. Use HTTPS for keyed connections.
 
 ## Development
+
+Run `mise run build` to create the Python installer and SHA-256 file in `dist/installer`. Windows builds also compile Setup with the per-user Inno Setup 6 compiler. See [Build This](.agents/skills/build-this/SKILL.md) and [Release This](.agents/skills/release-this/SKILL.md).
 
 Run `mise run check` for linting, formatting and local tests. Tests use temporary settings and a loopback HTTP server. For an unkeyed Stash instance, `mise exec -- uv run python scripts/check_server.py http://localhost:9999` checks all operations against the live schema and reads queue and log counts. It sends no mutations.
 

@@ -4,6 +4,7 @@ python = "3.12"
 uv = "latest"
 
 [tasks]
+build = "uv run --locked python packaging/build.py"
 setup = "uv sync --locked"
 start = "uv run python -m stashremote"
 test = "uv run pytest -q"

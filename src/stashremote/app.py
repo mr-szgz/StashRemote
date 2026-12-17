@@ -5,11 +5,13 @@ from datetime import datetime
 import keyring
 import qt_themes
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QActionGroup, QColor
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDockWidget,
     QHBoxLayout,
     QHeaderView,
@@ -28,6 +30,7 @@ from . import api
 from .management import GenerationDock, Plugins, ScanDefaultsDock
 from .profiles import APP, credentials, edit_instance, preferences
 from .tasks import TaskDialog
+from .updates import UpdateDialog
 
 
 def table(labels):
@@ -164,18 +167,20 @@ class Window(QMainWindow):
             Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea
         )
         view = self.menuBar().addMenu("&View")
+        view.addAction("&Theme…", self.show_theme)
         view.addAction(self.activity.toggleViewAction())
         for dock in self.settings_docks:
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
             view.addAction(dock.toggleViewAction())
         self.resizeDocks([self.generation], [340], Qt.Orientation.Horizontal)
+        self.menuBar().addMenu("&Help").addAction(
+            "Check for &updates…", self.show_updates
+        )
         self.activity.visibilityChanged.connect(self.refresh_logs)
         self.load_instances()
 
     def add_themes(self):
         self.native = QApplication.style().objectName()
-        menu = self.menuBar().addMenu("&Theme")
-        group = QActionGroup(menu)
         bundled = qt_themes.get_themes()
         # Brown from Stash's ui/v2.5/public/stash_icon.svg.
         brown = QColor("#a08069")
@@ -194,17 +199,37 @@ class Window(QMainWindow):
             **bundled,
         }
         current = self.settings.value("theme", "stash_brown")
-        for name in ["", *self.themes]:
-            action = menu.addAction(
-                name.replace("_", " ").title() if name else "System"
-            )
-            group.addAction(action)
-            action.setData(name)
-            action.setCheckable(True)
-            action.setChecked(name == current)
-        group.triggered.connect(lambda action: self.apply_theme(action.data()))
         if current:
             self.apply_theme(current)
+
+    def show_theme(self):
+        dialog = QDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("Theme")
+        layout = QVBoxLayout(dialog)
+        choices = QComboBox()
+        choices.addItem("System", "")
+        for name in sorted(self.themes):
+            choices.addItem(name.replace("_", " ").title(), name)
+        choices.setCurrentIndex(
+            choices.findData(self.settings.value("theme", "stash_brown"))
+        )
+        layout.addWidget(choices)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Apply
+            | QDialogButtonBox.StandardButton.Close
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(
+            lambda: self.apply_theme(choices.currentData())
+        )
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.open()
+
+    def show_updates(self):
+        dialog = UpdateDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
 
     def apply_theme(self, name):
         if name:
@@ -212,6 +237,7 @@ class Window(QMainWindow):
         else:
             qt_themes.set_theme(None, style=self.native)
         self.settings.setValue("theme", name)
+        self.settings.sync()
 
     def load_instances(self):
         self.instances.blockSignals(True)
