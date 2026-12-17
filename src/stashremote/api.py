@@ -1,0 +1,75 @@
+import json
+
+from PySide6.QtCore import QUrl
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
+
+QUEUE = """
+query Monitor {
+  jobQueue { id description status progress subTasks addTime }
+  configuration { general { parallelTasks } }
+}
+"""
+LOGS = "query Activity { logs { time level message } }"
+SCAN = "mutation Scan($input: ScanMetadataInput!) { metadataScan(input: $input) }"
+CLEAN = "mutation Clean($input: CleanMetadataInput!) { metadataClean(input: $input) }"
+CLEAN_GENERATED = """
+mutation CleanGenerated($input: CleanGeneratedInput!) {
+  metadataCleanGenerated(input: $input)
+}
+"""
+LIBRARIES = "query Libraries { configuration { general { stashes { path } } } }"
+SCAN_SETTINGS = """
+query ScanSettings {
+  configuration {
+    general { stashes { path } }
+    defaults {
+      scan {
+        rescan scanGenerateCovers scanGeneratePreviews scanGenerateImagePreviews
+        scanGenerateSprites scanGeneratePhashes scanGenerateImagePhashes
+        scanGenerateThumbnails scanGenerateClipPreviews
+      }
+    }
+  }
+}
+"""
+DIRECTORY = "query Folders($path: String!) { directory(path: $path) { directories } }"
+TASKS = {
+    "Generate previews": "mutation Previews { metadataGenerate(input: {previews: true}) }",
+    "Generate sprites": "mutation Sprites { metadataGenerate(input: {sprites: true}) }",
+    "Generate covers": "mutation Covers { metadataGenerate(input: {covers: true}) }",
+    "Optimize database": "mutation Optimize { optimiseDatabase }",
+}
+STOP = "mutation Stop($id: ID!) { stopJob(job_id: $id) }"
+
+
+def cancel_jobs(ids):
+    if len(ids) == 1:
+        return STOP, {"id": ids[0]}
+    variables = {f"id{i}": uid for i, uid in enumerate(ids)}
+    arguments = ", ".join(f"${name}: ID!" for name in variables)
+    fields = " ".join(f"{name}: stopJob(job_id: ${name})" for name in variables)
+    return f"mutation StopSelected({arguments}) {{ {fields} }}", variables
+
+
+CONFIGURE = """
+mutation Configure($count: Int!) {
+  configureGeneral(input: {parallelTasks: $count}) { parallelTasks }
+}
+"""
+
+
+class Stash:
+    def __init__(self, parent):
+        self.network = QNetworkAccessManager(parent)
+        self.network.setAutoDeleteReplies(True)
+
+    def send(self, url, key, query, variables, receive):
+        request = QNetworkRequest(QUrl(url.rstrip("/") + "/graphql"))
+        request.setRawHeader(b"Content-Type", b"application/json")
+        if key:
+            request.setRawHeader(b"ApiKey", key.encode())
+        body = json.dumps({"query": query, "variables": variables}).encode()
+        reply = self.network.post(request, body)
+        reply.finished.connect(
+            lambda: receive(json.loads(bytes(reply.readAll()))["data"])
+        )
