@@ -287,6 +287,14 @@ class Window(QMainWindow):
         )
         view = self.menuBar().addMenu("&View")
         view.addAction("&Theme…", self.show_theme)
+        self.minimize_to_tray_action = view.addAction("&Minimize to Tray")
+        self.minimize_to_tray_action.setCheckable(True)
+        self.minimize_to_tray_action.setChecked(
+            settings.value("minimizeToTray", True, type=bool)
+        )
+        self.minimize_to_tray_action.toggled.connect(
+            lambda checked: settings.setValue("minimizeToTray", checked)
+        )
         view.addAction(self.activity.toggleViewAction())
         for dock in (
             self.task_details,
@@ -332,7 +340,8 @@ class Window(QMainWindow):
 
     def minimize_to_tray(self):
         if (
-            self.isVisible()
+            self.minimize_to_tray_action.isChecked()
+            and self.isVisible()
             and self.isMinimized()
             and QSystemTrayIcon.isSystemTrayAvailable()
         ):

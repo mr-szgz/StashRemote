@@ -298,6 +298,33 @@ def test_minimize_to_tray(qtbot, settings, monkeypatch):
     assert window.tray.hide.call_count == 3
 
 
+def test_minimize_to_tray_preference(qtbot, settings, monkeypatch):
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    window = Window(settings)
+    qtbot.addWidget(window)
+    assert window.minimize_to_tray_action.isChecked()
+    window.minimize_to_tray_action.trigger()
+    window.close()
+
+    reopened = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+    qtbot.addWidget(reopened)
+    assert not reopened.minimize_to_tray_action.isChecked()
+    monkeypatch.setattr(reopened.tray, "show", Mock())
+    reopened.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    reopened.show()
+    reopened.showMinimized()
+    QApplication.sendPostedEvents(reopened, QEvent.Type.MetaCall)
+    assert reopened.isVisible() and reopened.isMinimized()
+    reopened.tray.show.assert_not_called()
+
+    reopened.showNormal()
+    reopened.minimize_to_tray_action.trigger()
+    reopened.showMinimized()
+    QApplication.sendPostedEvents(reopened, QEvent.Type.MetaCall)
+    reopened.tray.show.assert_called_once()
+    assert reopened.isHidden()
+
+
 def test_close_before_tray_minimize(qtbot, settings, monkeypatch):
     monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
     window = Window(settings)
