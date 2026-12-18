@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-18
+
+### Fixed
+
+- Fixed **Paths** going blank and Stash logging GraphQL errors when folders lack modification dates. The tree stays visible while dates load and shows a message when no paths match.
+
 ## [0.12.0] - 2026-12-18
 
 ### Added
