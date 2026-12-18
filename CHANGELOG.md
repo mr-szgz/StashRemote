@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-18
+
 ### Added
 
 - Added **File > Application Settings** with separate system notifications and optional sound for task starts and completions. Notifications work on any tab and while minimized to the tray.
