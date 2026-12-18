@@ -51,12 +51,16 @@ parser.add_argument(
     "--venv", type=Path, default=user_data_path("StashRemote", appauthor=False) / "venv"
 )
 parser.add_argument("--run", action="store_true")
+parser.add_argument("--no-profile", action="store_true")
 args = parser.parse_args()
 python = args.venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 if args.run:
     launcher = python.with_name("pythonw.exe") if os.name == "nt" else python
+    command = [launcher, "-I", "-m", "stashremote"]
+    if args.no_profile:
+        command.append("--no-profile")
     subprocess.run(
-        [launcher, "-I", "-m", "stashremote"],
+        command,
         check=True,
         env={**os.environ, "STASHREMOTE_LAUNCHER_PID": str(os.getpid())},
     )

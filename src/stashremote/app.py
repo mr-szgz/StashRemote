@@ -804,7 +804,7 @@ def main():
     app = QApplication(sys.argv)
     icon = distribution("stashremote").locate_file("stashremote/stashremote.ico")
     app.setWindowIcon(QIcon(str(icon)))
-    window = Window(preferences())
+    window = Window(preferences(no_profile="--no-profile" in sys.argv[1:]))
     window.show()
     if not window.instances.count():
         window.edit(None)

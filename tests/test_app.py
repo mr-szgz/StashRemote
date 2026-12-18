@@ -52,6 +52,34 @@ def settings(tmp_path):
     return QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
 
 
+def test_no_profile(qtbot, monkeypatch, tmp_path):
+    monkeypatch.setattr(profiles, "user_config_path", lambda *a, **kw: tmp_path)
+    vault = Mock()
+    monkeypatch.setattr(profiles, "keyring", vault)
+    saved = profiles.preferences()
+    saved.setValue("theme", "modern_dark")
+    saved.sync()
+    original = (tmp_path / "settings.ini").read_bytes()
+
+    session = profiles.preferences(no_profile=True)
+    window = Window(session)
+    qtbot.addWidget(window)
+    assert session.value("theme") == "stash_brown"
+    assert window.instances.count() == 0
+    window.tabs.setCurrentIndex(2)
+    window.close()
+    profiles.save_instance(session, "demo", "http://localhost", "secret")
+    assert profiles.credentials(session, "demo") == "secret"
+    session.beginGroup("instances")
+    assert session.childGroups() == ["demo"]
+    session.endGroup()
+    session.remove("instances/demo")
+    assert not session.contains("instances/demo/url")
+    assert not vault.mock_calls
+    assert not profiles.preferences(no_profile=True).contains("layout/currentTab")
+    assert (tmp_path / "settings.ini").read_bytes() == original
+
+
 @pytest.fixture
 def server():
     requests = []
