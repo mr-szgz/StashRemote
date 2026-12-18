@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-18
+
+### Fixed
+
+- Fixed duplicate tray icons when opening StashRemote more than once. Reopening the app now restores the existing window.
+
 ## [0.16.0] - 2026-12-18
 
 ### Changed
