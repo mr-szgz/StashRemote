@@ -9,7 +9,7 @@ import pytest
 import qt_themes
 from PySide6.QtCore import QPoint, QSettings, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QTreeWidget
+from PySide6.QtWidgets import QApplication, QMessageBox, QTreeWidget
 
 from stashremote import api, profiles
 from stashremote.app import Window
@@ -661,10 +661,11 @@ def test_instance_task_drafts(qtbot, task_window):
         assert [r[3] for r in requests if r[2] == query] == [{}]
 
 
-def test_server_jobs(qtbot, task_window, monkeypatch):
+def test_server_jobs(qtbot, task_window):
     window, requests, open_dialog = task_window
     tasks = window.tasks
     dialog = open_dialog(1)
+    dialog.checks["removeMissing"].click()
     dialog.checks["ignoreZipFileContents"].click()
     dialog.scope.setCurrentIndex(1)
     dialog.check_path("/media")
@@ -675,12 +676,22 @@ def test_server_jobs(qtbot, task_window, monkeypatch):
     assert not tasks.show_server.isChecked()
     window.switch()
     qtbot.waitUntil(window.poll.isActive)
-    menus = []
-    monkeypatch.setattr(QMenu, "popup", lambda menu, pos: menus.append(menu))
     item = next(row for row in window.rows() if row.text(0) == "11")
-    window.queue_menu(window.queue.visualItemRect(item).center())
-    view = menus[-1].actions()[0]
-    assert view.isEnabled()
+    window.queue.setCurrentItem(item)
+    properties = window.task_details.properties
+
+    def settings_rows():
+        return {
+            properties.topLevelItem(i).text(0): properties.topLevelItem(i).text(1)
+            for i in range(properties.topLevelItemCount())
+        }
+
+    expected = {
+        "Path": "/media",
+        "Remove library entries for missing files": "No",
+        "Ignore ZIP file contents": "Yes",
+    }
+    assert expected.items() <= settings_rows().items()
 
     def check_details():
         shown = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
@@ -690,21 +701,17 @@ def test_server_jobs(qtbot, task_window, monkeypatch):
             details.topLevelItem(i).text(0): details.topLevelItem(i).text(1)
             for i in range(details.topLevelItemCount())
         }
-        assert rows == {
-            "Job ID": "11",
-            "Path": "/media",
-            "Dry run": "Yes",
-            "Ignore ZIP file contents": "Yes",
-        }
+        assert rows == {"Job ID": "11", **expected}
         shown.reject()
 
-    view.trigger()
-    check_details()
-    window.show_queue([job("11", "READY") | {"addTime": "2026-12-18T10:00:00Z"}])
-    window.queue_menu(
-        window.queue.visualItemRect(window.queue.topLevelItem(0)).center()
+    window.show_queue(
+        [
+            row.job | {"addTime": "2026-12-18T10:00:00Z"} if row is item else row.job
+            for row in window.rows()
+        ]
     )
-    assert not menus[-1].actions()[0].isEnabled()
+    assert settings_rows()["ID"] == "11"
+    assert expected.keys().isdisjoint(settings_rows())
     window.tabs.setCurrentWidget(tasks)
     tasks.show_server.click()
     assert tasks.drafts.topLevelItemCount() == 1
@@ -768,7 +775,7 @@ def test_cleanup_draft(task_window, monkeypatch):
     window, requests, open_dialog = task_window
     dialog = open_dialog(2)
     dialog.checks["sprites"].click()
-    dialog.checks["dryRun"].click()
+    assert not dialog.checks["dryRun"].isChecked()
     confirmations = []
 
     def decline(*args):
@@ -915,9 +922,11 @@ def test_clean_options(qtbot, task_window, monkeypatch):
     window, requests, open_dialog = task_window
     dialog = open_dialog(1)
     assert task_options(dialog.snapshot()) == {
-        "dryRun": True,
+        "dryRun": False,
         "ignoreZipFileContents": False,
     }
+    assert dialog.checks["removeMissing"].isChecked()
+    dialog.checks["removeMissing"].click()
     dialog.scope.setCurrentIndex(1)
     assert not dialog.submit.isEnabled()
     dialog.tree.topLevelItem(1).setCheckState(0, Qt.CheckState.Checked)
@@ -932,28 +941,29 @@ def test_clean_options(qtbot, task_window, monkeypatch):
     queued = requests[-2][3]["input"]
     dialog = open_dialog(1)
     assert task_options(dialog.snapshot()) == queued
-    dialog.reject()
-    for index in (1, 2):
-        dialog = open_dialog(index)
-        if index == 2:
-            assert not dialog.submit.isEnabled()
-            for field in GENERATED_OPTIONS:
-                dialog.checks[field].click()
-        assert dialog.checks["dryRun"].isChecked()
-        dialog.checks["dryRun"].click()
-        dialog.submit.click()
-        before = len(requests)
-        monkeypatch.setattr(
-            QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
-        )
-        window.tasks.queue_button.click()
-        assert window.tasks.queue_button.isEnabled()
-        assert len(requests) == before
-        monkeypatch.setattr(
-            QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
-        )
-        window.tasks.queue_button.click()
-        qtbot.waitUntil(window.poll.isActive)
+    assert not dialog.checks["removeMissing"].isChecked()
+    dialog.checks["removeMissing"].click()
+    dialog.submit.click()
+    confirmations = []
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args: confirmations.append(args)
+    )
+    window.tasks.queue_button.click()
+    assert not confirmations
+    qtbot.waitUntil(window.poll.isActive)
+    assert requests[-2][2:] == (api.CLEAN, {"input": {**queued, "dryRun": False}})
+
+    dialog = open_dialog(2)
+    assert not dialog.submit.isEnabled()
+    for field in GENERATED_OPTIONS:
+        dialog.checks[field].click()
+    assert not dialog.checks["dryRun"].isChecked()
+    dialog.submit.click()
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
+    )
+    window.tasks.queue_button.click()
+    qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (
         api.CLEAN_GENERATED,
         {"input": {**dict.fromkeys(GENERATED_OPTIONS, True), "dryRun": False}},
@@ -1024,7 +1034,7 @@ def test_remember_cleanup(task_window):
     dialog.checks["sprites"].click()
     dialog.submit.click()
     dialog = open_dialog(2)
-    assert not dialog.checks["dryRun"].isChecked()
+    assert dialog.checks["dryRun"].isChecked()
     assert dialog.checks["sprites"].isChecked()
     dialog.reject()
 

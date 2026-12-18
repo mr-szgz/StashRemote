@@ -76,6 +76,56 @@ def folder_summary(count, seconds):
     return f"({count:,} {items}, modified {age})"
 
 
+REMOVE_MISSING = "Remove library entries for missing files"
+
+
+def form_checks(task):
+    checks = task["checks"].copy()
+    if TASKS[task["title"]] == api.CLEAN:
+        checks["removeMissing"] = not checks.pop("dryRun")
+    return checks
+
+
+def task_properties(task):
+    labels = (
+        SCAN_OPTIONS
+        | GENERATED_OPTIONS
+        | {
+            "rescan": "Rescan unchanged files",
+            "dryRun": "Dry run",
+            "removeMissing": REMOVE_MISSING,
+            "ignoreZipFileContents": "Ignore ZIP file contents",
+        }
+    )
+    rows = []
+    if "paths" in task:
+        if task["paths"]:
+            rows.extend(("Path", path) for path in task["paths"])
+        else:
+            rows.append(("Paths", "All library paths"))
+    if "time" in task:
+        time = task["time"]
+        if time["mode"] == 1:
+            rows.append(
+                (
+                    "Modified since",
+                    QDateTime.fromMSecsSinceEpoch(time["since"]).toString(
+                        "yyyy-MM-dd HH:mm:ss"
+                    ),
+                )
+            )
+        elif time["mode"] == 2:
+            units = ("hours", "minutes", "days")[time["units"]]
+            rows.append(("Modified in the last", f"{time['duration']} {units}"))
+        else:
+            rows.append(("Modification time", "Any"))
+    rows.extend(
+        (labels[field], "Yes" if checked else "No")
+        for field, checked in form_checks(task).items()
+    )
+    return rows
+
+
 class Tasks(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -140,25 +190,18 @@ class Tasks(QWidget):
         title = draft["title"]
         operation = TASKS[title]
         if (
-            operation in (api.CLEAN, api.CLEAN_GENERATED)
+            operation == api.CLEAN_GENERATED
             and not draft["checks"]["dryRun"]
-        ):
-            text = (
-                "Delete orphaned generated files?"
-                if operation == api.CLEAN_GENERATED
-                else "Remove library entries for missing files?"
+            and QMessageBox.question(
+                self,
+                title,
+                "Delete orphaned generated files?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
-            if (
-                QMessageBox.question(
-                    self,
-                    title,
-                    text,
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
-                != QMessageBox.StandardButton.Yes
-            ):
-                return
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
         variables = {} if title in api.TASKS else {"input": task_options(draft)}
         self.host.mutate(operation, variables, draft_path=path)
 
@@ -327,13 +370,14 @@ class TaskDialog(QDialog):
                 self.body.addWidget(
                     self.checkbox("ignoreZipFileContents", "Ignore ZIP file contents")
                 )
+                remove = self.checkbox("removeMissing", REMOVE_MISSING)
+                remove.setChecked(True)
+                self.body.addWidget(remove)
             else:
                 self.add_group("Orphaned files", GENERATED_OPTIONS)
                 for check in self.checks.values():
                     check.toggled.connect(self.update_submit)
-            dry = self.checkbox("dryRun", "Dry run")
-            dry.setChecked(True)
-            self.body.addWidget(dry)
+                self.body.addWidget(self.checkbox("dryRun", "Dry run"))
         self.body.addWidget(buttons)
         self.update_submit()
         if operation in (api.SCAN, api.CLEAN):
@@ -351,41 +395,7 @@ class TaskDialog(QDialog):
         details = QTreeWidget()
         details.setRootIsDecorated(False)
         details.setHeaderLabels(["Setting", "Value"])
-        labels = (
-            SCAN_OPTIONS
-            | GENERATED_OPTIONS
-            | {
-                "rescan": "Rescan unchanged files",
-                "dryRun": "Dry run",
-                "ignoreZipFileContents": "Ignore ZIP file contents",
-            }
-        )
-        rows = [("Job ID", task["jobId"])]
-        if "paths" in task:
-            if task["paths"]:
-                rows.extend(("Path", path) for path in task["paths"])
-            else:
-                rows.append(("Paths", "All library paths"))
-        if "time" in task:
-            time = task["time"]
-            if time["mode"] == 1:
-                rows.append(
-                    (
-                        "Modified since",
-                        QDateTime.fromMSecsSinceEpoch(time["since"]).toString(
-                            "yyyy-MM-dd HH:mm:ss"
-                        ),
-                    )
-                )
-            elif time["mode"] == 2:
-                units = ("hours", "minutes", "days")[time["units"]]
-                rows.append(("Modified in the last", f"{time['duration']} {units}"))
-            else:
-                rows.append(("Modification time", "Any"))
-        rows.extend(
-            (labels[field], "Yes" if checked else "No")
-            for field, checked in task["checks"].items()
-        )
+        rows = [("Job ID", task["jobId"]), *task_properties(task)]
         for label, value in rows:
             QTreeWidgetItem(details, [label, value])
         details.header().setStretchLastSection(False)
@@ -413,6 +423,8 @@ class TaskDialog(QDialog):
                 field: check.isChecked() for field, check in self.checks.items()
             },
         }
+        if self.operation == api.CLEAN:
+            draft["checks"]["dryRun"] = not draft["checks"].pop("removeMissing")
         if self.operation in (api.SCAN, api.CLEAN):
             draft["paths"] = self.selected_paths() if self.scope.currentIndex() else []
         if self.operation == api.SCAN:
@@ -431,7 +443,7 @@ class TaskDialog(QDialog):
             self.restoreGeometry(self.saved_geometry)
 
     def restore_fields(self):
-        for field, value in self.state["checks"].items():
+        for field, value in form_checks(self.state).items():
             self.checks[field].setChecked(value)
         if self.operation in (api.SCAN, api.CLEAN):
             self.scope.setCurrentIndex(self.state["scope"])

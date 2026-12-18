@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+### Changed
+
+- Changed Clean library to remove library entries for missing files by default. Queueing now applies the saved choice without confirmation. Clear **Remove library entries for missing files** for a dry run.
+- Turned off **Dry run** by default for Clean generated files. Deleting orphaned files still requires confirmation.
+- Moved saved task settings from the Queue context menu to Task Details. Select a matching job to see its settings.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

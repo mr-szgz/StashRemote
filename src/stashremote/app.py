@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QPushButton,
     QTabWidget,
@@ -31,7 +30,7 @@ from PySide6.QtWidgets import (
 from . import api
 from .management import GenerationDock, Plugins, ScanDefaultsDock
 from .profiles import APP, credentials, edit_instance, preferences
-from .tasks import Tasks
+from .tasks import Tasks, task_properties
 from .updates import UpdateDialog
 
 
@@ -93,7 +92,7 @@ class TaskDetailsDock(QDockWidget):
         self.properties.setWordWrap(True)
         layout.addWidget(self.properties)
 
-    def show_task(self, item):
+    def show_task(self, item, task):
         self.summary.setVisible(item is not None)
         if item is None:
             self.properties.clear()
@@ -113,6 +112,8 @@ class TaskDetailsDock(QDockWidget):
             rows.append(("Subtasks", "\n".join(job["subTasks"])))
         if job["error"]:
             rows.append(("Error", job["error"]))
+        if task is not None:
+            rows.extend(task_properties(task))
         while self.properties.topLevelItemCount() > len(rows):
             self.properties.takeTopLevelItem(len(rows))
         for index, (label, value) in enumerate(rows):
@@ -181,8 +182,6 @@ class Window(QMainWindow):
         self.task_type.currentIndexChanged.connect(self.filter_queue)
         layout.addWidget(self.task_type)
         self.queue = table(["ID", "Task", "Status", "Progress", "Subtasks", "Duration"])
-        self.queue.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.queue.customContextMenuRequested.connect(self.queue_menu)
         header = self.queue.header()
         header.setSectionsMovable(True)
         header.setFirstSectionMovable(True)
@@ -579,7 +578,10 @@ class Window(QMainWindow):
 
     def update_details(self):
         item = self.queue.currentItem()
-        self.task_details.show_task(item if item and item.isSelected() else None)
+        if item and item.isSelected():
+            self.task_details.show_task(item, self.tasks.config_for(item.job))
+        else:
+            self.task_details.show_task(None, None)
 
     def rows(self):
         for i in range(self.queue.topLevelItemCount()):
@@ -658,18 +660,6 @@ class Window(QMainWindow):
             for item in self.queue.selectedItems()
             if self.is_cancellable(item)
         ]
-
-    def queue_menu(self, pos):
-        item = self.queue.itemAt(pos)
-        if item is None:
-            return
-        task = self.tasks.config_for(item.job)
-        menu = QMenu(self.queue)
-        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        view = menu.addAction("View task settings...")
-        view.setEnabled(task is not None)
-        view.triggered.connect(lambda: self.tasks.view(task))
-        menu.popup(self.queue.viewport().mapToGlobal(pos))
 
     def movable_job(self):
         selected = self.queue.selectedItems()
