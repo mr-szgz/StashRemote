@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-17
+
 ### Added
 
 - Added a native Qt desktop client with Stash Brown as the default theme.
 - Added saved Stash instances with optional API keys stored in the system keyring.
+- Added a Launch button to open the selected instance in the default browser.
+- Added automatic restoration of window geometry, docks, tabs, column layouts, and sorting.
+- Added a Task Details dock with timestamps, subtasks, and errors.
+- Added controls to copy or clear Activity output and scroll to the top.
 - Added live queue and activity views with task filtering, multi-selection, and bulk cancellation.
 - Added selective scans with server defaults, modification-time filters, and generation options.
 - Added selective library cleanup and generated-file cleanup with dry runs enabled by default.
@@ -25,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Moved Activity into a bottom dock that refreshes independently of the queue.
+- Replaced the queue's Added column with a live Duration column.
 - Made the Queue and Plugins tabs draggable.
 - Moved theme selection to View > Theme and added an Apply button.
 
