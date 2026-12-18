@@ -48,6 +48,7 @@ from .paths import (
     favorite_paths_key,
     folder_path,
 )
+from .properties import PropertyList, list_rows, list_summary
 
 TASKS = {
     "Scan library": api.SCAN,
@@ -128,7 +129,7 @@ def task_properties(task):
     rows = []
     if "paths" in task:
         if task["paths"]:
-            rows.extend(("Path", path) for path in task["paths"])
+            rows.extend(list_rows("Path", "Paths", task["paths"]))
         else:
             rows.append(("Paths", "All library paths"))
     if "time" in task:
@@ -490,11 +491,13 @@ class Tasks(QWidget):
                     self.sent[draft["jobId"], draft["addTime"]] = draft
                 if not show:
                     continue
-            paths = ", ".join(draft["paths"]) if "paths" in draft else ""
-            columns = [draft["title"], paths]
+            columns = [draft["title"], ""]
             if "jobId" in draft:
                 columns.append(draft["jobId"])
             item = QTreeWidgetItem(self.drafts, columns)
+            if "paths" in draft:
+                item.setText(1, list_summary(draft["paths"]))
+                item.setToolTip(1, "\n".join(draft["paths"]))
             item.task = draft
             item.setData(0, Qt.ItemDataRole.UserRole, key)
             ready = TASKS[draft["title"]] != api.CLEAN_GENERATED or any(
@@ -770,14 +773,8 @@ class TaskDialog(QDialog, FolderBrowser):
             self.restore()
 
     def show_sent(self, task):
-        details = QTreeWidget()
-        details.setRootIsDecorated(False)
-        details.setHeaderLabels(["Setting", "Value"])
-        rows = [("Job ID", task["jobId"]), *task_properties(task)]
-        for label, value in rows:
-            QTreeWidgetItem(details, [label, value])
-        details.header().setStretchLastSection(False)
-        details.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        details = PropertyList("Setting")
+        details.set_rows([("Job ID", task["jobId"]), *task_properties(task)])
         self.body.addWidget(details)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)

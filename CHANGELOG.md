@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added performer aliases and scene files, tags, and performers to **Details** when selecting items in **Performers** and **Quick Tag Scenes**.
+
+### Changed
+
+- Updated **Details** to show lists as numbered rows with a total count. Long values now show both ends and reveal the full text on hover.
+- Shortened lists in **Queue**, **Tasks**, and **Quick Tag Scenes** to the first item and a count of additional items.
+
 ## [0.17.0] - 2026-12-18
 
 ### Added

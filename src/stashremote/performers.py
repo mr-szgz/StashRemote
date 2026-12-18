@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import api
+from .properties import list_summary
 
 PERFORMER_SORTS = {
     "Date Modified": "updated_at",
@@ -355,14 +356,16 @@ class QuickTagScenes(QWidget):
             result = data["findScenes"]
             items = []
             for scene in result["scenes"]:
-                paths = "\n".join(file["path"] for file in scene["files"])
+                paths = [file["path"] for file in scene["files"]]
                 added = QDateTime.fromString(scene["created_at"], Qt.DateFormat.ISODate)
-                tags = ", ".join(tag["name"] for tag in scene["tags"])
-                performers = ", ".join(performer_label(p) for p in scene["performers"])
-                item = QTreeWidgetItem([paths, "", tags, performers])
+                tags = [tag["name"] for tag in scene["tags"]]
+                performers = [performer_label(p) for p in scene["performers"]]
+                item = QTreeWidgetItem()
+                item.paths, item.tags, item.performers = paths, tags, performers
                 item.setData(1, Qt.ItemDataRole.DisplayRole, added.toLocalTime())
-                for column in (0, 2, 3):
-                    item.setToolTip(column, item.text(column))
+                for column, values in ((0, paths), (2, tags), (3, performers)):
+                    item.setText(column, list_summary(values))
+                    item.setToolTip(column, "\n".join(values))
                 item.setData(0, Qt.ItemDataRole.UserRole, scene["id"])
                 items.append(item)
             self.scenes.addTopLevelItems(items)

@@ -52,6 +52,7 @@ from .paths import (
 )
 from .performers import Performers, QuickTagScenes
 from .profiles import APP, SessionSettings, credentials, edit_instance, preferences
+from .properties import PropertyList, list_rows, list_summary
 from .tasks import Tasks, task_properties
 from .updates import UpdateDialog
 
@@ -134,13 +135,7 @@ class DetailsDock(QDockWidget):
         self.worker = QThreadPool(self)
         self.worker.setMaxThreadCount(1)
         self.preview_ready.connect(self.show_preview)
-        self.properties = table(["Property", "Value"])
-        self.properties.header().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.properties.header().setStretchLastSection(True)
-        self.properties.setUniformRowHeights(False)
-        self.properties.setWordWrap(True)
+        self.properties = PropertyList()
         layout.addWidget(self.properties)
 
     def show_preview(self, serial, image):
@@ -219,14 +214,7 @@ class DetailsDock(QDockWidget):
         if self.local_path:
             rows.append(("Mapped Path", self.local_path))
             rows.extend(self.local_rows)
-        while self.properties.topLevelItemCount() > len(rows):
-            self.properties.takeTopLevelItem(len(rows))
-        for index, (label, value) in enumerate(rows):
-            row = self.properties.topLevelItem(index)
-            if row is None:
-                row = QTreeWidgetItem(self.properties)
-            row.setText(0, label)
-            row.setText(1, value)
+        self.properties.set_rows(rows)
 
     def show_job(self, item, task):
         job = item.job
@@ -241,7 +229,7 @@ class DetailsDock(QDockWidget):
             if job[field]:
                 rows.append((label, timestamp(job[field])))
         if job["subTasks"]:
-            rows.append(("Subtasks", "\n".join(job["subTasks"])))
+            rows.extend(list_rows("Subtask", "Subtasks", job["subTasks"]))
         if job["error"]:
             rows.append(("Error", job["error"]))
         if task is not None:
@@ -385,7 +373,13 @@ class Window(QMainWindow):
         self.history = History(settings)
         self.activity_tabs.addTab(self.history, "History")
         self.history_selected = False
-        for tree in (self.queue, self.tasks.drafts, self.paths.tree):
+        for tree in (
+            self.queue,
+            self.tasks.drafts,
+            self.paths.tree,
+            self.performers.grid,
+            self.quick_tag.scenes,
+        ):
             tree.itemSelectionChanged.connect(self.select_main_details)
             tree.itemClicked.connect(self.select_main_details)
         self.queue.currentItemChanged.connect(self.update_details)
@@ -892,7 +886,7 @@ class Window(QMainWindow):
                     job["description"],
                     job["status"].title(),
                     "" if progress is None else f"{progress:.1%}",
-                    ", ".join(job["subTasks"]) if job["subTasks"] else "",
+                    list_summary(job["subTasks"]) if job["subTasks"] else "",
                 ]
                 item.sort_keys = [
                     int(uid),
@@ -905,8 +899,10 @@ class Window(QMainWindow):
                 item.update_duration(now)
                 for column, value in enumerate(values):
                     item.setText(column, value)
-                for column in (1, 4):
-                    item.setToolTip(column, item.text(column))
+                item.setToolTip(1, item.text(1))
+                item.setToolTip(
+                    4, "\n".join(job["subTasks"]) if job["subTasks"] else ""
+                )
             self.queue.setSortingEnabled(True)
 
         if any(job["status"] in {"RUNNING", "STOPPING"} for job in jobs):
@@ -954,6 +950,35 @@ class Window(QMainWindow):
             self.details.show_history(self.history.table.selectedItems()[0])
             return
         page = self.tabs.currentWidget()
+        if page == self.performers and self.performers.grid.selectedItems():
+            item = self.performers.grid.currentItem()
+            performer = item.data(Qt.ItemDataRole.UserRole)
+            self.details.show_details(
+                [
+                    ("ID", performer["id"]),
+                    ("Performer", item.text()),
+                    *list_rows("Alias", "Aliases", performer["alias_list"]),
+                ]
+            )
+            return
+        if page == self.quick_tag:
+            item = self.quick_tag.scenes.currentItem()
+            if item and item.isSelected():
+                self.details.show_details(
+                    [
+                        ("Scene ID", item.data(0, Qt.ItemDataRole.UserRole)),
+                        (
+                            "Date Added",
+                            item.data(1, Qt.ItemDataRole.DisplayRole).toString(
+                                "yyyy-MM-dd HH:mm:ss"
+                            ),
+                        ),
+                        *list_rows("File", "Files", item.paths),
+                        *list_rows("Tag", "Tags", item.tags),
+                        *list_rows("Performer", "Performers", item.performers),
+                    ]
+                )
+                return
         if page == self.paths:
             selected = self.paths.selected_paths()
             local = ""

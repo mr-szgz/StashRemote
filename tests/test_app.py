@@ -647,10 +647,28 @@ def test_task_details(qtbot, settings, server):
         "Added",
         "Started",
         "Ended",
-        "Subtasks",
+        "Subtask",
         "Error",
     ]
     assert properties.topLevelItem(8).text(1) == "Scan failed"
+    jobs[1]["subTasks"] = ["Index files", "Generate covers, previews"]
+    window.show_queue(jobs)
+    assert running.text(4) == "Index files (+1)"
+    assert [
+        (properties.topLevelItem(i).text(0), properties.topLevelItem(i).text(1))
+        for i in range(7, 11)
+    ] == [
+        ("Subtasks", "2"),
+        ("Subtask 1", "Index files"),
+        ("Subtask 2", "Generate covers, previews"),
+        ("Error", "Scan failed"),
+    ]
+    assert properties.topLevelItem(9).toolTip(1) == "Generate covers, previews"
+    jobs[1]["subTasks"] = None
+    window.show_queue(jobs)
+    assert running.text(4) == running.toolTip(4) == ""
+    assert properties.topLevelItemCount() == 8
+    assert properties.topLevelItem(7).text(0) == "Error"
     window.show_queue([])
     assert properties.topLevelItemCount() == 0
 
@@ -713,6 +731,13 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
 
     monkeypatch.setattr(page.menu, "popup", Mock())
     page.context_menu(page.grid.visualItemRect(page.grid.item(0)).center())
+    properties = window.details.properties
+    assert [properties.topLevelItem(i).text(1) for i in range(1, 5)] == [
+        "Alex (UK)",
+        "2",
+        "A Smith",
+        "Lex",
+    ]
     (action,) = page.menu.actions()
     assert action.text() == "Quick Tag Performer"
     action.trigger()
@@ -736,7 +761,8 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
         first.data(1, Qt.ItemDataRole.DisplayRole).toSecsSinceEpoch()
         == datetime.fromisoformat(TIME).timestamp()
     )
-    assert first.text(2) == "Outdoor, HD"
+    assert first.text(2) == "Outdoor (+1)"
+    assert first.toolTip(2) == "Outdoor\nHD"
     assert first.text(3) == "Sam (UK)"
     header.moveSection(0, 3)
     assert header.visualIndex(0) == 3
@@ -747,6 +773,13 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
     assert tag.scenes.topLevelItem(0) == first
     assert not tag.add.isEnabled()
     tag.scenes.setCurrentItem(tag.scenes.topLevelItem(0))
+    assert [properties.topLevelItem(i).text(1) for i in range(2, 7)] == [
+        "/21.mp4",
+        "2",
+        "Outdoor",
+        "HD",
+        "Sam (UK)",
+    ]
     assert tag.add.isEnabled()
     tag.search.setText('"Other Name"')
     assert not tag.add.isEnabled()
@@ -2821,6 +2854,11 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
     qtbot.waitUntil(lambda: "/media/subfolder" in page.folder_stats)
     child = root.child(0)
     child.setSelected(True)
+    assert [dock.properties.topLevelItem(i).text(1) for i in range(3)] == [
+        "2",
+        "/media",
+        "/media/subfolder",
+    ]
     monkeypatch.setattr(page.menu, "popup", Mock())
     page.context_menu(page.tree.visualItemRect(child).center())
     page.menu.popup.assert_called_once()

@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import api
+from .properties import list_rows
 
 AGE_UNITS = {"minute": 60, "hour": 3600, "day": 86400, "week": 604800, "month": 2592000}
 
@@ -764,6 +765,6 @@ class Paths(QWidget, FolderBrowser):
             elif path in self.server_stats:
                 rows.append(("Indexed", "No"))
         elif selected:
-            rows.append(("Paths", str(len(selected))))
+            rows.extend(list_rows("Path", "Paths", sorted(selected)))
             rows.append(("Favorites", str(len(selected & self.favorites))))
         return rows
