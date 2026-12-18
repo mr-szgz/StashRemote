@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-18
+
 ### Added
 
 - Added sorting to **Performers**. The tab opens with the most recently modified performers first.
