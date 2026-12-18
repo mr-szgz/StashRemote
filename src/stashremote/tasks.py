@@ -15,9 +15,11 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QLayout,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QTreeWidget,
     QTreeWidgetItem,
@@ -54,11 +56,11 @@ SCAN_OPTIONS = {
 }
 
 GENERATED_OPTIONS = {
-    "blobFiles": "Blob files",
+    "blobFiles": "Blobs",
     "sprites": "Sprites and VTT files",
-    "screenshots": "Preview files",
+    "screenshots": "Previews",
     "transcodes": "Transcodes",
-    "markers": "Marker files",
+    "markers": "Markers",
     "imageThumbnails": "Image thumbnails and clips",
 }
 
@@ -401,6 +403,7 @@ class TaskDialog(QDialog):
         if state and "jobId" in state:
             self.show_sent(state)
             return
+        self.body.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.submit = buttons.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.rejected.connect(self.reject)
@@ -514,7 +517,10 @@ class TaskDialog(QDialog):
 
     def add_group(self, title, options):
         group = QGroupBox(title)
+        group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         grid = QGridLayout(group)
+        grid.setColumnStretch(2, 1)
+        grid.setHorizontalSpacing(24)
         for index, (field, label) in enumerate(options.items()):
             grid.addWidget(self.checkbox(field, label), index // 2, index % 2)
         self.body.addWidget(group)
@@ -598,7 +604,7 @@ class TaskDialog(QDialog):
         add.clicked.connect(self.add_path)
         row.addWidget(add)
         layout.addLayout(row)
-        self.body.addWidget(self.picker)
+        self.body.addWidget(self.picker, 1)
         self.picker.hide()
         self.scope.currentIndexChanged.connect(self.change_scope)
 
@@ -646,7 +652,6 @@ class TaskDialog(QDialog):
 
     def add_folder(self, parent, path):
         item = QTreeWidgetItem(parent, [path])
-        item.setToolTip(0, path)
         item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
         with QSignalBlocker(self.tree):
             item.setCheckState(0, Qt.CheckState.Unchecked)

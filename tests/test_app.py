@@ -1041,6 +1041,27 @@ def test_clean_options(qtbot, task_window, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_compact_task_dialog(qtbot, task_window, index):
+    _, _, open_dialog = task_window
+    dialog = open_dialog(index)
+    dialog.resize(840, 760)
+    qtbot.waitUntil(lambda: dialog.height() == dialog.sizeHint().height())
+    assert all(
+        check.width() >= check.sizeHint().width() for check in dialog.checks.values()
+    )
+    if index != 2:
+        dialog.scope.setCurrentIndex(1)
+        qtbot.waitUntil(lambda: "/media" in dialog.folder_stats)
+        assert dialog.tree.isVisible()
+        height = dialog.tree.height()
+        dialog.resize(dialog.width(), dialog.height() + 100)
+        qtbot.waitUntil(lambda: dialog.tree.height() == height + 100)
+        dialog.scope.setCurrentIndex(0)
+        qtbot.waitUntil(lambda: dialog.height() == dialog.sizeHint().height())
+    dialog.reject()
+
+
 def test_remember_task_form(qtbot, task_window, settings, server):
     window, _, open_dialog = task_window
     dialog = open_dialog(0)
