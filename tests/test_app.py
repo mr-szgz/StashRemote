@@ -833,16 +833,27 @@ def test_server_jobs(qtbot, task_window):
     assert settings_rows()["ID"] == "11"
     assert expected.keys().isdisjoint(settings_rows())
     window.tabs.setCurrentWidget(tasks)
+    assert not settings_rows()
     tasks.show_server.click()
     assert tasks.drafts.topLevelItemCount() == 1
     sent = tasks.drafts.topLevelItem(0)
     assert sent.text(2) == "11"
     tasks.drafts.setCurrentItem(sent)
+    assert window.task_details.summary.text() == "Clean library"
+    assert settings_rows() == {"Job ID": "11", **expected}
+    window.tabs.setCurrentWidget(window.queue_page)
+    assert settings_rows()["ID"] == "11"
+    window.tabs.setCurrentWidget(tasks)
+    assert settings_rows() == {"Job ID": "11", **expected}
     assert not tasks.queue_button.isEnabled()
     tasks.edit_button.click()
     check_details()
     tasks.buttons["Generate covers"].click()
     assert tasks.drafts.topLevelItemCount() == 2
+    assert window.task_details.summary.text() == "Generate covers"
+    assert not settings_rows()
+    tasks.drafts.clearSelection()
+    assert not window.task_details.summary.text()
     tasks.show_server.click()
     assert tasks.drafts.topLevelItemCount() == 1
     assert tasks.drafts.topLevelItem(0).text(0) == "Generate covers"
@@ -868,6 +879,9 @@ def test_scan_draft(qtbot, task_window):
     assert tasks.drafts.headerItem().text(0) == "Task"
     assert tasks.drafts.headerItem().text(1) == "Paths"
     assert tasks.drafts.currentItem().text(1) == "/media/subfolder"
+    properties = window.task_details.properties
+    assert properties.topLevelItem(0).text(1) == "/media/subfolder"
+    assert properties.topLevelItem(1).text(1) == "3 days"
     assert not any(query == api.SCAN for _, _, query, _ in requests)
     tasks.load("other")
     assert tasks.drafts.topLevelItemCount() == 0

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added minimize to system tray with **Show StashRemote** and **Quit** actions. Closing the window still exits the app.
+- Added settings for selected drafts and submitted jobs to **Task Details** on the **Tasks** tab.
 
 ## [0.4.1] - 2026-12-17
 

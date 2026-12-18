@@ -300,6 +300,7 @@ class Tasks(QWidget):
             if "jobId" in draft:
                 columns.append(draft["jobId"])
             item = QTreeWidgetItem(self.drafts, columns)
+            item.task = draft
             item.setData(0, Qt.ItemDataRole.UserRole, key)
             ready = TASKS[draft["title"]] != api.CLEAN_GENERATED or any(
                 draft["checks"][field] for field in GENERATED_OPTIONS

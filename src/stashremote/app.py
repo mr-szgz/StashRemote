@@ -95,14 +95,9 @@ class TaskDetailsDock(QDockWidget):
         self.properties.setWordWrap(True)
         layout.addWidget(self.properties)
 
-    def show_task(self, item, task):
-        self.summary.setVisible(item is not None)
-        if item is None:
-            self.properties.clear()
-            self.summary.clear()
-            return
+    def show_job(self, item, task):
         job = item.job
-        self.summary.setText(f"{item.text(1)}\n{item.text(2)} {item.text(3)}".rstrip())
+        summary = f"{item.text(1)}\n{item.text(2)} {item.text(3)}".rstrip()
         rows = [("ID", job["id"])]
         for label, field in (
             ("Added", "addTime"),
@@ -117,6 +112,17 @@ class TaskDetailsDock(QDockWidget):
             rows.append(("Error", job["error"]))
         if task is not None:
             rows.extend(task_properties(task))
+        self.show_details(summary, rows)
+
+    def show_task(self, task):
+        rows = task_properties(task)
+        if "jobId" in task:
+            rows.insert(0, ("Job ID", task["jobId"]))
+        self.show_details(task["title"], rows)
+
+    def show_details(self, summary, rows):
+        self.summary.setVisible(bool(summary))
+        self.summary.setText(summary)
         while self.properties.topLevelItemCount() > len(rows):
             self.properties.takeTopLevelItem(len(rows))
         for index, (label, value) in enumerate(rows):
@@ -207,6 +213,8 @@ class Window(QMainWindow):
         self.duration_timer.timeout.connect(self.update_durations)
         self.task_details = TaskDetailsDock(self)
         self.queue.currentItemChanged.connect(self.update_details)
+        self.tasks.drafts.itemSelectionChanged.connect(self.update_details)
+        self.tabs.currentChanged.connect(self.update_details)
         actions = QHBoxLayout()
         layout.addLayout(actions)
         self.cancel_all = QPushButton("Cancel All")
@@ -593,11 +601,18 @@ class Window(QMainWindow):
                 item.update_duration(now)
 
     def update_details(self):
-        item = self.queue.currentItem()
-        if item and item.isSelected():
-            self.task_details.show_task(item, self.tasks.config_for(item.job))
-        else:
-            self.task_details.show_task(None, None)
+        page = self.tabs.currentWidget()
+        if page == self.tasks:
+            selected = self.tasks.drafts.selectedItems()
+            if selected:
+                self.task_details.show_task(selected[0].task)
+                return
+        elif page == self.queue_page:
+            item = self.queue.currentItem()
+            if item and item.isSelected():
+                self.task_details.show_job(item, self.tasks.config_for(item.job))
+                return
+        self.task_details.show_details("", [])
 
     def rows(self):
         for i in range(self.queue.topLevelItemCount()):
