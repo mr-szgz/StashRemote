@@ -106,12 +106,36 @@ class Tasks(QWidget):
 
     def open_task(self, title, key=None):
         path = f"{self.group}/{key}"
-        draft = json.loads(self.settings.value(path)) if key else None
         window = self.host
+        group = f"instances/{window.instances.currentData()}/taskDialogs/{title}"
+        state_key = f"{group}/state"
+        geometry_key = f"{group}/geometry"
+        state = None
+        if key:
+            state = json.loads(self.settings.value(path))
+            state["saveDraft"] = True
+            if "paths" in state:
+                state.update(scope=int(bool(state["paths"])), pathText="", expanded=[])
+        elif self.settings.contains(state_key):
+            state = json.loads(self.settings.value(state_key))
         operation = TASKS[title]
         dialog = TaskDialog(
-            window, title, operation, window.instances.currentText(), window.key, draft
+            window,
+            title,
+            operation,
+            window.instances.currentText(),
+            window.key,
+            state,
+            self.settings.value(geometry_key),
         )
+
+        def remember(result):
+            self.settings.setValue(geometry_key, dialog.saveGeometry())
+            if dialog.isEnabled() and (
+                key is None or result == QDialog.DialogCode.Accepted
+            ):
+                self.settings.setValue(state_key, json.dumps(dialog.form_state()))
+            self.settings.sync()
 
         def submit():
             if dialog.save_draft.isChecked():
@@ -126,17 +150,19 @@ class Tasks(QWidget):
                 )
 
         dialog.accepted.connect(submit)
+        dialog.finished.connect(remember)
         dialog.open()
 
 
 class TaskDialog(QDialog):
-    def __init__(self, parent, title, operation, url, key, draft):
+    def __init__(self, parent, title, operation, url, key, state, geometry):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(title)
         self.setMinimumWidth(480)
         self.operation = operation
-        self.draft = draft
+        self.state = state
+        self.saved_geometry = geometry
         self.url = url
         self.key = key
         self.client = api.Stash(self)
@@ -170,16 +196,31 @@ class TaskDialog(QDialog):
         self.save_draft.toggled.connect(
             lambda checked: self.submit.setText("Save" if checked else "Queue")
         )
-        self.save_draft.setChecked(draft is not None)
         self.body.addWidget(self.save_draft)
         self.body.addWidget(buttons)
         self.update_submit()
         if operation in (api.SCAN, api.CLEAN):
             self.setEnabled(False)
-            query = api.SCAN_SETTINGS if operation == api.SCAN else api.LIBRARIES
+            query = (
+                api.SCAN_SETTINGS
+                if operation == api.SCAN and state is None
+                else api.LIBRARIES
+            )
             self.client.send(url, key, query, {}, self.load_settings)
-        elif draft:
+        else:
             self.restore()
+
+    def form_state(self):
+        state = self.snapshot()
+        state["saveDraft"] = self.save_draft.isChecked()
+        if self.operation in (api.SCAN, api.CLEAN):
+            state["scope"] = self.scope.currentIndex()
+            state["paths"] = self.selected_paths()
+            state["pathText"] = self.path.text()
+            state["expanded"] = [
+                path for path, item in self.paths.items() if item.isExpanded()
+            ]
+        return state
 
     def snapshot(self):
         draft = {
@@ -200,14 +241,25 @@ class TaskDialog(QDialog):
         return draft
 
     def restore(self):
-        for field, value in self.draft["checks"].items():
+        if self.state is not None:
+            self.restore_fields()
+        if self.saved_geometry is not None:
+            self.restoreGeometry(self.saved_geometry)
+
+    def restore_fields(self):
+        self.save_draft.setChecked(self.state["saveDraft"])
+        for field, value in self.state["checks"].items():
             self.checks[field].setChecked(value)
-        if self.operation in (api.SCAN, api.CLEAN) and self.draft["paths"]:
-            self.scope.setCurrentIndex(1)
-            for path in self.draft["paths"]:
+        if self.operation in (api.SCAN, api.CLEAN):
+            self.scope.setCurrentIndex(self.state["scope"])
+            self.path.setText(self.state["pathText"])
+            for path in self.state["paths"]:
                 self.check_path(path)
+            for path in self.state["expanded"]:
+                if path in self.paths:
+                    self.paths[path].setExpanded(True)
         if self.operation == api.SCAN:
-            time = self.draft["time"]
+            time = self.state["time"]
             self.time_mode.setCurrentIndex(time["mode"])
             self.since.setDateTime(QDateTime.fromMSecsSinceEpoch(time["since"]))
             self.duration.setValue(time["duration"])
@@ -287,15 +339,17 @@ class TaskDialog(QDialog):
 
     def load_settings(self, data):
         config = data["configuration"]
-        if self.operation == api.SCAN and self.draft is None:
+        if self.operation == api.SCAN and self.state is None:
             defaults = config["defaults"]["scan"]
             if defaults is not None:
                 for field, check in self.checks.items():
                     check.setChecked(defaults[field] is True)
         for root in config["general"]["stashes"]:
             self.add_folder(self.tree, root["path"])
-        if self.draft:
-            self.restore()
+        self.restored_paths = (
+            set(self.state["paths"]) - self.paths.keys() if self.state else set()
+        )
+        self.restore()
         self.setEnabled(True)
 
     def add_folder(self, parent, path):
@@ -319,7 +373,18 @@ class TaskDialog(QDialog):
             def populate(data):
                 for path in data["directory"]["directories"]:
                     if path not in self.paths:
-                        self.add_folder(item, path)
+                        child = self.add_folder(item, path)
+                    elif (
+                        self.paths[path].parent() is None
+                        and path in self.restored_paths
+                    ):
+                        child = self.paths[path]
+                        self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(child))
+                        item.addChild(child)
+                    else:
+                        continue
+                    if self.state and path in self.state["expanded"]:
+                        child.setExpanded(True)
 
             self.client.send(
                 self.url, self.key, api.DIRECTORY, {"path": item.text(0)}, populate

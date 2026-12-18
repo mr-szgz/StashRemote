@@ -760,6 +760,10 @@ def test_clean_options(qtbot, task_window, monkeypatch):
         api.CLEAN,
         {"input": {"dryRun": True, "ignoreZipFileContents": True, "paths": ["/other"]}},
     )
+    queued = requests[-2][3]["input"]
+    dialog = open_dialog(1)
+    assert dialog.options() == queued
+    dialog.reject()
     for index in (1, 2):
         dialog = open_dialog(index)
         if index == 2:
@@ -784,6 +788,88 @@ def test_clean_options(qtbot, task_window, monkeypatch):
         api.CLEAN_GENERATED,
         {"input": {**dict.fromkeys(GENERATED_OPTIONS, True), "dryRun": False}},
     )
+
+
+def test_remember_task_form(qtbot, task_window, settings, server):
+    window, _, open_dialog = task_window
+    dialog = open_dialog(0)
+    dialog.scope.setCurrentIndex(1)
+    dialog.paths["/media"].setExpanded(True)
+    qtbot.waitUntil(lambda: "/media/subfolder" in dialog.paths)
+    dialog.check_path("/media/subfolder")
+    dialog.path.setText("/unfinished")
+    dialog.checks["rescan"].click()
+    dialog.time_mode.setCurrentIndex(2)
+    dialog.duration.setValue(7)
+    dialog.units.setCurrentIndex(2)
+    dialog.save_draft.click()
+    dialog.resize(750, 650)
+    expected = dialog.form_state()
+    size = dialog.size()
+    dialog.reject()
+    assert window.tasks.drafts.topLevelItemCount() == 0
+    dialog = open_dialog(0)
+    qtbot.waitUntil(lambda: dialog.paths["/media"].childCount() == 1)
+    assert dialog.paths["/media/subfolder"].parent() == dialog.paths["/media"]
+    assert dialog.form_state() == expected
+    assert dialog.size() == size
+    dialog.submit.click()
+    dialog = open_dialog(0)
+    dialog.checks["rescan"].click()
+    dialog.reject()
+    drafts = window.tasks.drafts
+    drafts.setCurrentItem(drafts.topLevelItem(0))
+    dialog = open_dialog(None)
+    assert dialog.checks["rescan"].isChecked()
+    dialog.reject()
+    window.close()
+    reopened = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+    qtbot.addWidget(reopened)
+    reopened.tasks.buttons["Scan library"].click()
+    dialog = reopened.findChild(TaskDialog)
+    qtbot.waitUntil(dialog.isEnabled)
+    qtbot.waitUntil(lambda: dialog.paths["/media"].childCount() == 1)
+    expected["checks"]["rescan"] = False
+    assert dialog.form_state() == expected
+    dialog.reject()
+    profiles.save_instance(reopened.settings, "second", server[0], "")
+    reopened.load_instances()
+    reopened.tasks.buttons["Scan library"].click()
+    dialog = next(d for d in reopened.findChildren(TaskDialog) if d.isVisible())
+    qtbot.waitUntil(dialog.isEnabled)
+    assert dialog.options() == DEFAULTS
+    assert not dialog.save_draft.isChecked()
+    dialog.reject()
+
+
+def test_remember_cleanup_and_draft_mode(task_window):
+    _, _, open_dialog = task_window
+    dialog = open_dialog(1)
+    dialog.scope.setCurrentIndex(1)
+    dialog.reject()
+    dialog = open_dialog(1)
+    assert dialog.scope.currentIndex() == 1
+    assert not dialog.submit.isEnabled()
+    dialog.reject()
+    dialog = open_dialog(2)
+    dialog.checks["dryRun"].click()
+    dialog.checks["sprites"].click()
+    dialog.save_draft.click()
+    dialog.submit.click()
+    dialog = open_dialog(2)
+    assert not dialog.checks["dryRun"].isChecked()
+    assert dialog.checks["sprites"].isChecked()
+    assert dialog.save_draft.isChecked()
+    dialog.reject()
+    dialog = open_dialog(3)
+    dialog.save_draft.click()
+    dialog.reject()
+    dialog = open_dialog(3)
+    assert dialog.submit.text() == "Save"
+    dialog.reject()
+    dialog = open_dialog(4)
+    assert dialog.submit.text() == "Queue"
+    dialog.reject()
 
 
 def test_dismiss_scan(task_window):

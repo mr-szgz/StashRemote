@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Replaced the Queue Task menu with individual buttons on the Tasks tab.
+- Made each task dialog remember its size, position, and last settings per Stash instance across restarts.
 
 ## [0.1.0] - 2026-12-17
 
