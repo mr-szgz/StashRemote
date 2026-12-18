@@ -1,15 +1,20 @@
-from datetime import UTC, datetime, timedelta
-from itertools import batched
+from datetime import UTC, datetime
 from pathlib import PurePosixPath, PureWindowsPath
+from threading import Event
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QStyledItemDelegate,
@@ -29,7 +34,53 @@ def favorite_paths_key(uid):
 
 
 def folder_path(path):
-    return PureWindowsPath(path) if "\\" in path else PurePosixPath(path)
+    if "\\" in path or path[1:3] == ":/" or path.startswith("//"):
+        return PureWindowsPath(path)
+    return PurePosixPath(path)
+
+
+def mappings_key(uid):
+    return f"instances/{uid}/pathMappings"
+
+
+def path_mappings(settings, uid):
+    key = mappings_key(uid)
+    if settings.contains(key):
+        return settings.value(key)
+    return {}
+
+
+def normalized_mappings(mappings):
+    return {
+        folder_path(server): PureWindowsPath(local)
+        for server, local in mappings.items()
+    }
+
+
+def mapped_path(path, mappings):
+    for root in (path, *path.parents):
+        if root in mappings:
+            parts = path.relative_to(root).parts
+            if any(PureWindowsPath(part).anchor for part in parts):
+                return ""
+            return str(mappings[root].joinpath(*parts))
+    return ""
+
+
+def folder_stats(data, index):
+    folders = data[f"folder{index}"]["folders"]
+    if folders:
+        files = data[f"files{index}"]["count"]
+        times = data[f"modified{index}"]["folders"]
+        modified = datetime.fromisoformat(times[0]["mod_time"]) if times else None
+        return files, len(folders[0]["sub_folders"]), modified
+
+
+def folder_properties(files, subfolders, modified):
+    rows = [("Server files", str(files)), ("Server subfolders", str(subfolders))]
+    if modified:
+        rows.append(("Server modified", modified.astimezone().strftime("%x %X")))
+    return rows
 
 
 def age_unit(seconds):
@@ -58,10 +109,10 @@ class FolderBrowser:
         self.path_column = 0 if checkable else 1
         self.summary_column = self.path_column + 1
         self.paths = {}
-        self.file_counts = {}
         self.expanded_paths = set()
         self.restored_paths = set()
         self.generation = 0
+        self.date_generation = 0
         self.tree = QTreeWidget()
         self.tree.setColumnCount(self.summary_column + 1)
         self.tree.setHeaderHidden(True)
@@ -69,10 +120,13 @@ class FolderBrowser:
         self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.pending_paths = []
         self.folder_stats = {}
+        self.server_stats = {}
+        self.local_stats = {}
         self.details_timer = QTimer(self, singleShot=True)
         self.details_timer.timeout.connect(self.load_details)
         self.age_timer = QTimer(self, interval=60000)
         self.age_timer.timeout.connect(self.update_ages)
+        self.age_timer.timeout.connect(self.refresh_visible)
         self.tree.setMinimumHeight(160)
         self.tree.setUniformRowHeights(True)
         self.tree.itemExpanded.connect(self.expand_path)
@@ -115,45 +169,65 @@ class FolderBrowser:
         return item
 
     def load_details(self):
-        for paths in batched(self.pending_paths, 25):
-            query, variables = api.folder_details(paths)
-            self.request(
-                query,
-                variables,
-                lambda data, batch=paths: self.show_details(batch, data),
-            )
+        self.dates.load_details(self, self.pending_paths)
         self.pending_paths.clear()
 
-    def show_details(self, paths, data):
+    def refresh_visible(self):
+        if self.isVisible():
+            self.refresh_expired()
+
+    def refresh_expired(self):
+        if self.dates.expired(self.expiration):
+            self.reload_dates()
+
+    def reload_dates(self):
+        self.date_generation += 1
+        self.expiration = self.dates.expires()
+        self.pending_paths = list(self.paths)
+        self.details_timer.start()
+
+    def receive_details(self, context, local):
+        generation, stats = context
+        if generation != self.date_generation:
+            return
         with QSignalBlocker(self.tree):
-            for i, path in enumerate(paths):
-                folders = data[f"folder{i}"]["folders"]
-                if folders:
-                    folder = folders[0]
-                    self.file_counts[path] = data[f"files{i}"]["count"]
-                    count = self.file_counts[path] + len(folder["sub_folders"])
-                    times = data[f"modified{i}"]["folders"]
-                    self.folder_stats[path] = (
-                        count,
-                        datetime.fromisoformat(times[0]["mod_time"]) if times else None,
-                    )
+            for path, server in stats.items():
+                self.server_stats[path] = server
+                folder = local.get(path)
+                if folder is not None:
+                    self.expiration = min(self.expiration, folder.expires)
+                    self.local_stats[path] = folder
+                    self.folder_stats[path] = (folder.count, folder.latest())
+                    continue
+                self.local_stats.pop(path, None)
+                if server:
+                    files, subfolders, modified = server
+                    self.folder_stats[path] = (files + subfolders, modified)
                 else:
+                    self.folder_stats.pop(path, None)
                     self.paths[path].setText(self.summary_column, "(not indexed)")
-        self.update_ages()
+                    self.paths[path].setData(
+                        self.summary_column, Qt.ItemDataRole.UserRole, None
+                    )
+        self.update_ages(stats)
         if not self.checkable:
             self.update_details()
 
-    def update_ages(self):
+    def update_ages(self, paths=None):
         now = datetime.now(UTC)
         with QSignalBlocker(self.tree):
-            for path, (count, modified) in self.folder_stats.items():
+            for path in self.folder_stats if paths is None else paths:
+                if path not in self.folder_stats:
+                    continue
+                count, modified = self.folder_stats[path]
                 seconds = (now - modified).total_seconds() if modified else None
                 item = self.paths[path]
                 item.setText(self.summary_column, folder_summary(count, seconds))
-                if modified:
-                    item.setData(
-                        self.summary_column, Qt.ItemDataRole.UserRole, age_unit(seconds)
-                    )
+                item.setData(
+                    self.summary_column,
+                    Qt.ItemDataRole.UserRole,
+                    age_unit(seconds) if modified else None,
+                )
 
     def expand_path(self, item):
         if (
@@ -192,12 +266,178 @@ class StarDelegate(QStyledItemDelegate):
         )
 
 
+class PathMappingDialog(QDialog):
+    def __init__(self, page):
+        super().__init__(page)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle("Add path mapping")
+        self.resize(480, 360)
+        self.client = api.Stash(self)
+        self.url, self.key = page.url, page.key
+        layout = QVBoxLayout(self)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabel("Server path")
+        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.itemExpanded.connect(self.expand)
+        layout.addWidget(self.tree)
+        for item in page.paths.values():
+            if item.parent() is None:
+                self.add_folder(self.tree, item.text(page.path_column))
+
+        row = QHBoxLayout()
+        self.local = QLineEdit()
+        self.local.setReadOnly(True)
+        self.local.setPlaceholderText("Computer path")
+        self.browse = QPushButton("Browse...")
+        self.browse.clicked.connect(self.choose_folder)
+        row.addWidget(self.local)
+        row.addWidget(self.browse)
+        layout.addLayout(row)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        self.tree.itemSelectionChanged.connect(self.update_save)
+        self.local.textChanged.connect(self.update_save)
+        self.update_save()
+
+    def add_folder(self, parent, path):
+        item = QTreeWidgetItem(parent, [path])
+        item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+
+    def expand(self, item):
+        if (
+            item.childIndicatorPolicy()
+            == QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator
+        ):
+            item.setChildIndicatorPolicy(
+                QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicatorWhenChildless
+            )
+
+            def populate(data):
+                for path in data["directory"]["directories"]:
+                    self.add_folder(item, path)
+
+            self.client.send(
+                self.url, self.key, api.DIRECTORY, {"path": item.text(0)}, populate
+            )
+
+    def choose_folder(self):
+        path = QFileDialog.getExistingDirectory(
+            self, "Select computer folder", self.local.text()
+        )
+        if path:
+            self.local.setText(path)
+
+    def update_save(self):
+        self.save.setEnabled(bool(self.tree.selectedItems() and self.local.text()))
+
+
+class PathMappings(QGroupBox):
+    changed = Signal()
+
+    def __init__(self, page):
+        super().__init__("Path Mappings", page)
+        self.page = page
+        self.settings = page.settings
+        layout = QVBoxLayout(self)
+        self.table = QTreeWidget()
+        self.table.setRootIsDecorated(False)
+        self.table.setHeaderLabels(["Server path", "Computer path"])
+        self.table.header().setStretchLastSection(False)
+        self.table.header().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.table.setMinimumHeight(
+            self.table.header().sizeHint().height()
+            + 4 * self.table.fontMetrics().height()
+        )
+        layout.addWidget(self.table)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        self.add_button = QPushButton("Add...")
+        self.add_button.clicked.connect(self.add_mapping)
+        self.remove_button = QPushButton("Remove")
+        self.remove_button.clicked.connect(self.remove_mapping)
+        row.addWidget(self.add_button)
+        row.addWidget(self.remove_button)
+        self.menu = QMenu(self)
+        self.add_action = self.menu.addAction(
+            self.add_button.text(), self.add_button.click
+        )
+        self.remove_action = self.menu.addAction(
+            self.remove_button.text(), self.remove_button.click
+        )
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.context_menu)
+        self.table.itemSelectionChanged.connect(self.update_actions)
+
+    def reset(self):
+        self.table.clear()
+        self.update_actions()
+
+    def load(self, uid):
+        self.setting = mappings_key(uid)
+        for server, local in path_mappings(self.settings, uid).items():
+            QTreeWidgetItem(self.table, [server, local])
+
+    def update_actions(self):
+        can_add = bool(self.page.paths)
+        can_remove = bool(self.table.selectedItems())
+        self.add_button.setEnabled(can_add)
+        self.add_action.setEnabled(can_add)
+        self.remove_button.setEnabled(can_remove)
+        self.remove_action.setEnabled(can_remove)
+
+    def context_menu(self, point):
+        self.table.setCurrentItem(self.table.itemAt(point))
+        self.menu.popup(self.table.viewport().mapToGlobal(point))
+
+    def add_mapping(self):
+        dialog = PathMappingDialog(self.page)
+
+        def save():
+            server = dialog.tree.selectedItems()[0].text(0)
+            matches = self.table.findItems(server, Qt.MatchFlag.MatchCaseSensitive)
+            item = matches[0] if matches else QTreeWidgetItem(self.table, [server])
+            item.setText(1, dialog.local.text())
+            self.table.setCurrentItem(item)
+            self.persist()
+
+        dialog.accepted.connect(save)
+        dialog.open()
+
+    def remove_mapping(self):
+        self.table.takeTopLevelItem(
+            self.table.indexOfTopLevelItem(self.table.currentItem())
+        )
+        self.persist()
+
+    def persist(self):
+        items = (
+            self.table.topLevelItem(i) for i in range(self.table.topLevelItemCount())
+        )
+        self.settings.setValue(
+            self.setting, {item.text(0): item.text(1) for item in items}
+        )
+        self.settings.sync()
+        self.changed.emit()
+
+
 class Paths(QWidget, FolderBrowser):
+    details_changed = Signal()
+
     def __init__(self, window):
         super().__init__()
         self.client = window.client
         self.settings = window.settings
-        self.details = window.path_details
+        self.host = window
+        self.cancelled = Event()
         self.init_tree(checkable=False)
         self.tree.setItemDelegateForColumn(0, StarDelegate(self.tree))
         layout = QVBoxLayout(self)
@@ -211,7 +451,7 @@ class Paths(QWidget, FolderBrowser):
         layout.addWidget(self.path_filter)
         self.filter_status = QLabel()
         layout.addWidget(self.filter_status)
-        layout.addWidget(self.tree)
+        layout.addWidget(self.tree, 2)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
         self.collapse_button = QPushButton("Collapse All")
@@ -220,6 +460,8 @@ class Paths(QWidget, FolderBrowser):
         self.expand_button = QPushButton("Expand to favourites")
         self.expand_button.clicked.connect(self.expand_to_favorites)
         buttons.addWidget(self.expand_button)
+        self.mappings = PathMappings(self)
+        layout.addWidget(self.mappings, 1)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.itemSelectionChanged.connect(self.update_details)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -232,11 +474,13 @@ class Paths(QWidget, FolderBrowser):
             "Expand", lambda: self.context_item.setExpanded(True)
         )
         self.action = self.menu.addAction("Add to favorites", self.toggle_favorites)
-        self.details.favorite.clicked.connect(self.toggle_favorites)
         self.reset()
 
     def reset(self):
         self.generation += 1
+        self.date_generation += 1
+        self.cancelled.set()
+        self.cancelled = Event()
         self.loaded = False
         self.details_timer.stop()
         self.age_timer.stop()
@@ -244,8 +488,10 @@ class Paths(QWidget, FolderBrowser):
         self.expanded_paths.clear()
         self.expand_button.setEnabled(False)
         self.paths.clear()
+        self.mappings.reset()
         self.folder_stats.clear()
-        self.file_counts.clear()
+        self.server_stats.clear()
+        self.local_stats.clear()
         self.pending_paths.clear()
         self.folder_times = None
         self.loading_times = False
@@ -254,25 +500,51 @@ class Paths(QWidget, FolderBrowser):
         self.path_filter.setCurrentIndex(0)
         self.update_details()
 
+    def clear_dates(self):
+        self.cancelled.set()
+        self.cancelled = Event()
+        self.date_generation += 1
+        self.details_timer.stop()
+        self.expiration = self.dates.expires()
+        self.pending_paths = list(self.paths)
+        self.folder_times = None
+        self.loading_times = False
+        self.local_stats.clear()
+        self.server_stats.clear()
+        self.folder_stats.clear()
+        self.path_filter.setCurrentIndex(0)
+        self.apply_filter()
+        with QSignalBlocker(self.tree):
+            for item in self.paths.values():
+                item.setText(self.summary_column, "")
+                item.setData(self.summary_column, Qt.ItemDataRole.UserRole, None)
+
+    def reload_dates(self):
+        self.cancelled.set()
+        self.cancelled = Event()
+        self.dates = self.host.modification_dates()
+        self.folder_times = None
+        self.loading_times = False
+        super().reload_dates()
+        self.change_filter()
+
     def change_filter(self):
         if self.path_filter.currentData() and self.folder_times is None:
+            if self.pending_paths:
+                self.details_timer.start()
             self.filter_status.setText("Loading folder dates…")
             self.filter_status.show()
-            if not self.loading_times:
+            if not self.loading_times and self.roots:
                 self.loading_times = True
-                since = datetime.now(UTC) - timedelta(seconds=AGE_UNITS["month"])
-                self.request(
-                    api.FOLDER_TIMES, {"since": since.isoformat()}, self.receive_times
-                )
+                self.dates.load_filter(self, self.roots, self.cancelled)
             return
         self.apply_filter()
 
-    def receive_times(self, data):
+    def receive_times(self, generation, dates):
+        if generation != self.date_generation:
+            return
         self.loading_times = False
-        self.folder_times = {
-            folder_path(folder["path"]): datetime.fromisoformat(folder["mod_time"])
-            for folder in data["findFolders"]["folders"]
-        }
+        self.folder_times = dates
         self.apply_filter()
 
     def apply_filter(self):
@@ -285,7 +557,12 @@ class Paths(QWidget, FolderBrowser):
             self.visible_paths = set()
             now = datetime.now(UTC)
             for path, modified in self.folder_times.items():
-                if age_unit((now - modified).total_seconds()) == unit:
+                if isinstance(modified, datetime):
+                    matches = age_unit((now - modified).total_seconds()) == unit
+                else:
+                    self.expiration = min(self.expiration, modified.expires)
+                    matches = modified.matches(unit, now)
+                if matches:
                     self.visible_paths.add(path)
                     self.visible_paths.update(path.parents)
         for path, item in self.paths.items():
@@ -306,15 +583,22 @@ class Paths(QWidget, FolderBrowser):
 
     def load(self, uid, url, key):
         self.loaded = True
+        self.dates = self.host.modification_dates()
+        self.expiration = self.dates.expires()
+        self.roots = []
         self.url, self.key = url, key
         self.setting = favorite_paths_key(uid)
+        self.mappings.load(uid)
         self.favorites = set(self.settings.value(self.setting, type=list))
         self.set_active(True)
 
         def populate(data):
             for root in data["configuration"]["general"]["stashes"]:
+                self.roots.append(folder_path(root["path"]))
                 self.add_folder(self.tree, root["path"])
+            self.change_filter()
             self.expand_button.setEnabled(bool(self.favorites))
+            self.mappings.update_actions()
 
         self.request(api.LIBRARIES, {}, populate)
 
@@ -369,26 +653,19 @@ class Paths(QWidget, FolderBrowser):
         remove = bool(selected) and selected <= self.favorites
         label = "Remove from favorites" if remove else "Add to favorites"
         self.action.setText(label)
-        self.details.favorite.setText(label)
-        self.details.favorite.setEnabled(bool(selected))
+        self.details_changed.emit()
+
+    def properties(self):
+        selected = self.selected_paths()
         rows = []
         if len(selected) == 1:
             path = selected.pop()
-            rows.append(("Path", path))
-            if path in self.folder_stats:
-                count, modified = self.folder_stats[path]
-                files = self.file_counts[path]
-                rows.extend(
-                    [
-                        ("Files", str(files)),
-                        ("Subfolders", str(count - files)),
-                    ]
-                )
-                if modified:
-                    rows.append(("Modified", modified.astimezone().strftime("%x %X")))
-            elif self.paths[path].text(self.summary_column):
+            rows.append(("Server Path", path))
+            if self.server_stats.get(path):
+                rows.extend(folder_properties(*self.server_stats[path]))
+            elif path in self.server_stats:
                 rows.append(("Indexed", "No"))
         elif selected:
             rows.append(("Paths", str(len(selected))))
             rows.append(("Favorites", str(len(selected & self.favorites))))
-        self.details.show_details("", rows)
+        return rows

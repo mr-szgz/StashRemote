@@ -22,6 +22,9 @@ def execute(query):
 schema = build_client_schema(execute(get_introspection_query()))
 for operation in [
     api.QUEUE,
+    api.PERFORMERS,
+    api.UNTAGGED_SCENES,
+    api.ADD_PERFORMER,
     api.LOGS,
     api.SCAN,
     api.CLEAN,

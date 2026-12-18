@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-18
+
+### Added
+
+- Added **Performers** after **Paths** with Stash search and a portrait grid.
+- Added **Quick Tag Scenes** under **Tools** and **Quick Tag Performer** to the portrait menu. Search by name and aliases, edit the query, and add the performer to selected scenes across pages. Scenes that already include the performer stay hidden.
+- Added progress for scene searches and batch tagging above the **Activity** tabs.
+- Added **History** to **Activity** with recent paths from each instance’s logs, file details, local previews, and **Reveal in File Explorer** for mapped paths.
+- Added **Smart Scan Library** and **Smart Clean** drafts for folders modified within a date range.
+
+### Changed
+
+- Shared cached modification dates across **Paths** and task drafts, including mapped local files. Added **Clear Cache** to discard saved dates.
+
+### Fixed
+
+- Updated Windows shortcut icon paths when the artwork changes to prevent stale icons after upgrades.
+
 ## [0.13.0] - 2026-12-18
 
 ### Added

@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -7,21 +8,28 @@ from unittest.mock import Mock
 
 import pytest
 import qt_themes
-from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QDate, QEvent, QPoint, QSettings, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QMessageBox,
+    QPushButton,
     QSystemTrayIcon,
+    QTabBar,
     QTreeWidget,
 )
 
-from stashremote import api, profiles
-from stashremote.app import Window
-from stashremote.paths import folder_summary
+from stashremote import api, date_store, dates, profiles, windows_files
+from stashremote.app import Window, timestamp
+from stashremote.dates import ModificationDates
+from stashremote.history import log_paths
+from stashremote.paths import PathMappingDialog, folder_path, folder_summary
 from stashremote.tasks import (
     GENERATED_OPTIONS,
     SCAN_OPTIONS,
+    SmartPathSearch,
+    SmartTaskDialog,
     TaskDialog,
     task_options,
 )
@@ -66,6 +74,12 @@ def test_no_profile(qtbot, monkeypatch, tmp_path):
     qtbot.addWidget(window)
     assert session.value("theme") == "stash_brown"
     assert window.instances.count() == 0
+    window.history.load("demo", "http://localhost")
+    window.show_logs(
+        [{"time": TIME, "level": "Info", "message": "Reading /media/a.jpg"}]
+    )
+    assert len(window.history.rows) == 2
+    assert not (tmp_path / "history.sqlite3").exists()
     window.tabs.setCurrentIndex(2)
     window.close()
     profiles.save_instance(session, "demo", "http://localhost", "secret")
@@ -81,11 +95,20 @@ def test_no_profile(qtbot, monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def server():
+def server(request):
     requests = []
     jobs = [job("8", "RUNNING"), job("9", "READY")]
+    cast = {"21": {"5"}, "22": set(), "23": {"7"}}
+    if hasattr(request, "param"):
+        cast = {str(i): set() for i in range(request.param)}
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("ApiKey"), "GET", {}))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"P6\n1 1\n255\n\xff\x80\x00")
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             query = body["query"]
@@ -96,6 +119,33 @@ def server():
                 data = {
                     "jobQueue": jobs,
                 }
+            elif query == api.PERFORMERS:
+                performer = {
+                    "id": "7",
+                    "name": "Alex",
+                    "alias_list": ["A Smith", "Lex"],
+                    "disambiguation": "UK",
+                    "image_path": "/portrait",
+                }
+                data = {"findPerformers": {"count": 1, "performers": [performer]}}
+            elif query == api.UNTAGGED_SCENES:
+                scenes = [
+                    {"id": uid, "title": "Alex", "files": [{"path": f"/{uid}.mp4"}]}
+                    for uid, performers in cast.items()
+                    if body["variables"]["performer"] not in performers
+                ]
+                start = (body["variables"]["page"] - 1) * 250
+                data = {
+                    "findScenes": {
+                        "count": len(scenes),
+                        "scenes": scenes[start : start + 250],
+                    }
+                }
+            elif query == api.ADD_PERFORMER:
+                ids = body["variables"]["ids"]
+                for uid in ids:
+                    cast[uid].add(body["variables"]["performer"])
+                data = {"bulkSceneUpdate": [{"id": uid} for uid in ids]}
             elif query == api.TASKS["Optimize database"]:
                 data = {"optimiseDatabase": "14"}
                 jobs.append(
@@ -122,6 +172,20 @@ def server():
                 }
                 data = {
                     "directory": {"directories": directories[body["variables"]["path"]]}
+                }
+            elif query == api.FILE_DETAILS:
+                data = {
+                    "findFiles": {
+                        "files": [
+                            {
+                                "id": "42",
+                                "mod_time": TIME,
+                                "size": "12345",
+                                "created_at": TIME,
+                                "updated_at": TIME,
+                            }
+                        ]
+                    }
                 }
             elif query == api.FOLDER_TIMES:
                 now = datetime.now(UTC)
@@ -438,7 +502,7 @@ def test_task_details(qtbot, settings, server):
     window.show()
     qtbot.waitUntil(window.poll.isActive)
     window.poll.stop()
-    dock = window.task_details
+    dock = window.details
     assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
     assert window.queue.headerItem().text(5) == "Duration"
     jobs = [job("1", "READY"), job("2", "RUNNING")]
@@ -452,22 +516,131 @@ def test_task_details(qtbot, settings, server):
         Qt.MouseButton.LeftButton,
         pos=window.queue.visualItemRect(running).center(),
     )
-    assert dock.summary.text() == "Scan library\nRunning 12.5%"
+    assert [dock.properties.topLevelItem(i).text(1) for i in (1, 2, 3)] == [
+        "Scan library",
+        "Running",
+        "12.5%",
+    ]
     qtbot.waitUntil(lambda: running.text(5) != duration)
     jobs[1].update(status="FAILED", endTime="2026-12-18T11:22:03Z", error="Scan failed")
     window.show_queue(jobs)
     assert running.text(5) == "25:02:03"
     assert not window.duration_timer.isActive()
-    assert "Failed" in dock.summary.text()
+    assert dock.properties.topLevelItem(2).text(1) == "Failed"
     properties = dock.properties
     assert [
         properties.topLevelItem(i).text(0)
         for i in range(properties.topLevelItemCount())
-    ] == ["ID", "Added", "Started", "Ended", "Subtasks", "Error"]
-    assert properties.topLevelItem(5).text(1) == "Scan failed"
+    ] == [
+        "ID",
+        "Task",
+        "Status",
+        "Progress",
+        "Added",
+        "Started",
+        "Ended",
+        "Subtasks",
+        "Error",
+    ]
+    assert properties.topLevelItem(8).text(1) == "Scan failed"
     window.show_queue([])
     assert properties.topLevelItemCount() == 0
-    assert not dock.summary.text()
+
+
+def test_quick_tag(qtbot, settings, server, monkeypatch):
+    url, requests = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.show()
+    tabs = window.tabs
+    page = window.performers
+    tabs.setCurrentWidget(page)
+    page.search.setText("Al")
+    page.search.returnPressed.emit()
+    qtbot.waitUntil(
+        lambda: bool(page.grid.count()) and not page.grid.item(0).icon().isNull()
+    )
+    assert ("/graphql", None, api.PERFORMERS, {"q": "Al", "page": 1}) in requests
+    assert page.grid.item(0).text() == "Alex (UK)"
+
+    monkeypatch.setattr(page.menu, "popup", Mock())
+    page.context_menu(page.grid.visualItemRect(page.grid.item(0)).center())
+    (action,) = page.menu.actions()
+    assert action.text() == "Quick Tag Performer"
+    action.trigger()
+    tag = window.quick_tag
+    assert tabs.currentWidget() == tag
+    assert tabs.tabText(5) == "Quick Tag Scenes"
+    assert tag.search.text() == '"Alex" OR "A Smith" OR "Lex"'
+    qtbot.waitUntil(lambda: tag.scenes.topLevelItemCount() == 2)
+    assert not tag.add.isEnabled()
+    tag.scenes.setCurrentItem(tag.scenes.topLevelItem(0))
+    assert tag.add.isEnabled()
+    tag.search.setText('"Other Name"')
+    assert not tag.add.isEnabled()
+    tag.search.returnPressed.emit()
+    qtbot.waitUntil(lambda: tag.scenes.topLevelItemCount() == 2)
+    tag.select_all.click()
+    tag.add.click()
+    qtbot.waitUntil(lambda: tag.status.text() == "No matching scenes")
+    assert not tag.add.isEnabled()
+    assert (
+        "/graphql",
+        None,
+        api.ADD_PERFORMER,
+        {"ids": ["21", "22"], "performer": "7"},
+    ) in requests
+    assert (
+        requests.count(
+            (
+                "/graphql",
+                None,
+                api.UNTAGGED_SCENES,
+                {"q": '"Other Name"', "performer": "7", "page": 1},
+            )
+        )
+        == 2
+    )
+    tabs.tabBar().tabButton(5, QTabBar.ButtonPosition.RightSide).click()
+    assert tabs.count() == 5
+    window.quick_tag_action.trigger()
+    assert tabs.currentWidget() == tag
+    assert not tag.search.isEnabled()
+    qtbot.keyClicks(tag.picker, "Lex")
+    qtbot.waitUntil(lambda: tag.names.rowCount() == 1)
+    tag.completer.complete()
+    popup = tag.completer.popup()
+    popup.setCurrentIndex(popup.model().index(0, 0))
+    qtbot.keyClick(popup, Qt.Key.Key_Return)
+    assert tag.search.isEnabled()
+    qtbot.waitUntil(lambda: tag.status.text() == "No matching scenes")
+    window.close()
+    reopened = Window(settings)
+    qtbot.addWidget(reopened)
+    assert reopened.tabs.currentWidget() == reopened.performers
+
+
+@pytest.mark.parametrize("server", [501], indirect=True)
+def test_paginated_tagging(qtbot, settings, server):
+    url, requests = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.open_quick_tag(
+        {"id": "7", "name": "Alex", "alias_list": [], "disambiguation": None}
+    )
+    tag = window.quick_tag
+    qtbot.waitUntil(tag.select_all.isEnabled)
+    assert [r[3]["page"] for r in requests if r[2] == api.UNTAGGED_SCENES] == [1, 2, 3]
+    tag.select_all.click()
+    tag.add.click()
+    assert window.progress.maximum() == 501
+    assert not window.progress.isHidden()
+    qtbot.waitUntil(lambda: tag.status.text() == "No matching scenes")
+    batches = [r[3]["ids"] for r in requests if r[2] == api.ADD_PERFORMER]
+    assert [len(batch) for batch in batches] == [100] * 5 + [1]
+    assert window.progress.isHidden()
 
 
 def test_management(qtbot, settings, server):
@@ -483,6 +656,7 @@ def test_management(qtbot, settings, server):
         "Plugins",
         "Tasks",
         "Paths",
+        "Performers",
     ]
     tabs.tabBar().moveTab(1, 0)
     general, defaults = window.settings_docks
@@ -571,6 +745,281 @@ def test_activity_dock(qtbot, settings, server):
     dock.toggleViewAction().trigger()
     qtbot.waitUntil(window.log_poll.isActive)
     assert [r[2] for r in requests].count(api.LOGS) == 2
+
+
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        (
+            r'error processing "D:\\Photo Album\\One.JPG": missing',
+            [("Image", r"D:\Photo Album\One.JPG"), ("Folder", r"D:\Photo Album")],
+        ),
+        (
+            r"Queueing file \\nas\media\some films\1.wEbM for scanning",
+            [
+                ("Video", r"\\nas\media\some films\1.wEbM"),
+                ("Folder", r"\\nas\media\some films"),
+            ],
+        ),
+        (
+            "/media/old moved to /media/new. Updating path...",
+            [("Folder", "/media/old"), ("Folder", "/media/new")],
+        ),
+        (
+            "Skipping directory /media/S1.01 as it matches video excludes",
+            [("Folder", "/media/S1.01")],
+        ),
+        (
+            "/media/Photos doesn't exist. Creating new folder entry...",
+            [("Folder", "/media/Photos")],
+        ),
+        (
+            'Marking contained folder "/media/Photo Album" to clean',
+            [("Folder", "/media/Photo Album")],
+        ),
+        ("Processing /media/track.srt", []),
+        ("GET /graphql 200", []),
+        ("Downloading https://example.org/cover.jpg", []),
+        ("Processing /media/../other/cover.jpg", []),
+    ],
+)
+def test_log_paths(message, expected):
+    assert [(kind, str(path)) for kind, path in log_paths(message)] == expected
+
+
+def test_history_windows_paths(qtbot, settings):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    history = window.history
+    history.set_mappings({"C:/Media": r"\\nas\share"})
+    history.observe(TIME, r"Processing queued file c:\media\Album, Vol 1\Clip.mp4")
+    history.observe(TIME, "Processing queued file C:/MEDIA/Album, Vol 1/clip.MP4")
+    assert len(history.rows) == 2
+    assert {row.text(2) for row in history.rows.values()} == {
+        r"\\nas\share\Album, Vol 1",
+        r"\\nas\share\Album, Vol 1\Clip.mp4",
+    }
+
+
+def test_shared_details(qtbot, settings, server):
+    profiles.save_instance(settings, "local", server[0], "")
+    assets = Path(__file__).parents[1] / "assets"
+    settings.setValue("instances/local/pathMappings", {"/media": str(assets)})
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.log_poll.isActive)
+    window.poll.stop()
+    window.log_poll.stop()
+    dock = window.details
+    assert dock.windowTitle() == "Details"
+    assert not dock.widget().findChildren(QPushButton)
+
+    def properties():
+        table = dock.properties
+        return {
+            table.topLevelItem(i).text(0): table.topLevelItem(i).text(1)
+            for i in range(table.topLevelItemCount())
+        }
+
+    window.queue.setCurrentItem(window.queue.topLevelItem(0))
+    assert "ID" in properties()
+    history = window.history
+    window.activity_tabs.setCurrentWidget(history)
+    path = "/media/stashremote-clean.png"
+    entry = {"time": TIME, "level": "Info", "message": f"Processing queued file {path}"}
+    window.show_logs([entry])
+    image = history.rows[folder_path(path)]
+    history.table.setCurrentItem(image)
+    window.show_queue([job("8", "RUNNING")])
+    qtbot.waitUntil(dock.preview.isVisible)
+    assert not dock.preview.pixmap().isNull()
+    qtbot.waitUntil(lambda: "Server size" in properties())
+    assert {
+        "Type": "Image",
+        "Server Path": path,
+        "Mapped Path": str(assets / "stashremote-clean.png"),
+        "Last Seen": timestamp(TIME),
+        "Server size": "12,345 bytes",
+        "Server modified": timestamp(TIME),
+        "Local size": f"{(assets / 'stashremote-clean.png').stat().st_size:,} bytes",
+        "Local modified": datetime.fromtimestamp(
+            (assets / "stashremote-clean.png").stat().st_mtime
+        ).strftime("%x %X"),
+    }.items() <= properties().items()
+    later = "2026-12-17T10:23:01Z"
+    window.show_logs([entry | {"time": later}])
+    assert properties()["Last Seen"] == timestamp(later)
+    history.table.setCurrentItem(history.rows[folder_path("/media")])
+    assert properties()["Type"] == "Folder"
+    qtbot.waitUntil(
+        lambda: "Server files" in properties() and "Local items" in properties()
+    )
+    assert properties()["Server files"] == "3"
+    assert properties()["Server subfolders"] == "1"
+    assert properties()["Local items"] == str(len(list(assets.iterdir())))
+    assert "Latest file change" in properties()
+    dock.show_preview(dock.serial - 1, QImage(12, 12, QImage.Format.Format_RGB32))
+    assert dock.preview.isHidden()
+    window.activity_tabs.setCurrentIndex(0)
+    assert properties()["ID"] == "8"
+    window.tabs.setCurrentWidget(window.paths)
+    qtbot.waitUntil(lambda: "/media" in window.paths.folder_stats)
+    window.paths.tree.setCurrentItem(window.paths.paths["/media"])
+    assert properties()["Server Path"] == "/media"
+    qtbot.waitUntil(lambda: "Local items" in properties())
+    assert properties()["Server files"] == "3"
+    assert properties()["Mapped Path"] == str(assets)
+    assert properties()["Local items"] == str(len(list(assets.iterdir())))
+    window.activity_tabs.setCurrentWidget(history)
+    assert properties()["Type"] == "Folder"
+    history.filter.setCurrentText("Videos")
+    assert properties()["Server Path"] == "/media"
+
+
+def test_activity_history(qtbot, settings, server, monkeypatch):
+    monkeypatch.setattr(
+        "stashremote.windows_files.thumbnail",
+        lambda *_: QImage(10, 10, QImage.Format.Format_RGB32),
+    )
+    profiles.save_instance(settings, "local", server[0], "")
+    settings.setValue(
+        "instances/local/pathMappings",
+        {"/media": "D:/Media", "/media/Album": "E:/My Album"},
+    )
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.log_poll.isActive)
+    window.log_poll.stop()
+    tabs = window.activity_tabs
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Logs", "History"]
+    history = window.history
+    tabs.setCurrentWidget(history)
+    table = history.table
+    assert table.isVisible() and not window.logs.isVisible()
+    later = "2026-12-17T10:23:01Z"
+
+    def entry(message, time=TIME):
+        return {"time": time, "level": "Info", "message": message}
+
+    clip = entry("Processing queued file /media/Album/My clip.mp4")
+    entries = [
+        clip,
+        entry("Calculating fingerprints for /media/Album/image.jpg ..."),
+        entry("Scanning folder /media2/Photos"),
+        clip,
+    ]
+    window.show_logs(entries)
+    assert table.topLevelItemCount() == 4
+    video = history.rows[folder_path("/media/Album/My clip.mp4")]
+    folder = history.rows[folder_path("/media/Album")]
+    unmapped = history.rows[folder_path("/media2/Photos")]
+    assert video.text(2) == r"E:\My Album\My clip.mp4"
+    assert folder.text(2) == r"E:\My Album"
+    assert unmapped.text(2) == ""
+    history.filter.setCurrentText("Videos")
+    assert not video.isHidden() and folder.isHidden()
+    window.show_logs([clip | {"time": later}, *entries])
+    window.show_logs([clip])
+    assert table.topLevelItemCount() == 4
+    assert video.text(3) == folder.text(3) == timestamp(later)
+    window.clear_output.click()
+    assert table.topLevelItemCount() == 4
+    history.filter.setCurrentIndex(0)
+    monkeypatch.setattr(history.menu, "popup", Mock())
+    launch = Mock()
+    monkeypatch.setattr("stashremote.history.subprocess.Popen", launch)
+    for item in (unmapped, folder, video):
+        table.scrollToItem(item)
+        history.context_menu(table.visualItemRect(item).center())
+        assert history.reveal.isEnabled() == bool(item.text(2))
+        if item is not unmapped:
+            history.reveal.trigger()
+            launch.assert_called_with(["explorer.exe", "/select,", item.text(2)])
+    qtbot.waitUntil(lambda: ("File ID", "42") in window.details.server_rows)
+    window.tabs.setCurrentWidget(window.paths)
+    mappings = window.paths.mappings
+    mappings.table.setCurrentItem(
+        mappings.table.findItems("/media/Album", Qt.MatchFlag.MatchExactly)[0]
+    )
+    mappings.remove_button.click()
+    assert video.text(2) == r"D:\Media\Album\My clip.mp4"
+    profiles.save_instance(settings, "another", server[0], "")
+    window.load_instances()
+    assert table.topLevelItemCount() == 0
+    qtbot.waitUntil(lambda: "/media" in window.paths.folder_stats)
+    qtbot.waitUntil(window.log_poll.isActive)
+    qtbot.waitUntil(window.generation.widget().isEnabled)
+
+
+def test_persistent_history(qtbot, settings, server):
+    profiles.save_instance(settings, "first", server[0], "")
+    settings.setValue("instances/first/pathMappings", {"/media": "D:/Old"})
+    settings.sync()
+    photo = {"time": TIME, "level": "Info", "message": "Reading /media/a.jpg"}
+    video = {"time": TIME, "level": "Info", "message": "Reading /media/b.mp4"}
+    later = "2026-12-17T10:30:00Z"
+    latest = "2026-12-17T10:31:00Z"
+
+    def wait_for_instance(window):
+        qtbot.waitUntil(window.poll.isActive)
+        qtbot.waitUntil(window.generation.widget().isEnabled)
+        window.poll.stop()
+
+    def launch():
+        window = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+        qtbot.addWidget(window)
+        wait_for_instance(window)
+        return window
+
+    first = launch()
+    first.show_logs([photo, video])
+    first.show_logs([photo | {"time": later}, photo])
+    first.clear_cache_button.click()
+    first.clear_output.click()
+    assert len(first.history.rows) == 3
+    first.close()
+    settings.setValue("instances/first/pathMappings", {"/media": "D:/New"})
+    settings.sync()
+    second = launch()
+    history = second.history
+    assert len(history.rows) == 3
+    assert history.rows[folder_path("/media/a.jpg")].text(2) == r"D:\New\a.jpg"
+    assert history.rows[folder_path("/media")].text(3) == timestamp(later)
+    second.show_logs([photo, video])
+    assert history.rows[folder_path("/media/a.jpg")].text(3) == timestamp(later)
+    profiles.save_instance(second.settings, "other", server[0], "")
+    second.load_instances()
+    wait_for_instance(second)
+    assert not history.rows and not history.clear_button.isEnabled()
+    second.show_logs([video])
+    second.instances.setCurrentIndex(second.instances.findData("first"))
+    wait_for_instance(second)
+    assert len(history.rows) == 3
+    second.show_logs([photo, video])
+    history.filter.setCurrentText("Images")
+    history.clear_button.click()
+    assert not history.rows and not history.clear_button.isEnabled()
+    assert second.logs.topLevelItemCount() == 2
+    second.instances.setCurrentIndex(second.instances.findData("other"))
+    wait_for_instance(second)
+    assert len(history.rows) == 2
+    second.instances.setCurrentIndex(second.instances.findData("first"))
+    wait_for_instance(second)
+    second.close()
+    third = launch()
+    third.show_logs([photo, video, photo | {"time": later}])
+    assert not third.history.rows
+    third.show_logs([photo | {"time": latest}])
+    assert len(third.history.rows) == 2
+    assert third.history.rows[folder_path("/media/a.jpg")].text(3) == timestamp(latest)
+    third.history.store.remove("first")
+    cutoff, rows = third.history.store.load("first", server[0])
+    assert cutoff is None and not list(rows)
 
 
 def test_activity_actions(qtbot, settings, monkeypatch):
@@ -789,6 +1238,138 @@ def task_window(qtbot, settings, server, monkeypatch):
     return window, requests, open_dialog
 
 
+@pytest.mark.parametrize(
+    "button,title,operation,checks",
+    [
+        ("Smart Scan Library", "Scan library", api.SCAN, DEFAULTS),
+        (
+            "Smart Clean",
+            "Clean library",
+            api.CLEAN,
+            {"dryRun": False, "ignoreZipFileContents": False},
+        ),
+    ],
+)
+def test_smart_task(qtbot, task_window, button, title, operation, checks):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    window.tabs.setCurrentWidget(tasks)
+    tasks.buttons[button].click()
+    dialog = window.findChild(SmartTaskDialog)
+    assert dialog.isVisible()
+    assert not dialog.findChildren(QTreeWidget)
+    today = QDate.currentDate()
+    dialog.start.setDate(today.addDays(-60))
+    dialog.end.setDate(today.addDays(-30))
+    dialog.submit.click()
+    qtbot.waitUntil(dialog.submit.isEnabled)
+    assert dialog.status.text() == "No matching folders"
+    assert tasks.drafts.topLevelItemCount() == 0
+    dialog.start.setDate(today.addDays(-14))
+    assert not dialog.submit.isEnabled()
+    dialog.end.setDate(today.addDays(-3))
+    dialog.submit.click()
+    qtbot.waitUntil(lambda: tasks.drafts.topLevelItemCount() == 1)
+    paths = ["/media/subfolder", "/other"]
+    draft = tasks.drafts.currentItem().task
+    assert draft["title"] == title
+    assert draft["paths"] == paths
+    edit = open_dialog(None)
+    assert set(edit.selected_paths()) == set(paths)
+    edit.reject()
+    tasks.queue_button.click()
+    qtbot.waitUntil(window.poll.isActive)
+    assert [r[3] for r in requests if r[2] == operation] == [
+        {"input": checks | {"paths": paths}}
+    ]
+
+
+@pytest.mark.parametrize(
+    "button,operation", [("Smart Scan Library", api.SCAN), ("Smart Clean", api.CLEAN)]
+)
+def test_smart_mapped_files(qtbot, task_window, tmp_path, button, operation):
+    window, requests, _ = task_window
+    root = tmp_path / "mapped"
+    override = tmp_path / "override"
+    override.mkdir()
+    today = QDate.currentDate()
+    start = today.addDays(-14)
+    end = today.addDays(-3)
+    first = start.startOfDay().toMSecsSinceEpoch() * 1_000_000
+    stop = end.addDays(1).startOfDay().toMSecsSinceEpoch() * 1_000_000
+
+    def write(path, modified):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"test")
+        os.utime(path, ns=(modified, modified))
+
+    write(root / "subfolder" / "old.jpg", first - 100)
+    write(root / "subfolder" / "deep" / "shadowed.jpg", first)
+    write(root / "New Folder" / "first.mp4", first)
+    write(root / "New Folder" / "last.jpg", stop - 100)
+    write(root / "New Folder" / "newer.mp4", stop)
+    write(root / "excluded" / "late.mp4", stop)
+    write(override / "nested" / "image.png", stop - 100)
+    window.settings.setValue(
+        "instances/local/pathMappings",
+        {
+            "/media": str(root),
+            "/media/subfolder/deep": str(override),
+            "/archive": str(root),
+        },
+    )
+    tasks = window.tasks
+    window.tabs.setCurrentWidget(tasks)
+    tasks.buttons[button].click()
+    dialog = window.findChild(SmartTaskDialog)
+    dialog.start.setDate(start)
+    dialog.end.setDate(end)
+    dialog.submit.click()
+    qtbot.waitUntil(lambda: tasks.drafts.topLevelItemCount() == 1)
+    paths = ["/media/New Folder", "/media/subfolder/deep/nested", "/other"]
+    assert tasks.drafts.currentItem().task["paths"] == paths
+    tasks.queue_button.click()
+    qtbot.waitUntil(window.poll.isActive)
+    assert [r[3]["input"]["paths"] for r in requests if r[2] == operation] == [paths]
+
+
+def test_smart_windows_subtree(tmp_path):
+    nested = tmp_path / "Albums" / "New Folder"
+    nested.mkdir(parents=True)
+    (nested / "new.jpg").write_bytes(b"new")
+    (tmp_path / "ignored.mp4").write_bytes(b"other library")
+    today = QDate.currentDate()
+    search = SmartPathSearch(
+        [folder_path("D:/Library/Albums")],
+        ModificationDates({"d:/library": str(tmp_path)}),
+        [],
+        today,
+        today,
+    )
+    paths = []
+    search.completed.connect(paths.extend)
+    search.run()
+    assert paths == [r"D:\Library\Albums\New Folder"]
+
+
+def test_smart_empty_and_unavailable_mappings(qtbot, task_window, tmp_path):
+    window, _, _ = task_window
+    window.settings.setValue(
+        "instances/local/pathMappings",
+        {
+            "/media/subfolder": str(tmp_path),
+            "/other": str(tmp_path / "offline"),
+        },
+    )
+    window.tasks.buttons["Smart Clean"].click()
+    dialog = window.findChild(SmartTaskDialog)
+    dialog.start.setDate(QDate.currentDate().addDays(-16))
+    dialog.end.setDate(QDate.currentDate().addDays(-2))
+    dialog.submit.click()
+    qtbot.waitUntil(lambda: window.tasks.drafts.topLevelItemCount() == 1)
+    assert window.tasks.drafts.currentItem().task["paths"] == ["/other"]
+
+
 @pytest.mark.parametrize("submitted", [False, True])
 def test_duplicate_on_tasks(qtbot, task_window, submitted):
     window, requests, open_dialog = task_window
@@ -860,7 +1441,7 @@ def test_task_menu_and_delete(task_window, monkeypatch):
     assert confirm.call_count == 2
     assert drafts.topLevelItemCount() == 2
     assert not tasks.delete_button.isEnabled()
-    assert not window.task_details.summary.text()
+    assert not window.details.properties.topLevelItemCount()
     assert requests == before
 
 
@@ -1117,7 +1698,7 @@ def test_server_jobs(qtbot, task_window):
     qtbot.waitUntil(window.poll.isActive)
     item = next(row for row in window.rows() if row.text(0) == "11")
     window.queue.setCurrentItem(item)
-    properties = window.task_details.properties
+    properties = window.details.properties
 
     def settings_rows():
         return {
@@ -1158,21 +1739,19 @@ def test_server_jobs(qtbot, task_window):
     sent = tasks.drafts.topLevelItem(0)
     assert sent.text(2) == "11"
     tasks.drafts.setCurrentItem(sent)
-    assert window.task_details.summary.text() == "Clean library"
-    assert settings_rows() == {"Job ID": "11", **expected}
+    assert settings_rows() == {"Task": "Clean library", "Job ID": "11", **expected}
     window.tabs.setCurrentWidget(window.queue_page)
     assert settings_rows()["ID"] == "11"
     window.tabs.setCurrentWidget(tasks)
-    assert settings_rows() == {"Job ID": "11", **expected}
+    assert settings_rows() == {"Task": "Clean library", "Job ID": "11", **expected}
     assert not tasks.queue_button.isEnabled()
     tasks.edit_button.click()
     check_details()
     tasks.buttons["Generate covers"].click()
     assert tasks.drafts.topLevelItemCount() == 2
-    assert window.task_details.summary.text() == "Generate covers"
-    assert not settings_rows()
+    assert settings_rows() == {"Task": "Generate covers"}
     tasks.drafts.clearSelection()
-    assert not window.task_details.summary.text()
+    assert not settings_rows()
     tasks.show_server.click()
     assert tasks.drafts.topLevelItemCount() == 1
     assert tasks.drafts.topLevelItem(0).text(0) == "Generate covers"
@@ -1198,9 +1777,9 @@ def test_scan_draft(qtbot, task_window):
     assert tasks.drafts.headerItem().text(0) == "Task"
     assert tasks.drafts.headerItem().text(1) == "Paths"
     assert tasks.drafts.currentItem().text(1) == "/media/subfolder"
-    properties = window.task_details.properties
-    assert properties.topLevelItem(0).text(1) == "/media/subfolder"
-    assert properties.topLevelItem(1).text(1) == "3 days"
+    properties = window.details.properties
+    assert properties.topLevelItem(1).text(1) == "/media/subfolder"
+    assert properties.topLevelItem(2).text(1) == "3 days"
     assert not any(query == api.SCAN for _, _, query, _ in requests)
     tasks.load("other")
     assert tasks.drafts.topLevelItemCount() == 0
@@ -1571,6 +2150,237 @@ def test_dismiss_scan(task_window):
     )
 
 
+def test_path_mappings(qtbot, settings, server, monkeypatch, tmp_path):
+    profiles.save_instance(settings, "local", server[0], "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    page = window.paths
+    window.tabs.setCurrentWidget(page)
+    mappings = page.mappings
+    table = mappings.table
+    qtbot.waitUntil(mappings.add_button.isEnabled)
+    assert not mappings.remove_button.isEnabled()
+    monkeypatch.setattr(mappings.menu, "popup", Mock())
+    mappings.context_menu(QPoint(1, 1))
+    assert mappings.add_action.isEnabled() and not mappings.remove_action.isEnabled()
+    mappings.add_action.trigger()
+    dialog = page.findChild(PathMappingDialog)
+    root = dialog.tree.topLevelItem(0)
+    root.setExpanded(True)
+    qtbot.waitUntil(lambda: root.childCount() == 1)
+    dialog.tree.setCurrentItem(root.child(0))
+    picker = Mock(side_effect=["", str(tmp_path), ""])
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", picker)
+    dialog.browse.click()
+    assert not dialog.save.isEnabled()
+    dialog.browse.click()
+    dialog.browse.click()
+    assert dialog.local.text() == str(tmp_path)
+    dialog.save.click()
+    assert table.topLevelItemCount() == 1
+    assert table.topLevelItem(0).text(0) == "/media/subfolder"
+    assert table.topLevelItem(0).text(1) == str(tmp_path)
+    reopened = QSettings(settings.fileName(), QSettings.Format.IniFormat)
+    assert reopened.value("instances/local/pathMappings") == {
+        "/media/subfolder": str(tmp_path)
+    }
+    mappings.add_button.click()
+    dialog = next(d for d in page.findChildren(PathMappingDialog) if d.isVisible())
+    root = dialog.tree.topLevelItem(0)
+    root.setExpanded(True)
+    qtbot.waitUntil(lambda: root.childCount() == 1)
+    dialog.tree.setCurrentItem(root.child(0))
+    dialog.local.setText(str(tmp_path.parent))
+    dialog.save.click()
+    assert table.topLevelItemCount() == 1
+    assert table.topLevelItem(0).text(1) == str(tmp_path.parent)
+    profiles.save_instance(settings, "second", server[0], "")
+    window.load_instances()
+    qtbot.waitUntil(mappings.add_button.isEnabled)
+    assert table.topLevelItemCount() == 0
+    mappings.add_button.click()
+    next(d for d in page.findChildren(PathMappingDialog) if d.isVisible()).reject()
+    assert table.topLevelItemCount() == 0
+    window.instances.setCurrentIndex(window.instances.findData("local"))
+    qtbot.waitUntil(mappings.add_button.isEnabled)
+    assert table.topLevelItem(0).text(1) == str(tmp_path.parent)
+    mappings.context_menu(table.visualItemRect(table.topLevelItem(0)).center())
+    assert mappings.remove_action.isEnabled()
+    mappings.remove_action.trigger()
+    assert table.topLevelItemCount() == 0
+    assert not mappings.remove_button.isEnabled()
+    window.refresh_current()
+    qtbot.waitUntil(mappings.add_button.isEnabled)
+    assert table.topLevelItemCount() == 0
+
+
+def test_shared_modified_dates(qtbot, task_window, tmp_path, monkeypatch):
+    window, requests, open_dialog = task_window
+    root = tmp_path / "local"
+    child = root / "subfolder"
+    child.mkdir(parents=True)
+    (child / "deep").mkdir()
+    now = datetime.now(UTC)
+
+    def write(path, age):
+        path.touch()
+        stamp = (now - age).timestamp()
+        os.utime(path, (stamp, stamp))
+
+    write(root / "recent.jpg", timedelta(minutes=4))
+    write(root / "older.mp4", timedelta(days=5))
+    write(child / "movie.mp4", timedelta(weeks=2))
+    window.settings.setValue(
+        "instances/local/pathMappings",
+        {"/media": str(root), "/other": str(tmp_path / "offline")},
+    )
+    read = Mock(wraps=windows_files.iter_directory)
+    monkeypatch.setattr(windows_files, "iter_directory", read)
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(dates, "time", clock)
+    monkeypatch.setattr(date_store, "time", clock)
+    page = window.paths
+    window.tabs.setCurrentWidget(page)
+    qtbot.waitUntil(lambda: len(page.folder_stats) == 2)
+    item = page.paths["/media"]
+    assert item.text(2) == "(3 items, modified 4 minutes ago)"
+    assert page.paths["/other"].text(2) == "(0 items, modified 2 hours ago)"
+    item.setExpanded(True)
+    qtbot.waitUntil(lambda: "/media/subfolder" in page.local_stats)
+    page.path_filter.setCurrentText("Modified Minutes Ago")
+    qtbot.waitUntil(lambda: page.folder_times is not None)
+    assert not item.isHidden() and item.child(0).isHidden()
+    page.path_filter.setCurrentText("Modified Days Ago")
+    assert not item.isHidden() and item.child(0).isHidden()
+    page.path_filter.setCurrentText("Modified Weeks Ago")
+    assert not item.child(0).isHidden() and not page.paths["/other"].isHidden()
+    assert read.call_count == 3
+    window.settings.setValue("instances/local/favoritePaths", ["/media/subfolder"])
+    for index in (0, 1):
+        dialog = open_dialog(index)
+        dialog.scope.setCurrentIndex(1)
+        qtbot.waitUntil(dialog.select_modified.isEnabled)
+        for label in ("Minutes ago", "Days ago"):
+            dialog.modified_unit.setCurrentText(label)
+            dialog.select_modified.click()
+            assert dialog.selected_paths() == ["/media"]
+            dialog.deselect_modified.click()
+            assert not dialog.selected_paths()
+        dialog.modified_unit.setCurrentText("Hours ago")
+        dialog.select_modified.click()
+        assert dialog.selected_paths() == ["/other"]
+        dialog.deselect_modified.click()
+        dialog.modified_scope.setCurrentText("Favourite Paths")
+        qtbot.waitUntil(dialog.select_modified.isEnabled)
+        dialog.modified_unit.setCurrentText("Weeks ago")
+        dialog.select_modified.click()
+        assert dialog.selected_paths() == ["/media/subfolder"]
+        dialog.deselect_modified.click()
+        assert not dialog.selected_paths()
+        dialog.reject()
+    window.tasks.buttons["Smart Scan Library"].click()
+    smart = window.findChild(SmartTaskDialog)
+    smart.start.setDate(QDate.currentDate().addDays(-6))
+    smart.end.setDate(QDate.currentDate().addDays(-4))
+    smart.submit.click()
+    qtbot.waitUntil(lambda: window.tasks.drafts.topLevelItemCount() == 1)
+    assert window.tasks.drafts.currentItem().task["paths"] == ["/media"]
+    assert read.call_count == 3
+    assert sum(r[2] == api.FOLDER_TIMES for r in requests) == 1
+    assert sum(r[2].startswith("query FolderDetails") for r in requests) == 2
+    write(child / "brand new.jpg", timedelta(minutes=8))
+    clock.return_value += dates.TTL + 1
+    window.tabs.setCurrentWidget(page)
+    qtbot.waitUntil(lambda: "8 minutes ago" in item.child(0).text(2))
+    qtbot.waitUntil(lambda: page.folder_times is not None)
+    assert read.call_count == 6
+    assert sum(r[2] == api.FOLDER_TIMES for r in requests) == 2
+    window.refresh_current()
+    qtbot.waitUntil(lambda: "/media" in page.local_stats)
+    assert read.call_count == 6
+    mappings = page.mappings
+    mappings.table.setCurrentItem(
+        mappings.table.findItems("/media", Qt.MatchFlag.MatchExactly)[0]
+    )
+    mappings.remove_button.click()
+    qtbot.waitUntil(lambda: "/media" not in page.local_stats)
+    assert "2 hours ago" in page.paths["/media"].text(2)
+
+
+def test_date_cache_isolation(settings):
+    url = "http://localhost"
+    first = date_store.DateStore(settings, "one", url, {})
+    second = date_store.DateStore(settings, "two", url, {})
+    rows = [("/media", dates.time() + dates.TTL, [1, 2, None], None)]
+    first.write("details", rows)
+    assert not list(second.read("details"))
+    second.write("details", rows)
+    first.clear()
+    first.write("details", rows)
+    assert not list(first.read("details"))
+    assert list(second.read("details")) == rows
+    changed = date_store.DateStore(settings, "two", url, {"/media": "C:/Media"})
+    assert not list(changed.read("details"))
+
+
+def test_date_cache_across_launches(qtbot, settings, server, tmp_path, monkeypatch):
+    url, requests = server
+    profiles.save_instance(settings, "local", url, "")
+    root = tmp_path / "library"
+    child = root / "empty"
+    child.mkdir(parents=True)
+    media = root / "photo.png"
+    media.touch()
+    settings.setValue("instances/local/pathMappings", {"/media": str(root)})
+    settings.sync()
+    read = Mock(wraps=windows_files.iter_directory)
+    monkeypatch.setattr(windows_files, "iter_directory", read)
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(dates, "time", clock)
+    monkeypatch.setattr(date_store, "time", clock)
+
+    def launch():
+        window = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+        qtbot.addWidget(window)
+        page = window.paths
+        window.tabs.setCurrentWidget(page)
+        qtbot.waitUntil(lambda: "/media" in page.local_stats)
+        page.path_filter.setCurrentText("Modified Minutes Ago")
+        qtbot.waitUntil(lambda: page.folder_times is not None)
+        qtbot.waitUntil(window.generation.widget().isEnabled)
+        assert page.folder_times[folder_path("/media/empty")].count == 0
+        return window
+
+    first = launch()
+    assert read.call_count == 2
+    first.close()
+    clock.return_value += dates.TTL - 1
+    original = media.stat().st_mtime_ns
+    media.unlink()
+    second = launch()
+    assert second.paths.local_stats["/media"].times[0] == original
+    second.refresh_button.click()
+    qtbot.waitUntil(lambda: "/media" in second.paths.local_stats)
+    assert read.call_count == 2
+    assert sum(r[2] == api.FOLDER_TIMES for r in requests) == 1
+    assert sum(r[2].startswith("query FolderDetails") for r in requests) == 1
+    second.close()
+    clock.return_value += 1
+    third = launch()
+    assert read.call_count == 4
+    assert not third.paths.local_stats["/media"].times
+    assert sum(r[2] == api.FOLDER_TIMES for r in requests) == 2
+    third.clear_cache_button.click()
+    assert not third.paths.local_stats
+    assert third.paths.mappings.table.topLevelItemCount() == 1
+    assert read.call_count == 4
+    third.close()
+    fourth = launch()
+    assert read.call_count == 6
+    assert sum(r[2] == api.FOLDER_TIMES for r in requests) == 3
+    fourth.close()
+
+
 def test_path_filter(qtbot, settings, server):
     url, requests = server
     profiles.save_instance(settings, "local", url, "")
@@ -1642,10 +2452,10 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
     window.show()
     qtbot.waitUntil(window.poll.isActive)
     page = window.paths
-    dock = window.path_details
+    dock = window.details
     window.tabs.setCurrentWidget(page)
     assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
-    assert not dock.favorite.isEnabled()
+    assert not dock.widget().findChildren(QPushButton)
     qtbot.waitUntil(lambda: "/media" in page.paths)
     root = page.paths["/media"]
     assert root.text(0) == "☆"
@@ -1659,7 +2469,7 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
         "3",
         "1",
     ]
-    dock.favorite.click()
+    page.action.trigger()
     assert root.text(0) == "★"
     assert page.expand_button.isEnabled()
     assert root.foreground(0).color().name() == "#52d681"
@@ -1686,14 +2496,14 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
     assert page.action.text() == "Add to favorites"
     page.action.trigger()
     assert root.text(0) == child.text(0) == "★"
-    assert dock.favorite.text() == "Remove from favorites"
-    dock.favorite.click()
+    assert page.action.text() == "Remove from favorites"
+    page.action.trigger()
     assert root.text(0) == child.text(0) == "☆"
     assert child.foreground(0).color().name() == "#888888"
     page.tree.clearSelection()
-    assert not dock.favorite.isEnabled()
+    assert not dock.properties.topLevelItemCount()
     page.tree.setCurrentItem(root)
-    dock.favorite.click()
+    page.action.trigger()
     window.tabs.tabBar().moveTab(3, 0)
     window.close()
     reopened = Window(settings)

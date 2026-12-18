@@ -1,12 +1,22 @@
 import json
-from datetime import date
+from datetime import UTC, date, datetime
+from threading import Event
 from time import time_ns
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, Qt
+from PySide6.QtCore import (
+    QDate,
+    QDateTime,
+    QObject,
+    QSignalBlocker,
+    Qt,
+    QThreadPool,
+    Signal,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
@@ -16,6 +26,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QLayout,
     QLineEdit,
     QListWidget,
@@ -32,7 +43,12 @@ from PySide6.QtWidgets import (
 )
 
 from . import api
-from .paths import AGE_UNITS, FolderBrowser, favorite_paths_key
+from .paths import (
+    AGE_UNITS,
+    FolderBrowser,
+    favorite_paths_key,
+    folder_path,
+)
 
 TASKS = {
     "Scan library": api.SCAN,
@@ -40,6 +56,8 @@ TASKS = {
     "Clean generated files": api.CLEAN_GENERATED,
     **api.TASKS,
 }
+
+SMART_TASKS = {"Smart Scan Library": "Scan library", "Smart Clean": "Clean library"}
 
 QUEUE_TITLES = {
     "Scanning...": "Scan library",
@@ -268,7 +286,7 @@ class Tasks(QWidget):
         grid = QGridLayout()
         layout.addLayout(grid)
         self.buttons = {}
-        for i, title in enumerate(TASKS):
+        for i, title in enumerate([*TASKS, *SMART_TASKS]):
             if title in api.TASKS:
                 button = QPushButton(title)
                 button.clicked.connect(
@@ -281,7 +299,7 @@ class Tasks(QWidget):
                 button.clicked.connect(
                     lambda checked=False, name=title: self.open_task(name)
                 )
-            grid.addWidget(button, i // 4, i % 4)
+            grid.addWidget(button, i // 3, i % 3)
             self.buttons[title] = button
         self.show_server = QCheckBox("Show server jobs")
         self.show_server.toggled.connect(
@@ -427,10 +445,13 @@ class Tasks(QWidget):
             self.duplicate_task(task)
             return
         title = QUEUE_TITLES[job["description"]]
+        self.save(self.default_task(title, []))
+
+    def default_task(self, title, paths):
         draft = {"title": title, "checks": {}}
         if TASKS[title] == api.SCAN:
             draft.update(
-                paths=[],
+                paths=paths,
                 checks=self.host.scan_defaults.baseline,
                 time={
                     "mode": 0,
@@ -441,11 +462,11 @@ class Tasks(QWidget):
             )
         elif TASKS[title] == api.CLEAN:
             draft.update(
-                paths=[], checks={"ignoreZipFileContents": False, "dryRun": False}
+                paths=paths, checks={"ignoreZipFileContents": False, "dryRun": False}
             )
         elif TASKS[title] == api.CLEAN_GENERATED:
             draft["checks"] = dict.fromkeys([*GENERATED_OPTIONS, "dryRun"], False)
-        self.save(draft)
+        return draft
 
     def load(self, uid, selected=None):
         self.group = f"instances/{uid}/drafts"
@@ -515,6 +536,13 @@ class Tasks(QWidget):
         self.load(self.host.instances.currentData(), key)
 
     def open_task(self, title, key=None):
+        if title in SMART_TASKS:
+            dialog = SmartTaskDialog(self.host, title)
+            dialog.accepted.connect(
+                lambda: self.save(self.default_task(SMART_TASKS[title], dialog.paths))
+            )
+            dialog.open()
+            return
         path = f"{self.group}/{key}"
         window = self.host
         group = f"instances/{window.instances.currentData()}/taskDialogs/{title}"
@@ -554,6 +582,125 @@ class Tasks(QWidget):
         dialog.accepted.connect(lambda: self.save(dialog.snapshot(), key))
         dialog.finished.connect(remember)
         dialog.open()
+
+
+class SmartPathSearch(QObject):
+    completed = Signal(list)
+
+    def __init__(self, roots, dates, folders, start, end):
+        super().__init__()
+        self.cancelled = Event()
+        self.roots = roots
+        self.folders = folders
+        self.start = start
+        self.end = end
+        self.dates = dates
+
+    def run(self):
+        start = self.start.toPython()
+        end = self.end.toPython()
+        paths = {}
+        for folder in self.folders:
+            if self.cancelled.is_set():
+                return
+            day = datetime.fromisoformat(folder["mod_time"]).astimezone().date()
+            path = folder_path(folder["path"])
+            if start <= day <= end and any(
+                path.is_relative_to(root) for root in self.roots
+            ):
+                paths[path] = folder["path"]
+
+        first = self.start.startOfDay().toMSecsSinceEpoch() * 1_000_000
+        stop = self.end.addDays(1).startOfDay().toMSecsSinceEpoch() * 1_000_000
+        for path, folder in self.dates.tree(self.roots, self.cancelled):
+            if folder.in_range(first, stop):
+                paths[path] = str(path)
+            else:
+                paths.pop(path, None)
+        self.completed.emit(sorted(paths.values()))
+
+
+class SmartTaskDialog(QDialog):
+    def __init__(self, window, title):
+        super().__init__(window)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(title)
+        layout = QFormLayout(self)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
+        self.start = QDateEdit(QDate.currentDate())
+        self.end = QDateEdit(QDate.currentDate())
+        for field in (self.start, self.end):
+            field.setCalendarPopup(True)
+            field.setDisplayFormat("yyyy-MM-dd")
+        self.start.dateChanged.connect(self.range_changed)
+        self.end.dateChanged.connect(self.range_changed)
+        layout.addRow("From", self.start)
+        layout.addRow("Through", self.end)
+        self.status = QLabel()
+        self.status.hide()
+        layout.addRow(self.status)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.submit = buttons.addButton(
+            "Save draft", QDialogButtonBox.ButtonRole.AcceptRole
+        )
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.search)
+        layout.addRow(buttons)
+        self.client = api.Stash(self)
+        self.url = window.instances.currentText()
+        self.key = window.key
+        self.dates = window.modification_dates()
+
+    def range_changed(self):
+        self.status.hide()
+        self.submit.setEnabled(self.start.date() <= self.end.date())
+
+    def search(self):
+        self.status.setText("Finding modified paths…")
+        self.status.show()
+        self.submit.setEnabled(False)
+        self.start.setEnabled(False)
+        self.end.setEnabled(False)
+        self.client.send(self.url, self.key, api.LIBRARIES, {}, self.find_paths)
+
+    def find_paths(self, data):
+        self.roots = [
+            folder_path(root["path"])
+            for root in data["configuration"]["general"]["stashes"]
+        ]
+        # FolderTimes uses a strict lower bound. Include midnight on the first day.
+        since = self.start.date().startOfDay().toUTC().addSecs(-1)
+        self.dates.request_times(
+            lambda query, variables, receive: self.client.send(
+                self.url, self.key, query, variables, receive
+            ),
+            datetime.fromtimestamp(since.toSecsSinceEpoch(), UTC),
+            self.scan,
+        )
+
+    def scan(self, folders):
+        self.worker = SmartPathSearch(
+            self.roots,
+            self.dates,
+            folders,
+            self.start.date(),
+            self.end.date(),
+        )
+        self.worker.completed.connect(self.complete)
+        self.rejected.connect(self.worker.cancelled.set)
+        QThreadPool.globalInstance().start(self.worker.run)
+
+    def complete(self, paths):
+        if self.worker.cancelled.is_set():
+            return
+        if paths:
+            self.paths = paths
+            self.accept()
+            return
+        self.status.setText("No matching folders")
+        self.submit.setEnabled(True)
+        self.start.setEnabled(True)
+        self.end.setEnabled(True)
 
 
 class TaskDialog(QDialog, FolderBrowser):
@@ -734,6 +881,8 @@ class TaskDialog(QDialog, FolderBrowser):
         self.units.setVisible(mode == 2)
 
     def add_scope(self, window):
+        self.dates = window.modification_dates()
+        self.expiration = self.dates.expires()
         self.scope = QComboBox()
         self.scope.addItems(["All library paths", "Selected paths"])
         self.body.addWidget(self.scope)
@@ -808,25 +957,42 @@ class TaskDialog(QDialog, FolderBrowser):
             self.load_favorites()
         self.update_modified_buttons()
 
-    def show_details(self, paths, data):
-        super().show_details(paths, data)
+    def add_folder(self, parent, path):
+        item = super().add_folder(parent, path)
+        self.select_modified.setEnabled(False)
+        self.deselect_modified.setEnabled(False)
+        return item
+
+    def reload_dates(self):
+        self.server_stats.clear()
+        self.update_modified_buttons()
+        super().reload_dates()
+
+    def receive_details(self, context, local):
+        super().receive_details(context, local)
         self.update_modified_buttons()
 
     def update_modified_buttons(self):
-        enabled = self.modified_scope.currentIndex() == 0 or (
-            bool(self.favorites)
-            and all(self.paths[path].text(1) for path in self.favorites)
-        )
+        if self.modified_scope.currentIndex() == 0:
+            enabled = bool(self.paths) and len(self.server_stats) == len(self.paths)
+        else:
+            enabled = bool(self.favorites) and all(
+                path in self.server_stats for path in self.favorites
+            )
         self.select_modified.setEnabled(enabled)
         self.deselect_modified.setEnabled(enabled)
 
     def check_modified(self, state):
         unit = self.modified_unit.currentData()
+        now = datetime.now(UTC)
         favorites_only = self.modified_scope.currentIndex() == 1
         with QSignalBlocker(self.tree):
             for path in self.favorites if favorites_only else self.folder_stats:
                 item = self.paths[path]
-                if item.data(1, Qt.ItemDataRole.UserRole) != unit:
+                if path in self.local_stats:
+                    if not self.local_stats[path].matches(unit, now):
+                        continue
+                elif item.data(1, Qt.ItemDataRole.UserRole) != unit:
                     continue
                 if favorites_only:
                     item.setCheckState(0, state)

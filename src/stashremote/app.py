@@ -3,11 +3,12 @@ from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
 from importlib.metadata import distribution
+from pathlib import Path
 
 import keyring
 import qt_themes
-from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -21,19 +22,35 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
+    QStyle,
     QSystemTrayIcon,
+    QTabBar,
     QTabWidget,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from . import api
+from . import api, windows_files
+from .date_store import DateStore
+from .dates import ModificationDates
+from .history import History
 from .management import GenerationDock, Plugins, ScanDefaultsDock
-from .paths import Paths
-from .profiles import APP, credentials, edit_instance, preferences
+from .paths import (
+    Paths,
+    folder_path,
+    folder_properties,
+    folder_stats,
+    mapped_path,
+    normalized_mappings,
+    path_mappings,
+)
+from .performers import Performers, QuickTagScenes
+from .profiles import APP, SessionSettings, credentials, edit_instance, preferences
 from .tasks import Tasks, TaskTemplatesDock, task_properties
 from .updates import UpdateDialog
 
@@ -73,20 +90,49 @@ def timestamp(value):
     return datetime.fromisoformat(value).astimezone().strftime("%x %X")
 
 
+def local_timestamp(ns):
+    return datetime.fromtimestamp(ns // 1_000_000_000).strftime("%x %X")
+
+
+def local_properties(record, dates):
+    rows = [
+        ("Local created", local_timestamp(record.created_ns)),
+        ("Local modified", local_timestamp(record.modified_ns)),
+    ]
+    if record.is_directory:
+        folder = dates.directory(Path(record.path))
+        dates.flush()
+        if folder is not None:
+            rows.append(("Local items", f"{folder.count:,}"))
+            if folder.times:
+                rows.append(("Latest file change", local_timestamp(folder.times[-1])))
+    else:
+        rows.append(("Local size", f"{record.size:,} bytes"))
+    return rows
+
+
 class DetailsDock(QDockWidget):
-    def __init__(self, title, name, parent):
-        super().__init__(title, parent)
-        self.setObjectName(name)
+    preview_ready = Signal(int, QImage)
+    local_ready = Signal(int, list)
+
+    def __init__(self, parent):
+        super().__init__("Details", parent)
+        self.setObjectName("details")
         panel = QWidget()
         self.setWidget(panel)
         layout = QVBoxLayout(panel)
-        self.summary = QLabel()
-        self.summary.setTextFormat(Qt.TextFormat.PlainText)
-        self.summary.setWordWrap(True)
-        self.summary.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        layout.addWidget(self.summary)
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.hide()
+        layout.addWidget(self.preview)
+        self.local_path = ""
+        self.host = parent
+        self.selection_key = None
+        self.serial = 0
+        self.local_ready.connect(self.show_local)
+        self.worker = QThreadPool(self)
+        self.worker.setMaxThreadCount(1)
+        self.preview_ready.connect(self.show_preview)
         self.properties = table(["Property", "Value"])
         self.properties.header().setSectionResizeMode(
             0, QHeaderView.ResizeMode.ResizeToContents
@@ -96,9 +142,82 @@ class DetailsDock(QDockWidget):
         self.properties.setWordWrap(True)
         layout.addWidget(self.properties)
 
-    def show_details(self, summary, rows):
-        self.summary.setVisible(bool(summary))
-        self.summary.setText(summary)
+    def show_preview(self, serial, image):
+        if self.serial == serial:
+            self.preview.setPixmap(QPixmap.fromImage(image))
+            self.preview.show()
+
+    def show_details(self, rows, local="", history=None):
+        self.rows = rows
+        key = (local, history, self.host.dates if local else None)
+        if self.selection_key != key:
+            self.selection_key = key
+            self.serial += 1
+            self.server_rows = []
+            self.local_rows = []
+            self.local_path = local
+            self.preview.hide()
+            self.preview.clear()
+            self.worker.clear()
+            if history:
+                kind, path, _ = history
+                self.request_server(self.serial, kind, path)
+            if local:
+                serial = self.serial
+                dates = self.host.dates
+                self.worker.start(lambda: self.load_local(serial, local, dates))
+        self.render_properties()
+
+    def load_local(self, serial, local, dates):
+        if Path(local).exists():
+            record = windows_files.inspect_path(local)
+            self.local_ready.emit(serial, local_properties(record, dates))
+            if not record.is_directory:
+                image = windows_files.thumbnail(local, 256, 180)
+                self.preview_ready.emit(serial, image)
+
+    def show_local(self, serial, rows):
+        if serial == self.serial:
+            self.local_rows = rows
+            self.render_properties()
+
+    def request_server(self, serial, kind, path):
+        window = self.host
+        if kind == "Folder":
+            query, variables = api.folder_details([path])
+        else:
+            query, variables = api.FILE_DETAILS, {"path": path}
+
+        def receive(data):
+            if serial != self.serial:
+                return
+            if kind == "Folder":
+                stats = folder_stats(data, 0)
+                self.server_rows = (
+                    folder_properties(*stats) if stats else [("Indexed", "No")]
+                )
+            elif data["findFiles"]["files"]:
+                file = data["findFiles"]["files"][0]
+                self.server_rows = [
+                    ("File ID", file["id"]),
+                    ("Server size", f"{int(file['size']):,} bytes"),
+                    ("Server modified", timestamp(file["mod_time"])),
+                    ("Indexed", timestamp(file["created_at"])),
+                    ("Index updated", timestamp(file["updated_at"])),
+                ]
+            else:
+                self.server_rows = [("Indexed", "No")]
+            self.render_properties()
+
+        window.client.send(
+            window.instances.currentText(), window.key, query, variables, receive
+        )
+
+    def render_properties(self):
+        rows = [*self.rows, *self.server_rows]
+        if self.local_path:
+            rows.append(("Mapped Path", self.local_path))
+            rows.extend(self.local_rows)
         while self.properties.topLevelItemCount() > len(rows):
             self.properties.takeTopLevelItem(len(rows))
         for index, (label, value) in enumerate(rows):
@@ -108,22 +227,11 @@ class DetailsDock(QDockWidget):
             row.setText(0, label)
             row.setText(1, value)
 
-
-class PathDetailsDock(DetailsDock):
-    def __init__(self, parent):
-        super().__init__("Path Details", "path_details", parent)
-        self.favorite = QPushButton()
-        self.widget().layout().addWidget(self.favorite)
-
-
-class TaskDetailsDock(DetailsDock):
-    def __init__(self, parent):
-        super().__init__("Task Details", "task_details", parent)
-
     def show_job(self, item, task):
         job = item.job
-        summary = f"{item.text(1)}\n{item.text(2)} {item.text(3)}".rstrip()
-        rows = [("ID", job["id"])]
+        rows = [("ID", job["id"]), ("Task", item.text(1)), ("Status", item.text(2))]
+        if item.text(3):
+            rows.append(("Progress", item.text(3)))
         for label, field in (
             ("Added", "addTime"),
             ("Started", "startTime"),
@@ -137,13 +245,18 @@ class TaskDetailsDock(DetailsDock):
             rows.append(("Error", job["error"]))
         if task is not None:
             rows.extend(task_properties(task))
-        self.show_details(summary, rows)
+        self.show_details(rows)
 
     def show_task(self, task):
-        rows = task_properties(task)
+        rows = [("Task", task["title"]), *task_properties(task)]
         if "jobId" in task:
             rows.insert(0, ("Job ID", task["jobId"]))
-        self.show_details(task["title"], rows)
+        self.show_details(rows)
+
+    def show_history(self, item):
+        rows = [("Type", item.text(0)), ("Server Path", item.text(1))]
+        rows.append(("Last Seen", item.text(3)))
+        self.show_details(rows, item.text(2), (item.text(0), item.text(1), item.seen))
 
 
 class Window(QMainWindow):
@@ -190,6 +303,9 @@ class Window(QMainWindow):
         self.refresh_button.clicked.connect(self.refresh_logs)
         self.refresh_button.clicked.connect(self.refresh_settings)
         row.addWidget(self.refresh_button)
+        self.clear_cache_button = QPushButton("Clear Cache")
+        self.clear_cache_button.clicked.connect(self.clear_cache)
+        row.addWidget(self.clear_cache_button)
         self.launch_button = QPushButton("Launch")
         self.launch_button.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(self.instances.currentText()))
@@ -204,9 +320,12 @@ class Window(QMainWindow):
         self.tabs.addTab(self.plugins, "Plugins")
         self.tasks = Tasks(self)
         self.tabs.addTab(self.tasks, "Tasks")
-        self.path_details = PathDetailsDock(self)
         self.paths = Paths(self)
         self.tabs.addTab(self.paths, "Paths")
+        self.performers = Performers(self)
+        self.tabs.addTab(self.performers, "Performers")
+        self.quick_tag = QuickTagScenes(self)
+        self.performers.chosen.connect(self.open_quick_tag)
         layout = QVBoxLayout(self.queue_page)
         self.task_type = QComboBox()
         self.task_type.setAccessibleName("Filter tasks")
@@ -230,11 +349,8 @@ class Window(QMainWindow):
         layout.addWidget(self.queue)
         self.duration_timer = QTimer(self, interval=1000)
         self.duration_timer.timeout.connect(self.update_durations)
-        self.task_details = TaskDetailsDock(self)
+        self.details = DetailsDock(self)
         self.task_templates = TaskTemplatesDock(self)
-        self.queue.currentItemChanged.connect(self.update_details)
-        self.tasks.drafts.itemSelectionChanged.connect(self.update_details)
-        self.tabs.currentChanged.connect(self.update_details)
         actions = QHBoxLayout()
         layout.addLayout(actions)
         self.cancel_all = QPushButton("Cancel All")
@@ -257,8 +373,30 @@ class Window(QMainWindow):
         self.queue.itemSelectionChanged.connect(self.selection)
         self.activity = QDockWidget("Activity", self)
         self.activity.setObjectName("activity")
+        self.activity_tabs = QTabWidget()
+        activity_panel = QWidget()
+        self.activity.setWidget(activity_panel)
+        activity_layout = QVBoxLayout(activity_panel)
+        activity_layout.setContentsMargins(0, 0, 0, 0)
+        self.progress = QProgressBar()
+        self.progress.hide()
+        activity_layout.addWidget(self.progress)
+        activity_layout.addWidget(self.activity_tabs)
         panel = QWidget()
-        self.activity.setWidget(panel)
+        self.activity_tabs.addTab(panel, "Logs")
+        self.history = History(settings)
+        self.activity_tabs.addTab(self.history, "History")
+        self.history_selected = False
+        for tree in (self.queue, self.tasks.drafts, self.paths.tree):
+            tree.itemSelectionChanged.connect(self.select_main_details)
+            tree.itemClicked.connect(self.select_main_details)
+        self.queue.currentItemChanged.connect(self.update_details)
+        self.tabs.currentChanged.connect(self.select_main_details)
+        self.paths.details_changed.connect(self.update_details)
+        self.history.table.itemSelectionChanged.connect(self.select_history_details)
+        self.history.table.itemClicked.connect(self.select_history_details)
+        self.activity_tabs.currentChanged.connect(self.select_history_details)
+        self.paths.mappings.changed.connect(self.refresh_mappings)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         actions = QHBoxLayout()
@@ -278,7 +416,7 @@ class Window(QMainWindow):
         self.scroll_to_top.clicked.connect(self.logs.scrollToTop)
         actions.addWidget(self.scroll_to_top)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.activity)
-        self.resizeDocks([self.activity], [190], Qt.Orientation.Vertical)
+        self.resizeDocks([self.activity], [225], Qt.Orientation.Vertical)
         self.generation = GenerationDock(self)
         self.scan_defaults = ScanDefaultsDock(self)
         self.settings_docks = (self.generation, self.scan_defaults)
@@ -297,16 +435,18 @@ class Window(QMainWindow):
         )
         view.addAction(self.activity.toggleViewAction())
         for dock in (
-            self.task_details,
-            self.path_details,
+            self.details,
             self.task_templates,
             *self.settings_docks,
         ):
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
             view.addAction(dock.toggleViewAction())
-        self.tabifyDockWidget(self.task_details, self.path_details)
-        self.task_details.raise_()
         self.resizeDocks([self.generation], [340], Qt.Orientation.Horizontal)
+        self.quick_tag_action = (
+            self.menuBar()
+            .addMenu("&Tools")
+            .addAction("Quick Tag Scenes", lambda: self.open_quick_tag())
+        )
         self.menuBar().addMenu("&Help").addAction(
             "Check for &updates…", self.show_updates
         )
@@ -315,7 +455,7 @@ class Window(QMainWindow):
             "queue": self.queue.header(),
             "plugins": self.plugins.listing.header(),
             "activity": self.logs.header(),
-            "taskDetails": self.task_details.properties.header(),
+            "taskDetails": self.details.properties.header(),
         }
         if settings.contains("layout/geometry"):
             self.restoreGeometry(settings.value("layout/geometry"))
@@ -332,6 +472,31 @@ class Window(QMainWindow):
         self.tabs.currentChanged.connect(self.refresh)
         self.activity.visibilityChanged.connect(self.refresh_logs)
         self.load_instances()
+
+    def open_quick_tag(self, performer=None):
+        if self.tabs.indexOf(self.quick_tag) < 0:
+            index = self.tabs.addTab(self.quick_tag, "Quick Tag Scenes")
+            close = QToolButton()
+            self.quick_tag.close_button = close
+            close.setAutoRaise(True)
+            close.setIcon(
+                self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarCloseButton)
+            )
+            close.setToolTip("Close Quick Tag Scenes")
+            close.clicked.connect(self.close_quick_tag)
+            self.tabs.tabBar().setTabButton(
+                index, QTabBar.ButtonPosition.RightSide, close
+            )
+        self.tabs.setCurrentWidget(self.quick_tag)
+        if performer is None:
+            self.quick_tag.reset()
+            self.quick_tag.picker.setFocus()
+        else:
+            self.quick_tag.select_performer(performer)
+
+    def close_quick_tag(self):
+        self.quick_tag.reset()
+        self.tabs.removeTab(self.tabs.indexOf(self.quick_tag))
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -368,10 +533,19 @@ class Window(QMainWindow):
         self.settings.setValue("layout/geometry", self.saveGeometry())
         for name, widget in self.layout_widgets.items():
             self.settings.setValue(f"layout/{name}", widget.saveState())
+        pages = [
+            self.tabs.widget(i)
+            for i in range(self.tabs.count())
+            if self.tabs.widget(i) != self.quick_tag
+        ]
+        current = self.tabs.currentWidget()
+        if current == self.quick_tag:
+            current = self.performers
         self.settings.setValue(
-            "layout/tabOrder", [self.tabs.tabText(i) for i in range(self.tabs.count())]
+            "layout/tabOrder",
+            [self.tabs.tabText(self.tabs.indexOf(page)) for page in pages],
         )
-        self.settings.setValue("layout/currentTab", self.tabs.currentIndex())
+        self.settings.setValue("layout/currentTab", pages.index(current))
         self.settings.sync()
         super().closeEvent(event)
 
@@ -465,6 +639,9 @@ class Window(QMainWindow):
             token = self.settings.value(path + "/credential")
             if token:
                 keyring.delete_password(APP, token)
+            if self.dates.store:
+                self.dates.store.clear()
+            self.history.store.remove(uid)
             self.settings.remove(path)
             self.instances.removeItem(self.instances.currentIndex())
 
@@ -472,12 +649,16 @@ class Window(QMainWindow):
         self.serial += 1
         self.poll.stop()
         self.paths.reset()
+        self.performers.reset()
+        with QSignalBlocker(self.tabs):
+            self.close_quick_tag()
         self.tasks.pending = None
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
         self.log_entries = Counter()
         self.cleared_logs = Counter()
         self.logs.clear()
+        self.history.reset()
         for dock in self.settings_docks:
             dock.revert()
         self.plugins.listing.clear()
@@ -490,7 +671,9 @@ class Window(QMainWindow):
             self.edit_action,
             self.remove_action,
             self.refresh_button,
+            self.clear_cache_button,
             self.launch_button,
+            self.quick_tag_action,
             self.tabs,
         ):
             widget.setEnabled(active)
@@ -498,6 +681,8 @@ class Window(QMainWindow):
             uid = self.instances.currentData()
             self.settings.setValue("current", uid)
             self.key = credentials(self.settings, uid)
+            self.refresh_mappings()
+            self.history.load(uid, self.instances.currentText())
             self.tasks.load(uid)
             self.task_templates.load(uid)
             self.refresh()
@@ -531,6 +716,31 @@ class Window(QMainWindow):
             self.instances.currentText(), self.key, api.SETTINGS, {}, receive
         )
 
+    def create_dates(self, mappings):
+        store = None
+        if not isinstance(self.settings, SessionSettings):
+            store = DateStore(
+                self.settings,
+                self.instances.currentData(),
+                self.instances.currentText(),
+                mappings,
+            )
+        return ModificationDates(mappings, store)
+
+    def modification_dates(self):
+        mappings = path_mappings(self.settings, self.instances.currentData())
+        if self.dates.mappings != normalized_mappings(mappings):
+            self.dates = self.create_dates(mappings)
+        return self.dates
+
+    def refresh_mappings(self):
+        mappings = path_mappings(self.settings, self.instances.currentData())
+        self.dates = self.create_dates(mappings)
+        self.history.set_mappings(mappings)
+        if self.paths.loaded:
+            self.paths.reload_dates()
+        self.update_details()
+
     def refresh_logs(self):
         self.log_poll.stop()
         self.log_serial += 1
@@ -545,8 +755,22 @@ class Window(QMainWindow):
 
         self.client.send(self.instances.currentText(), self.key, api.LOGS, {}, receive)
 
+    def clear_cache(self):
+        if self.dates.store:
+            self.dates.store.clear()
+        if self.paths.loaded:
+            self.paths.clear_dates()
+        self.dates = self.create_dates(
+            path_mappings(self.settings, self.instances.currentData())
+        )
+        self.paths.dates = self.dates
+
     def refresh_current(self):
-        if self.tabs.currentWidget() == self.paths:
+        page = self.tabs.currentWidget()
+        if page in (self.performers, self.quick_tag):
+            page.refresh()
+            return
+        if page == self.paths:
             self.paths.reset()
         self.refresh()
 
@@ -560,8 +784,12 @@ class Window(QMainWindow):
                 self.paths.load(
                     self.instances.currentData(), self.instances.currentText(), self.key
                 )
+            elif self.paths.dates is not self.dates:
+                self.paths.reload_dates()
+            else:
+                self.paths.refresh_expired()
             return
-        if page == self.tasks:
+        if page in (self.tasks, self.performers, self.quick_tag):
             return
         query = api.QUEUE if page == self.queue_page else api.PLUGINS
         if page != self.queue_page:
@@ -655,23 +883,40 @@ class Window(QMainWindow):
             if item.job["status"] in {"RUNNING", "STOPPING"}:
                 item.update_duration(now)
 
+    def select_main_details(self):
+        self.history_selected = False
+        self.update_details()
+
+    def select_history_details(self):
+        self.history_selected = (
+            self.activity_tabs.currentWidget() == self.history
+            and bool(self.history.table.selectedItems())
+        )
+        self.update_details()
+
     def update_details(self):
+        if self.history_selected:
+            self.details.show_history(self.history.table.selectedItems()[0])
+            return
         page = self.tabs.currentWidget()
         if page == self.paths:
-            self.path_details.raise_()
-        elif page == self.tasks:
-            self.task_details.raise_()
+            selected = self.paths.selected_paths()
+            local = ""
+            if len(selected) == 1:
+                local = mapped_path(folder_path(selected.pop()), self.history.mappings)
+            self.details.show_details(self.paths.properties(), local)
+            return
+        if page == self.tasks:
             selected = self.tasks.drafts.selectedItems()
             if selected:
-                self.task_details.show_task(selected[0].task)
+                self.details.show_task(selected[0].task)
                 return
         elif page == self.queue_page:
-            self.task_details.raise_()
             item = self.queue.currentItem()
             if item and item.isSelected():
-                self.task_details.show_job(item, self.tasks.config_for(item.job))
+                self.details.show_job(item, self.tasks.config_for(item.job))
                 return
-        self.task_details.show_details("", [])
+        self.details.show_details([])
 
     def rows(self):
         for i in range(self.queue.topLevelItemCount()):
@@ -725,15 +970,21 @@ class Window(QMainWindow):
         scroll = self.logs.verticalScrollBar()
         position = scroll.value()
         self.logs.clear()
-        self.log_entries.clear()
+        previous = self.log_entries
+        self.log_entries = Counter()
         for entry in entries:
             key = time, level, message = entry["time"], entry["level"], entry["message"]
             self.log_entries[key] += 1
+            if key not in previous and self.log_entries[key] == 1:
+                self.history.observe(time, message)
             if self.log_entries[key] <= self.cleared_logs[key]:
                 continue
             item = QTreeWidgetItem(self.logs, [timestamp(time), level, message])
             item.setToolTip(2, message)
+        self.history.flush()
         scroll.setValue(position)
+        if self.history_selected:
+            self.update_details()
 
     def selection(self):
         self.update_details()

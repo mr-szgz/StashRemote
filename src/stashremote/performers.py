@@ -1,0 +1,342 @@
+from functools import partial
+from itertools import batched
+
+from PySide6.QtCore import QModelIndex, QSize, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCompleter,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import api
+
+
+def performer_label(performer):
+    name = performer["name"]
+    if performer["disambiguation"]:
+        name += f" ({performer['disambiguation']})"
+    return name
+
+
+def search_field(layout, placeholder, submit):
+    row = QHBoxLayout()
+    layout.addLayout(row)
+    field = QLineEdit()
+    field.setPlaceholderText(placeholder)
+    field.setClearButtonEnabled(True)
+    field.returnPressed.connect(submit)
+    row.addWidget(field)
+    button = QPushButton("Search")
+    button.clicked.connect(submit)
+    row.addWidget(button)
+    return field
+
+
+class Performers(QWidget):
+    chosen = Signal(dict)
+
+    def __init__(self, host):
+        super().__init__()
+        self.host = host
+        self.serial = 0
+        layout = QVBoxLayout(self)
+        self.search = search_field(layout, "Search performers", self.refresh)
+        self.grid = QListWidget()
+        self.grid.setViewMode(QListWidget.ViewMode.IconMode)
+        self.grid.setMovement(QListWidget.Movement.Static)
+        self.grid.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.grid.setIconSize(QSize(128, 160))
+        self.grid.setGridSize(QSize(156, 204))
+        self.grid.setWordWrap(True)
+        layout.addWidget(self.grid)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        self.status = QLabel()
+        row.addWidget(self.status)
+        row.addStretch()
+        self.more = QPushButton("Load More")
+        self.more.hide()
+        self.more.clicked.connect(self.load_page)
+        row.addWidget(self.more)
+        self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.grid.customContextMenuRequested.connect(self.context_menu)
+        self.menu = QMenu(self.grid)
+        self.menu.addAction("Quick Tag Performer", self.choose)
+
+    def choose(self):
+        self.chosen.emit(self.grid.currentItem().data(Qt.ItemDataRole.UserRole))
+
+    def context_menu(self, pos):
+        item = self.grid.itemAt(pos)
+        if item:
+            self.grid.setCurrentItem(item)
+            self.menu.popup(self.grid.viewport().mapToGlobal(pos))
+
+    def reset(self):
+        self.serial += 1
+        self.grid.clear()
+        self.more.hide()
+        self.status.clear()
+        self.search.clear()
+
+    def refresh(self):
+        self.serial += 1
+        self.grid.clear()
+        self.page = 1
+        self.query = self.search.text()
+        self.load_page()
+
+    def load_page(self):
+        serial = self.serial
+        self.more.hide()
+        self.status.setText("Searching…")
+        url, key = self.host.instances.currentText(), self.host.key
+
+        def receive(data):
+            if serial != self.serial:
+                return
+            result = data["findPerformers"]
+            for performer in result["performers"]:
+                item = QListWidgetItem(performer_label(performer), self.grid)
+                item.setData(Qt.ItemDataRole.UserRole, performer)
+                item.setToolTip(item.text())
+                if performer["image_path"]:
+                    self.host.client.portrait(
+                        url,
+                        key,
+                        performer["image_path"],
+                        partial(self.show_image, serial, item),
+                    )
+            self.page += 1
+            self.more.setVisible(self.grid.count() < result["count"])
+            self.status.setText(f"{self.grid.count()} of {result['count']} performers")
+
+        self.host.client.send(
+            url, key, api.PERFORMERS, {"q": self.query, "page": self.page}, receive
+        )
+
+    def show_image(self, serial, item, data):
+        if serial == self.serial:
+            image = QPixmap()
+            image.loadFromData(data)
+            item.setIcon(
+                QIcon(
+                    image.scaled(
+                        self.grid.iconSize(),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+            )
+
+
+class QuickTagScenes(QWidget):
+    def __init__(self, host):
+        super().__init__()
+        self.host = host
+        self.serial = 0
+        self.lookup_serial = 0
+        self.performer = None
+        layout = QVBoxLayout(self)
+        self.picker = QLineEdit()
+        self.picker.setPlaceholderText("Search performers")
+        self.picker.setClearButtonEnabled(True)
+        layout.addWidget(self.picker)
+        self.names = QStringListModel(self)
+        self.completer = QCompleter(self.names, self)
+        self.completer.setCompletionMode(
+            QCompleter.CompletionMode.UnfilteredPopupCompletion
+        )
+        self.picker.setCompleter(self.completer)
+        self.completer.activated[QModelIndex].connect(self.choose)
+        self.delay = QTimer(self, singleShot=True, interval=250)
+        self.delay.timeout.connect(self.lookup)
+        self.picker.textEdited.connect(self.edit_performer)
+        self.query_panel = QWidget()
+        query_layout = QVBoxLayout(self.query_panel)
+        query_layout.setContentsMargins(0, 0, 0, 0)
+        self.search = search_field(query_layout, "Search scenes", self.refresh)
+        self.search.textChanged.connect(self.clear_results)
+        layout.addWidget(self.query_panel)
+        self.scenes = QTreeWidget()
+        self.scenes.setUniformRowHeights(True)
+        self.scenes.setRootIsDecorated(False)
+        self.scenes.setHeaderLabels(["Title", "Path"])
+        self.scenes.setColumnWidth(0, 260)
+        self.scenes.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        layout.addWidget(self.scenes)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        self.status = QLabel()
+        row.addWidget(self.status)
+        row.addStretch()
+        self.select_all = QPushButton("Select All")
+        self.select_all.clicked.connect(self.scenes.selectAll)
+        row.addWidget(self.select_all)
+        self.add = QPushButton("Add Performer to Scenes")
+        self.add.clicked.connect(self.apply)
+        self.scenes.itemSelectionChanged.connect(self.update_selection)
+        row.addWidget(self.add)
+
+    def reset(self):
+        self.picker.clear()
+        self.edit_performer("")
+
+    def edit_performer(self, text):
+        self.lookup_serial += 1
+        self.delay.stop()
+        self.names.setStringList([])
+        self.performer = None
+        self.query_panel.setEnabled(False)
+        self.search.clear()
+        self.clear_results()
+        if text.strip():
+            self.delay.start()
+
+    def lookup(self):
+        serial = self.lookup_serial
+
+        def receive(data):
+            if serial != self.lookup_serial:
+                return
+            self.matches = data["findPerformers"]["performers"]
+            self.names.setStringList([performer_label(p) for p in self.matches])
+            if self.picker.hasFocus():
+                self.completer.complete()
+
+        self.host.client.send(
+            self.host.instances.currentText(),
+            self.host.key,
+            api.PERFORMERS,
+            {"q": self.picker.text(), "page": 1},
+            receive,
+        )
+
+    def choose(self, index):
+        self.select_performer(self.matches[index.row()])
+
+    def select_performer(self, performer):
+        self.lookup_serial += 1
+        self.delay.stop()
+        self.performer = performer
+        self.picker.setText(performer_label(performer))
+        self.query_panel.setEnabled(True)
+        names = [performer["name"], *performer["alias_list"]]
+        self.search.setText(" OR ".join(f'"{name}"' for name in names))
+        self.search.setCursorPosition(0)
+        self.refresh()
+
+    def clear_results(self):
+        self.serial += 1
+        self.host.progress.hide()
+        self.scenes.clear()
+        self.status.clear()
+        self.select_all.setEnabled(False)
+        self.add.setEnabled(False)
+
+    def update_selection(self):
+        selected = len(self.scenes.selectedItems())
+        self.add.setEnabled(selected > 0)
+        total = self.scenes.topLevelItemCount()
+        self.status.setText(
+            f"{selected} of {total} scenes selected" if total else "No matching scenes"
+        )
+
+    def refresh(self):
+        self.clear_results()
+        if self.performer is None or not self.search.text().strip():
+            return
+        self.scenes.setEnabled(False)
+        self.status.setText("Searching…")
+        progress = self.host.progress
+        progress.setRange(0, 0)
+        progress.setFormat("Searching scenes %v / %m")
+        progress.show()
+        self.load_page(self.serial, 1)
+
+    def load_page(self, serial, page):
+        def receive(data):
+            if serial != self.serial:
+                return
+            result = data["findScenes"]
+            items = []
+            for scene in result["scenes"]:
+                paths = "\n".join(file["path"] for file in scene["files"])
+                item = QTreeWidgetItem([scene["title"], paths])
+                item.setToolTip(1, paths)
+                item.setData(0, Qt.ItemDataRole.UserRole, scene["id"])
+                items.append(item)
+            self.scenes.addTopLevelItems(items)
+            loaded = self.scenes.topLevelItemCount()
+            self.host.progress.setMaximum(result["count"])
+            self.host.progress.setValue(loaded)
+            if loaded < result["count"]:
+                self.load_page(serial, page + 1)
+                return
+            self.host.progress.hide()
+            self.scenes.setEnabled(True)
+            self.select_all.setEnabled(bool(loaded))
+            self.update_selection()
+
+        self.host.client.send(
+            self.host.instances.currentText(),
+            self.host.key,
+            api.UNTAGGED_SCENES,
+            {"q": self.search.text(), "performer": self.performer["id"], "page": page},
+            receive,
+        )
+
+    def apply(self):
+        ids = [
+            item.data(0, Qt.ItemDataRole.UserRole)
+            for item in self.scenes.selectedItems()
+        ]
+        progress = self.host.progress
+        progress.setRange(0, len(ids))
+        progress.setFormat("Adding performer %v / %m")
+        progress.setValue(0)
+        progress.show()
+        controls = (
+            self,
+            self.close_button,
+            self.host.performers.menu,
+            self.host.instances,
+            self.host.menuBar(),
+            self.host.refresh_button,
+        )
+        for control in controls:
+            control.setEnabled(False)
+        batches = iter(batched(ids, 100))
+
+        def send_batch():
+            batch = next(batches)
+
+            def complete(data):
+                progress.setValue(progress.value() + len(data["bulkSceneUpdate"]))
+                if progress.value() < len(ids):
+                    send_batch()
+                    return
+                for control in controls:
+                    control.setEnabled(True)
+                self.refresh()
+
+            self.host.client.send(
+                self.host.instances.currentText(),
+                self.host.key,
+                api.ADD_PERFORMER,
+                {"ids": batch, "performer": self.performer["id"]},
+                complete,
+            )
+
+        send_batch()

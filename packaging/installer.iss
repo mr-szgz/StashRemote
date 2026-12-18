@@ -1,3 +1,7 @@
+#define IconSource "..\assets\stashremote-clean.ico"
+; Give Windows a new icon path whenever the artwork changes.
+#define IconName "stashremote-" + Copy(GetSHA256OfFile(IconSource), 1, 16) + ".ico"
+
 #ifdef TestBuild
 #define Product "StashRemoteInstallerTest"
 #define Options " --venv ""{localappdata}\StashRemoteInstallerTest\venv"""
@@ -25,11 +29,11 @@ WizardStyle=modern
 SetupLogging=yes
 ArchiveExtraction=full
 CloseApplications=yes
-SetupIconFile=..\assets\stashremote-clean.ico
-UninstallDisplayIcon={app}\stashremote.ico
+SetupIconFile={#IconSource}
+UninstallDisplayIcon={app}\{#IconName}
 
 [Files]
-Source: "..\assets\stashremote-clean.ico"; DestDir: "{app}"; DestName: "stashremote.ico"; Flags: ignoreversion
+Source: "{#IconSource}"; DestDir: "{app}"; DestName: "{#IconName}"; Flags: ignoreversion
 Source: "https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg"; DestDir: "{app}\runtime"; DestName: "python.zip"; ExternalSize: 39200793; Hash: "0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8"; Flags: external download extractarchive ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\installer\StashRemote-Setup-{#Version}.pyz"; DestDir: "{app}"; DestName: "bootstrap.pyz"; Flags: ignoreversion; AfterInstall: InstallPackages
 
@@ -38,8 +42,8 @@ Name: "startmenuicon"; Description: "Create a &Start Menu shortcut"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Icons]
-Name: "{autoprograms}\{#Product}"; Filename: "{app}\runtime\tools\pythonw.exe"; Parameters: "-I ""{app}\bootstrap.pyz"" --run{#LaunchOptions}"; WorkingDir: "{app}"; IconFilename: "{app}\stashremote.ico"; Tasks: startmenuicon; Check: Installed
-Name: "{autodesktop}\{#Product}"; Filename: "{app}\runtime\tools\pythonw.exe"; Parameters: "-I ""{app}\bootstrap.pyz"" --run{#LaunchOptions}"; WorkingDir: "{app}"; IconFilename: "{app}\stashremote.ico"; Tasks: desktopicon; Check: Installed
+Name: "{autoprograms}\{#Product}"; Filename: "{app}\runtime\tools\pythonw.exe"; Parameters: "-I ""{app}\bootstrap.pyz"" --run{#LaunchOptions}"; WorkingDir: "{app}"; IconFilename: "{app}\{#IconName}"; Tasks: startmenuicon; Check: Installed
+Name: "{autodesktop}\{#Product}"; Filename: "{app}\runtime\tools\pythonw.exe"; Parameters: "-I ""{app}\bootstrap.pyz"" --run{#LaunchOptions}"; WorkingDir: "{app}"; IconFilename: "{app}\{#IconName}"; Tasks: desktopicon; Check: Installed
 
 [Run]
 Filename: "{app}\runtime\tools\pythonw.exe"; Parameters: "-I ""{app}\bootstrap.pyz"" --run{#LaunchOptions}"; Description: "{cm:LaunchProgram,{#Product}}"; Flags: postinstall nowait skipifsilent; Check: Installed

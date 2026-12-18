@@ -1,0 +1,299 @@
+import re
+import sqlite3
+import subprocess
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QComboBox,
+    QHBoxLayout,
+    QHeaderView,
+    QMenu,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .paths import folder_path, mapped_path, normalized_mappings
+from .profiles import SessionSettings
+
+IMAGES = [
+    "jpg",
+    "jpeg",
+    "jpe",
+    "jfif",
+    "png",
+    "gif",
+    "webp",
+    "avif",
+    "bmp",
+    "tiff",
+    "tif",
+    "heic",
+    "heif",
+    "jxl",
+]
+VIDEOS = [
+    "mp4",
+    "m4v",
+    "mkv",
+    "avi",
+    "mov",
+    "wmv",
+    "mpg",
+    "mpeg",
+    "webm",
+    "flv",
+    "ts",
+    "mts",
+    "m2ts",
+    "3gp",
+    "ogv",
+    "vob",
+    "asf",
+    "divx",
+    "mxf",
+    "f4v",
+]
+MEDIA = {ext: "Image" for ext in IMAGES} | {ext: "Video" for ext in VIDEOS}
+ROOT = r"(?:[a-z]:[\\/]|\\\\|/(?!\s))"
+HTTP = re.compile(r"\b(?:GET|HEAD|PUT|POST|PATCH|DELETE|OPTIONS)\s+$")
+# Stash prints both raw paths (%s) and Go-quoted paths (%q).
+PATH = re.compile(
+    rf"""(?<![\w/\\])(?:
+        "(?P<double>{ROOT}(?:\\.|[^"\\\r\n])*)" |
+        '(?P<single>{ROOT}[^'\r\n]*)' |
+        \[(?P<bracket>{ROOT}[^\]\r\n]+)\] |
+        (?P<plain>(?<!:){ROOT}[^\r\n"]*?
+        (?: \.(?:{"|".join(MEDIA)})(?=$|[\s,;:)\]']|\.$)
+            | (?=
+              \s+(?:moved\sto|doesn't\sexist|as\sit|due\sto|for\sscanning|has\sbeen\supdated|\.\.\.)
+            | \.\s+Updating\spath | :\s | [,;]?\s+{ROOT} | $ )
+        ))
+    )""",
+    re.IGNORECASE | re.VERBOSE | re.MULTILINE,
+)
+FOLDER = re.compile(r"\b(?:folders?|director(?:y|ies))\b", re.IGNORECASE)
+
+
+def log_paths(message):
+    for match in PATH.finditer(message):
+        raw = match[match.lastgroup]
+        if HTTP.search(message[: match.start()]):
+            continue
+        if match["double"] and (raw.startswith("\\\\\\\\") or raw[1:4] == ":\\\\"):
+            raw = raw.replace("\\\\", "\\")
+        if match["plain"]:
+            raw = raw.rstrip(". ")
+            if message[: match.start()].endswith("("):
+                raw = raw.removesuffix(")")
+        path = folder_path(raw)
+        if not path.is_absolute() or ".." in path.parts:
+            continue
+        kind = MEDIA.get(path.suffix[1:].lower())
+        if raw.endswith(("/", "\\")) or message[match.end() :].startswith(
+            " doesn't exist. Creating new folder entry"
+        ):
+            yield "Folder", path
+        elif kind:
+            yield kind, path
+            yield "Folder", path.parent
+        elif FOLDER.search(message[: match.start()]) or not path.suffix:
+            yield "Folder", path
+
+
+class HistoryItem(QTreeWidgetItem):
+    def set_seen(self, seen):
+        self.seen = seen
+        self.setText(3, seen.astimezone().strftime("%x %X"))
+
+    def __lt__(self, other):
+        if self.treeWidget().sortColumn() == 3:
+            return self.seen < other.seen
+        return super().__lt__(other)
+
+
+class HistoryStore:
+    def __init__(self, settings):
+        if isinstance(settings, SessionSettings):
+            self.db = sqlite3.connect(":memory:")
+        else:
+            path = Path(settings.fileName()).with_name("history.sqlite3")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(path)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS history (
+                instance TEXT, server BLOB, path TEXT, kind TEXT, seen TEXT,
+                PRIMARY KEY (instance, server, path)
+            );
+            CREATE TABLE IF NOT EXISTS cleared (
+                instance TEXT, server BLOB, through TEXT,
+                PRIMARY KEY (instance, server)
+            );
+        """)
+
+    def load(self, uid, url):
+        self.scope = (uid, sha256(url.encode()).digest())
+        cutoff = self.db.execute(
+            "SELECT through FROM cleared WHERE instance=? AND server=?", self.scope
+        ).fetchone()
+        rows = self.db.execute(
+            "SELECT path, kind, seen FROM history WHERE instance=? AND server=?",
+            self.scope,
+        )
+        return datetime.fromisoformat(cutoff[0]) if cutoff else None, rows
+
+    def save(self, rows):
+        self.db.executemany(
+            """INSERT INTO history VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(instance, server, path) DO UPDATE SET seen=excluded.seen
+               WHERE excluded.seen > history.seen""",
+            (
+                (*self.scope, path, kind, seen.astimezone(UTC).isoformat())
+                for path, kind, seen in rows
+            ),
+        )
+        self.db.commit()
+
+    def clear(self, through):
+        self.db.execute("DELETE FROM history WHERE instance=? AND server=?", self.scope)
+        self.db.execute(
+            "INSERT OR REPLACE INTO cleared VALUES (?, ?, ?)",
+            (*self.scope, through.isoformat()),
+        )
+        self.db.commit()
+
+    def remove(self, uid):
+        self.db.execute("DELETE FROM history WHERE instance=?", (uid,))
+        self.db.execute("DELETE FROM cleared WHERE instance=?", (uid,))
+        self.db.commit()
+
+
+class History(QWidget):
+    def __init__(self, settings):
+        super().__init__()
+        self.store = HistoryStore(settings)
+        self.destroyed.connect(self.store.db.close)
+        self.pending = {}
+        self.cleared_through = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.filter = QComboBox()
+        self.filter.setAccessibleName("Filter history by type")
+        self.filter.addItem("All types")
+        for kind in ("Folder", "Image", "Video"):
+            self.filter.addItem(kind + "s", kind)
+        controls = QHBoxLayout()
+        controls.addWidget(self.filter, 1)
+        self.clear_button = QPushButton("Clear History")
+        self.clear_button.setEnabled(False)
+        self.clear_button.clicked.connect(self.clear_history)
+        controls.addWidget(self.clear_button)
+        layout.addLayout(controls)
+        self.table = QTreeWidget()
+        self.table.setRootIsDecorated(False)
+        self.table.setUniformRowHeights(True)
+        self.table.setHeaderLabels(["Type", "Server Path", "Mapped Path", "Last Seen"])
+        header = self.table.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        for column in (1, 2):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+        self.table.sortByColumn(3, Qt.SortOrder.DescendingOrder)
+        self.table.setSortingEnabled(True)
+        layout.addWidget(self.table)
+        self.rows = {}
+        self.mappings = {}
+        self.filter.currentIndexChanged.connect(self.apply_filter)
+        self.menu = QMenu(self)
+        self.reveal = self.menu.addAction("Reveal in File Explorer", self.reveal_path)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.context_menu)
+
+    def reset(self):
+        self.table.clear()
+        self.rows.clear()
+        self.pending.clear()
+        self.cleared_through = None
+        self.clear_button.setEnabled(False)
+        self.mappings.clear()
+        self.filter.setCurrentIndex(0)
+
+    def load(self, uid, url):
+        self.cleared_through, rows = self.store.load(uid, url)
+        self.table.setSortingEnabled(False)
+        for path, kind, seen in rows:
+            self.add_row(kind, folder_path(path), datetime.fromisoformat(seen))
+        self.table.setSortingEnabled(True)
+        self.clear_button.setEnabled(bool(self.rows))
+
+    def clear_history(self):
+        # Stash replays recent log entries on each poll, including after a restart.
+        self.cleared_through = max(item.seen for item in self.rows.values())
+        self.store.clear(self.cleared_through)
+        self.pending.clear()
+        self.table.clear()
+        self.rows.clear()
+        self.clear_button.setEnabled(False)
+
+    def set_mappings(self, mappings):
+        self.mappings = normalized_mappings(mappings)
+        for path, item in self.rows.items():
+            self.update_mapping(path, item)
+
+    def update_mapping(self, path, item):
+        local = mapped_path(path, self.mappings)
+        item.setText(2, local)
+        item.setToolTip(2, local)
+
+    def add_row(self, kind, path, seen):
+        item = HistoryItem([kind, str(path)])
+        item.set_seen(seen)
+        item.setToolTip(1, str(path))
+        self.update_mapping(path, item)
+        self.rows[path] = item
+        self.table.addTopLevelItem(item)
+        item.setHidden(self.filter.currentData() not in (None, kind))
+        return item
+
+    def observe(self, time, message):
+        seen = datetime.fromisoformat(time)
+        if self.cleared_through and seen <= self.cleared_through:
+            return
+        for kind, path in log_paths(message):
+            item = self.rows.get(path)
+            if item is None:
+                item = self.add_row(kind, path, seen)
+            elif seen > item.seen:
+                item.set_seen(seen)
+            else:
+                continue
+            self.pending[path] = (item.text(1), item.text(0), seen)
+        self.clear_button.setEnabled(bool(self.rows))
+
+    def flush(self):
+        if self.pending:
+            self.store.save(self.pending.values())
+            self.pending.clear()
+
+    def apply_filter(self):
+        kind = self.filter.currentData()
+        for item in self.rows.values():
+            hidden = kind is not None and item.text(0) != kind
+            if hidden and item.isSelected():
+                item.setSelected(False)
+            item.setHidden(hidden)
+
+    def context_menu(self, point):
+        item = self.table.itemAt(point)
+        if item is not None:
+            self.table.setCurrentItem(item)
+            self.reveal.setEnabled(bool(item.text(2)))
+            self.menu.popup(self.table.viewport().mapToGlobal(point))
+
+    def reveal_path(self):
+        subprocess.Popen(["explorer.exe", "/select,", self.table.currentItem().text(2)])

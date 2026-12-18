@@ -17,6 +17,29 @@ mutation CleanGenerated($input: CleanGeneratedInput!) {
 }
 """
 LIBRARIES = "query Libraries { configuration { general { stashes { path } } } }"
+PERFORMERS = """
+query Performers($q: String!, $page: Int!) {
+  findPerformers(filter: {q: $q, page: $page, per_page: 40}) {
+    count
+    performers { id name disambiguation alias_list image_path }
+  }
+}
+"""
+UNTAGGED_SCENES = """
+query UntaggedScenes($q: String!, $performer: ID!, $page: Int!) {
+  findScenes(
+    filter: {q: $q, page: $page, per_page: 250, sort: "id", direction: ASC}
+    scene_filter: {performers: {modifier: EXCLUDES, value: [$performer]}}
+  ) { count scenes { id title files { path } } }
+}
+"""
+ADD_PERFORMER = """
+mutation AddPerformer($ids: [ID!]!, $performer: ID!) {
+  bulkSceneUpdate(input: {
+    ids: $ids, performer_ids: {mode: ADD, ids: [$performer]}
+  }) { id }
+}
+"""
 SCAN_SETTINGS = """
 query ScanSettings {
   configuration {
@@ -32,6 +55,14 @@ query ScanSettings {
 }
 """
 DIRECTORY = "query Folders($path: String!) { directory(path: $path) { directories } }"
+FILE_DETAILS = """
+query FileDetails($path: String!) {
+  findFiles(
+    file_filter: {path: {modifier: EQUALS, value: $path}}
+    filter: {per_page: 1}
+  ) { files { id size mod_time created_at updated_at } }
+}
+"""
 FOLDER_TIMES = """
 query FolderTimes($since: String!) {
   findFolders(
@@ -126,6 +157,18 @@ class Stash:
     def __init__(self, parent):
         self.network = QNetworkAccessManager(parent)
         self.network.setAutoDeleteReplies(True)
+
+    def portrait(self, url, key, path, receive):
+        base = QUrl(url)
+        target = base.resolved(QUrl(path))
+        request = QNetworkRequest(target)
+        if key and (base.scheme(), base.authority()) == (
+            target.scheme(),
+            target.authority(),
+        ):
+            request.setRawHeader(b"ApiKey", key.encode())
+        reply = self.network.get(request)
+        reply.finished.connect(lambda: receive(reply.readAll()))
 
     def send(self, url, key, query, variables, receive):
         request = QNetworkRequest(QUrl(url.rstrip("/") + "/graphql"))
