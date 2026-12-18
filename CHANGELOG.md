@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added a filter to **Paths** for folders modified minutes, hours, days, or weeks ago. Parent folders stay visible when a descendant matches. **All Paths** is the default.
+- Added **Collapse All** below the path tree and **Collapse** and **Expand** to the right-click menu for individual folders.
+
 ## [0.11.0] - 2026-12-18
 
 ### Added

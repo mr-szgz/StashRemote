@@ -32,6 +32,11 @@ query ScanSettings {
 }
 """
 DIRECTORY = "query Folders($path: String!) { directory(path: $path) { directories } }"
+FOLDER_TIMES = """
+query FolderTimes {
+  findFolders(filter: {per_page: -1}) { folders { path mod_time } }
+}
+"""
 
 
 def folder_details(paths):

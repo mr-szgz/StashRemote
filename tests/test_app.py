@@ -123,6 +123,22 @@ def server():
                 data = {
                     "directory": {"directories": directories[body["variables"]["path"]]}
                 }
+            elif query == api.FOLDER_TIMES:
+                now = datetime.now(UTC)
+                ages = {
+                    "/media": timedelta(days=50),
+                    "/media/subfolder": timedelta(days=3),
+                    "/media/subfolder/deep": timedelta(minutes=5),
+                    "/other": timedelta(weeks=2),
+                }
+                data = {
+                    "findFolders": {
+                        "folders": [
+                            {"path": path, "mod_time": (now - age).isoformat()}
+                            for path, age in ages.items()
+                        ]
+                    }
+                }
             elif query.startswith("query FolderDetails("):
                 data = {}
                 modified = (
@@ -1521,6 +1537,39 @@ def test_dismiss_scan(task_window):
     )
 
 
+def test_path_filter(qtbot, settings, server):
+    url, requests = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    page = window.paths
+    window.tabs.setCurrentWidget(page)
+    qtbot.waitUntil(lambda: "/other" in page.paths)
+    root = page.paths["/media"]
+    other = page.paths["/other"]
+    assert page.path_filter.currentText() == "All Paths"
+    assert not root.isHidden() and not other.isHidden()
+    assert not any(r[2] == api.FOLDER_TIMES for r in requests)
+    page.path_filter.setCurrentText("Modified Minutes Ago")
+    qtbot.waitUntil(lambda: not root.isHidden() and other.isHidden())
+    root.setExpanded(True)
+    qtbot.waitUntil(lambda: root.childCount() == 1)
+    child = root.child(0)
+    assert not child.isHidden()
+    page.path_filter.setCurrentText("Modified Days Ago")
+    child.setExpanded(True)
+    qtbot.waitUntil(lambda: child.childCount() == 1)
+    assert not root.isHidden() and not child.isHidden()
+    assert child.child(0).isHidden()
+    page.path_filter.setCurrentText("Modified Weeks Ago")
+    assert root.isHidden() and not other.isHidden()
+    page.path_filter.setCurrentText("Modified Hours Ago")
+    assert all(item.isHidden() for item in page.paths.values())
+    page.path_filter.setCurrentText("All Paths")
+    assert not any(item.isHidden() for item in page.paths.values())
+    assert root.isExpanded() and child.isExpanded()
+
+
 def test_expand_to_favorites(qtbot, settings, server):
     url, _ = server
     profiles.save_instance(settings, "local", url, "")
@@ -1537,7 +1586,8 @@ def test_expand_to_favorites(qtbot, settings, server):
     assert page.paths["/media/subfolder"].isExpanded()
     assert not page.paths[favorite].isExpanded()
     assert not page.paths["/other"].isExpanded()
-    page.tree.collapseAll()
+    page.collapse_button.click()
+    assert not any(item.isExpanded() for item in page.paths.values())
     page.expand_button.click()
     assert page.paths["/media"].isExpanded()
     assert page.paths["/media/subfolder"].isExpanded()
@@ -1580,6 +1630,18 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
     monkeypatch.setattr(page.menu, "popup", Mock())
     page.context_menu(page.tree.visualItemRect(child).center())
     page.menu.popup.assert_called_once()
+    assert page.expand_action.isEnabled()
+    assert not page.collapse_action.isEnabled()
+    page.expand_action.trigger()
+    qtbot.waitUntil(lambda: "/media/subfolder/deep" in page.folder_stats)
+    assert child.isExpanded()
+    assert not child.child(0).isExpanded()
+    assert not page.paths["/other"].isExpanded()
+    page.context_menu(page.tree.visualItemRect(child).center())
+    assert not page.expand_action.isEnabled()
+    assert page.collapse_action.isEnabled()
+    page.collapse_action.trigger()
+    assert root.isExpanded() and not child.isExpanded()
     assert page.action.text() == "Add to favorites"
     page.action.trigger()
     assert root.text(0) == child.text(0) == "★"

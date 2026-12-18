@@ -6,6 +6,8 @@ from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
+    QHBoxLayout,
     QHeaderView,
     QMenu,
     QPushButton,
@@ -23,6 +25,10 @@ AGE_UNITS = {"minute": 60, "hour": 3600, "day": 86400, "week": 604800, "month": 
 
 def favorite_paths_key(uid):
     return f"instances/{uid}/favoritePaths"
+
+
+def folder_path(path):
+    return PureWindowsPath(path) if "\\" in path else PurePosixPath(path)
 
 
 def age_unit(seconds):
@@ -190,15 +196,34 @@ class Paths(QWidget, FolderBrowser):
         self.init_tree(checkable=False)
         self.tree.setItemDelegateForColumn(0, StarDelegate(self.tree))
         layout = QVBoxLayout(self)
+        self.path_filter = QComboBox()
+        self.path_filter.setAccessibleName("Filter paths by modification age")
+        self.path_filter.addItem("All Paths")
+        for unit in ("minute", "hour", "day", "week"):
+            self.path_filter.addItem(f"Modified {unit.capitalize()}s Ago", unit)
+        self.path_filter.currentIndexChanged.connect(self.change_filter)
+        self.age_timer.timeout.connect(self.apply_filter)
+        layout.addWidget(self.path_filter)
         layout.addWidget(self.tree)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        self.collapse_button = QPushButton("Collapse All")
+        self.collapse_button.clicked.connect(self.collapse_all)
+        buttons.addWidget(self.collapse_button)
         self.expand_button = QPushButton("Expand to favourites")
         self.expand_button.clicked.connect(self.expand_to_favorites)
-        layout.addWidget(self.expand_button)
+        buttons.addWidget(self.expand_button)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.itemSelectionChanged.connect(self.update_details)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self.context_menu)
         self.menu = QMenu(self)
+        self.collapse_action = self.menu.addAction(
+            "Collapse", lambda: self.context_item.setExpanded(False)
+        )
+        self.expand_action = self.menu.addAction(
+            "Expand", lambda: self.context_item.setExpanded(True)
+        )
         self.action = self.menu.addAction("Add to favorites", self.toggle_favorites)
         self.details.favorite.clicked.connect(self.toggle_favorites)
         self.reset()
@@ -215,7 +240,42 @@ class Paths(QWidget, FolderBrowser):
         self.folder_stats.clear()
         self.file_counts.clear()
         self.pending_paths.clear()
+        self.folder_times = None
+        self.visible_paths = set()
+        self.path_filter.setCurrentIndex(0)
         self.update_details()
+
+    def change_filter(self):
+        if self.path_filter.currentData() and self.folder_times is None:
+            self.folder_times = {}
+            self.request(api.FOLDER_TIMES, {}, self.receive_times)
+        self.apply_filter()
+
+    def receive_times(self, data):
+        self.folder_times = {
+            folder_path(folder["path"]): datetime.fromisoformat(folder["mod_time"])
+            for folder in data["findFolders"]["folders"]
+        }
+        self.apply_filter()
+
+    def apply_filter(self):
+        unit = self.path_filter.currentData()
+        self.visible_paths.clear()
+        if unit:
+            now = datetime.now(UTC)
+            for path, modified in self.folder_times.items():
+                if age_unit((now - modified).total_seconds()) == unit:
+                    self.visible_paths.add(path)
+                    self.visible_paths.update(path.parents)
+        for path, item in self.paths.items():
+            item.setHidden(bool(unit) and folder_path(path) not in self.visible_paths)
+        self.update_details()
+
+    def add_folder(self, parent, path):
+        item = super().add_folder(parent, path)
+        if self.path_filter.currentData():
+            item.setHidden(folder_path(path) not in self.visible_paths)
+        return item
 
     def load(self, uid, url, key):
         self.loaded = True
@@ -231,10 +291,14 @@ class Paths(QWidget, FolderBrowser):
 
         self.request(api.LIBRARIES, {}, populate)
 
+    def collapse_all(self):
+        self.expanded_paths.clear()
+        self.tree.collapseAll()
+
     def expand_to_favorites(self):
         self.expanded_paths.clear()
         for path in self.favorites:
-            folder = PureWindowsPath(path) if "\\" in path else PurePosixPath(path)
+            folder = folder_path(path)
             self.expanded_paths.update(str(parent) for parent in folder.parents)
         for path, item in self.paths.items():
             if path.rstrip("/\\") in self.expanded_paths or path in self.expanded_paths:
@@ -250,6 +314,12 @@ class Paths(QWidget, FolderBrowser):
         if item is not None:
             if not item.isSelected():
                 self.tree.setCurrentItem(item)
+            self.context_item = item
+            self.collapse_action.setEnabled(item.isExpanded())
+            self.expand_action.setEnabled(
+                not item.isExpanded()
+                and self.tree.model().hasChildren(self.tree.indexFromItem(item))
+            )
             self.menu.popup(self.tree.viewport().mapToGlobal(point))
 
     def selected_paths(self):
