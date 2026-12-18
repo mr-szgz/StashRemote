@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-17
+
+### Added
+
+- Added a **Paths** tab for browsing server folders and a **Path Details** dock showing file counts, subfolder counts, and modification times.
+- Added per-instance favorites. Star one or more paths from the context menu or **Path Details**.
+- Added **Select favorites** to **Scan library** and **Clean library**. It keeps existing selections and includes favorites in collapsed folders.
+
 ## [0.7.0] - 2026-12-17
 
 ### Added
