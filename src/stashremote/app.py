@@ -2,11 +2,12 @@ import sys
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
+from importlib.metadata import distribution
 
 import keyring
 import qt_themes
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -725,6 +726,8 @@ class Window(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    icon = distribution("stashremote").locate_file("stashremote/stashremote.ico")
+    app.setWindowIcon(QIcon(str(icon)))
     window = Window(preferences())
     window.show()
     if not window.instances.count():
