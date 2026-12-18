@@ -37,6 +37,8 @@ Use **Instance > Add** to save a server's base URL and optional API key. Choose 
 - **Plugins** lists loaded plugins. Filter by name or ID, enable or disable a plugin, queue a named task, or reload plugins on the server.
 - **View > Theme** starts with Stash Brown. The palette uses the brown from the [Stash icon](https://github.com/stashapp/stash/blob/v0.32.1/ui/v2.5/public/stash_icon.svg). System and the bundled qt-themes presets are also available.
 
+Closing the main window saves its size and position, dock arrangement and visibility, tab order and selection, and table column layouts and sorting. The layout is shared across instances and restored on the next launch.
+
 On Windows, settings live in `%LOCALAPPDATA%\StashRemote\settings.ini`. Keys use Windows Credential Manager through keyring. Editing the URL clears the key field. Use HTTPS for keyed connections.
 
 ## Development

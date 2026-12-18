@@ -1,11 +1,12 @@
 import sys
+from collections import Counter
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 
 import keyring
 import qt_themes
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QDockWidget,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -43,6 +45,22 @@ def table(labels):
 
 
 class QueueItem(QTreeWidgetItem):
+    def update_duration(self, now):
+        job = self.job
+        seconds = None
+        duration = ""
+        if job["startTime"] and (
+            job["endTime"] or job["status"] in {"RUNNING", "STOPPING"}
+        ):
+            start = datetime.fromisoformat(job["startTime"])
+            end = datetime.fromisoformat(job["endTime"]) if job["endTime"] else now
+            seconds = int((end - start).total_seconds())
+            hours, remainder = divmod(seconds, 3600)
+            minutes, seconds_part = divmod(remainder, 60)
+            duration = f"{hours:02}:{minutes:02}:{seconds_part:02}"
+        self.sort_keys[5] = (seconds is not None, seconds)
+        self.setText(5, duration)
+
     def __lt__(self, other):
         column = self.treeWidget().sortColumn()
         return self.sort_keys[column] < other.sort_keys[column]
@@ -50,6 +68,59 @@ class QueueItem(QTreeWidgetItem):
 
 def timestamp(value):
     return datetime.fromisoformat(value).astimezone().strftime("%x %X")
+
+
+class TaskDetailsDock(QDockWidget):
+    def __init__(self, parent):
+        super().__init__("Task Details", parent)
+        self.setObjectName("task_details")
+        panel = QWidget()
+        self.setWidget(panel)
+        layout = QVBoxLayout(panel)
+        self.summary = QLabel()
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary.setWordWrap(True)
+        self.summary.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self.summary)
+        self.properties = table(["Property", "Value"])
+        self.properties.header().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.properties.header().setStretchLastSection(True)
+        self.properties.setUniformRowHeights(False)
+        self.properties.setWordWrap(True)
+        layout.addWidget(self.properties)
+
+    def show_task(self, item):
+        self.summary.setVisible(item is not None)
+        if item is None:
+            self.properties.clear()
+            self.summary.clear()
+            return
+        job = item.job
+        self.summary.setText(f"{item.text(1)}\n{item.text(2)} {item.text(3)}".rstrip())
+        rows = [("ID", job["id"])]
+        for label, field in (
+            ("Added", "addTime"),
+            ("Started", "startTime"),
+            ("Ended", "endTime"),
+        ):
+            if job[field]:
+                rows.append((label, timestamp(job[field])))
+        if job["subTasks"]:
+            rows.append(("Subtasks", "\n".join(job["subTasks"])))
+        if job["error"]:
+            rows.append(("Error", job["error"]))
+        while self.properties.topLevelItemCount() > len(rows):
+            self.properties.takeTopLevelItem(len(rows))
+        for index, (label, value) in enumerate(rows):
+            row = self.properties.topLevelItem(index)
+            if row is None:
+                row = QTreeWidgetItem(self.properties)
+            row.setText(0, label)
+            row.setText(1, value)
 
 
 class Window(QMainWindow):
@@ -89,6 +160,11 @@ class Window(QMainWindow):
         self.refresh_button.clicked.connect(self.refresh_logs)
         self.refresh_button.clicked.connect(self.refresh_settings)
         row.addWidget(self.refresh_button)
+        self.launch_button = QPushButton("Launch")
+        self.launch_button.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(self.instances.currentText()))
+        )
+        row.addWidget(self.launch_button)
         self.tabs = QTabWidget()
         self.tabs.setMovable(True)
         layout.addWidget(self.tabs)
@@ -96,25 +172,28 @@ class Window(QMainWindow):
         self.tabs.addTab(self.queue_page, "Queue")
         self.plugins = Plugins(self.mutate)
         self.tabs.addTab(self.plugins, "Plugins")
-        self.tabs.currentChanged.connect(self.refresh)
         layout = QVBoxLayout(self.queue_page)
         self.task_type = QComboBox()
         self.task_type.setAccessibleName("Task type")
         self.task_type.addItem("All task types")
         self.task_type.currentIndexChanged.connect(self.filter_queue)
         layout.addWidget(self.task_type)
-        self.queue = table(["ID", "Task", "Status", "Progress", "Subtasks", "Added"])
+        self.queue = table(["ID", "Task", "Status", "Progress", "Subtasks", "Duration"])
         header = self.queue.header()
         header.setSectionsMovable(True)
         header.setFirstSectionMovable(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for column, width in enumerate((70, 230, 110, 110, 190, 180)):
+        for column, width in enumerate((70, 230, 110, 110, 190, 115)):
             header.resizeSection(column, width)
         header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         self.queue.setSortingEnabled(True)
         self.queue.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.queue.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         layout.addWidget(self.queue)
+        self.duration_timer = QTimer(self, interval=1000)
+        self.duration_timer.timeout.connect(self.update_durations)
+        self.task_details = TaskDetailsDock(self)
+        self.queue.currentItemChanged.connect(self.update_details)
         actions = QHBoxLayout()
         layout.addLayout(actions)
         self.add_task = QPushButton("Queue Task")
@@ -137,6 +216,8 @@ class Window(QMainWindow):
             )
         self.add_task.setMenu(tasks)
         actions.addWidget(self.add_task)
+        self.cancel_all = QPushButton("Cancel All")
+        actions.addWidget(self.cancel_all)
         actions.addStretch()
         self.select_all = QPushButton("Select All")
         self.select_all.clicked.connect(self.queue.selectAll)
@@ -147,17 +228,31 @@ class Window(QMainWindow):
         self.stop = QPushButton()
         self.stop.clicked.connect(self.stop_jobs)
         actions.addWidget(self.stop)
-        self.cancel_all = QPushButton("Cancel All")
         self.cancel_all.clicked.connect(self.select_all.click)
         self.cancel_all.clicked.connect(self.stop.click)
-        actions.addWidget(self.cancel_all)
         self.queue.itemSelectionChanged.connect(self.selection)
         self.activity = QDockWidget("Activity", self)
         self.activity.setObjectName("activity")
+        panel = QWidget()
+        self.activity.setWidget(panel)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        actions.addStretch()
         self.logs = table(["Time", "Level", "Message"])
         self.logs.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.logs.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.activity.setWidget(self.logs)
+        layout.addWidget(self.logs)
+        self.copy_output = QPushButton("Copy Output")
+        self.copy_output.clicked.connect(self.copy_logs)
+        actions.addWidget(self.copy_output)
+        self.clear_output = QPushButton("Clear Output")
+        self.clear_output.clicked.connect(self.clear_logs)
+        actions.addWidget(self.clear_output)
+        self.scroll_to_top = QPushButton("Scroll to Top")
+        self.scroll_to_top.clicked.connect(self.logs.scrollToTop)
+        actions.addWidget(self.scroll_to_top)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.activity)
         self.resizeDocks([self.activity], [190], Qt.Orientation.Vertical)
         self.generation = GenerationDock(self)
@@ -169,15 +264,39 @@ class Window(QMainWindow):
         view = self.menuBar().addMenu("&View")
         view.addAction("&Theme…", self.show_theme)
         view.addAction(self.activity.toggleViewAction())
-        for dock in self.settings_docks:
+        for dock in (self.task_details, *self.settings_docks):
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
             view.addAction(dock.toggleViewAction())
         self.resizeDocks([self.generation], [340], Qt.Orientation.Horizontal)
         self.menuBar().addMenu("&Help").addAction(
             "Check for &updates…", self.show_updates
         )
+        self.layout_widgets = {
+            "docks": self,
+            "queue": self.queue.header(),
+            "plugins": self.plugins.listing.header(),
+            "activity": self.logs.header(),
+            "taskDetails": self.task_details.properties.header(),
+        }
+        if settings.contains("layout/geometry"):
+            self.restoreGeometry(settings.value("layout/geometry"))
+            for name, widget in self.layout_widgets.items():
+                widget.restoreState(settings.value(f"layout/{name}"))
+            self.tabs.tabBar().moveTab(0, settings.value("layout/queueIndex", type=int))
+            self.tabs.setCurrentIndex(settings.value("layout/currentTab", type=int))
+
+        self.tabs.currentChanged.connect(self.refresh)
         self.activity.visibilityChanged.connect(self.refresh_logs)
         self.load_instances()
+
+    def closeEvent(self, event):
+        self.settings.setValue("layout/geometry", self.saveGeometry())
+        for name, widget in self.layout_widgets.items():
+            self.settings.setValue(f"layout/{name}", widget.saveState())
+        self.settings.setValue("layout/queueIndex", self.tabs.indexOf(self.queue_page))
+        self.settings.setValue("layout/currentTab", self.tabs.currentIndex())
+        self.settings.sync()
+        super().closeEvent(event)
 
     def add_themes(self):
         self.native = QApplication.style().objectName()
@@ -277,6 +396,8 @@ class Window(QMainWindow):
         self.poll.stop()
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
+        self.log_entries = Counter()
+        self.cleared_logs = Counter()
         self.logs.clear()
         for dock in self.settings_docks:
             dock.revert()
@@ -288,6 +409,7 @@ class Window(QMainWindow):
             self.edit_action,
             self.remove_action,
             self.refresh_button,
+            self.launch_button,
             self.add_task,
             self.tabs,
         ):
@@ -368,6 +490,7 @@ class Window(QMainWindow):
         )
 
     def show_queue(self, jobs):
+        now = datetime.now(UTC)
         # Keep surviving items in place so Qt retains the Shift-click anchor.
         ids = {job["id"] for job in jobs}
         with QSignalBlocker(self.queue):
@@ -382,6 +505,7 @@ class Window(QMainWindow):
                     item = items[uid]
                 else:
                     item = QueueItem(self.queue)
+                item.job = job
                 progress = job["progress"]
                 values = [
                     job["id"],
@@ -389,21 +513,27 @@ class Window(QMainWindow):
                     job["status"].title(),
                     "" if progress is None else f"{progress:.1%}",
                     ", ".join(job["subTasks"]) if job["subTasks"] else "",
-                    timestamp(job["addTime"]),
                 ]
-                item.sort_keys = (
+                item.sort_keys = [
                     int(uid),
                     values[1].casefold(),
                     values[2],
                     (progress is not None, progress),
                     values[4].casefold(),
-                    datetime.fromisoformat(job["addTime"]),
-                )
+                    None,
+                ]
+                item.update_duration(now)
                 for column, value in enumerate(values):
                     item.setText(column, value)
                 for column in (1, 4):
                     item.setToolTip(column, item.text(column))
             self.queue.setSortingEnabled(True)
+
+        if any(job["status"] in {"RUNNING", "STOPPING"} for job in jobs):
+            if not self.duration_timer.isActive():
+                self.duration_timer.start()
+        else:
+            self.duration_timer.stop()
 
         types = sorted({job["description"] for job in jobs}, key=str.casefold)
         combo = self.task_type
@@ -417,6 +547,16 @@ class Window(QMainWindow):
                 if current in types:
                     combo.setCurrentIndex(combo.findData(current))
         self.filter_queue()
+
+    def update_durations(self):
+        now = datetime.now(UTC)
+        for item in list(self.rows()):
+            if item.job["status"] in {"RUNNING", "STOPPING"}:
+                item.update_duration(now)
+
+    def update_details(self):
+        item = self.queue.currentItem()
+        self.task_details.show_task(item if item and item.isSelected() else None)
 
     def rows(self):
         for i in range(self.queue.topLevelItemCount()):
@@ -451,18 +591,33 @@ class Window(QMainWindow):
                 item.setSelected(self.is_done(item))
         self.selection()
 
+    def copy_logs(self):
+        rows = []
+        for index in range(self.logs.topLevelItemCount()):
+            item = self.logs.topLevelItem(index)
+            rows.append("\t".join(item.text(i) for i in range(self.logs.columnCount())))
+        QApplication.clipboard().setText("\n".join(rows))
+
+    def clear_logs(self):
+        self.cleared_logs = self.log_entries.copy()
+        self.logs.clear()
+
     def show_logs(self, entries):
         scroll = self.logs.verticalScrollBar()
         position = scroll.value()
         self.logs.clear()
+        self.log_entries.clear()
         for entry in entries:
-            item = QTreeWidgetItem(
-                self.logs, [timestamp(entry["time"]), entry["level"], entry["message"]]
-            )
-            item.setToolTip(2, entry["message"])
+            key = time, level, message = entry["time"], entry["level"], entry["message"]
+            self.log_entries[key] += 1
+            if self.log_entries[key] <= self.cleared_logs[key]:
+                continue
+            item = QTreeWidgetItem(self.logs, [timestamp(time), level, message])
+            item.setToolTip(2, message)
         scroll.setValue(position)
 
     def selection(self):
+        self.update_details()
         count = len(self.cancellable_ids())
         self.stop.setText(
             "Cancel Selected Task" if count == 1 else f"Cancel Selected Tasks ({count})"

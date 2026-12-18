@@ -2,11 +2,13 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from unittest.mock import Mock
 
 import pytest
 import qt_themes
-from PySide6.QtCore import QPoint, QSettings, Qt
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QPoint, QSettings, Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from stashremote import api, profiles
 from stashremote.app import Window
@@ -27,6 +29,9 @@ def job(uid, status):
         "progress": 0.125,
         "subTasks": ["Index files"],
         "addTime": TIME,
+        "startTime": None if status == "READY" else TIME,
+        "endTime": None,
+        "error": None,
     }
 
 
@@ -162,6 +167,46 @@ def test_tasks(qtbot, settings, server, monkeypatch):
     assert not window.instances.count()
 
 
+def test_layout_persists_on_close(qtbot, settings, server):
+    url, _ = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.poll.isActive)
+    window.resize(1150, 800)
+    window.tabifyDockWidget(window.scan_defaults, window.generation)
+    window.activity.close()
+    window.tabs.tabBar().moveTab(1, 0)
+    window.tabs.setCurrentWidget(window.plugins)
+    qtbot.waitUntil(lambda: window.plugins.listing.topLevelItemCount() == 2)
+    window.plugins.listing.sortItems(2, Qt.SortOrder.DescendingOrder)
+    header = window.queue.header()
+    header.moveSection(0, 2)
+    header.resizeSection(4, 308)
+    window.queue.sortItems(3, Qt.SortOrder.DescendingOrder)
+    size = window.size()
+    window.close()
+
+    reopened = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+    qtbot.addWidget(reopened)
+    reopened.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    reopened.show()
+    assert reopened.size() == size
+    assert reopened.generation in reopened.tabifiedDockWidgets(reopened.scan_defaults)
+    assert reopened.activity.isHidden()
+    assert reopened.tabs.widget(0) == reopened.plugins
+    assert reopened.tabs.currentWidget() == reopened.plugins
+    qtbot.waitUntil(lambda: reopened.plugins.listing.topLevelItemCount() == 2)
+    assert reopened.plugins.listing.sortColumn() == 2
+    header = reopened.queue.header()
+    assert header.visualIndex(0) == 2
+    assert header.sectionSize(4) == 308
+    assert header.sortIndicatorSection() == 3
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+
+
 def test_queue_columns(qtbot, settings, server):
     url, _ = server
     profiles.save_instance(settings, "local", url, "")
@@ -210,6 +255,47 @@ def test_queue_columns(qtbot, settings, server):
     assert window.queue.selectedItems()[0].text(0) == "9"
     assert header.visualIndex(0) == 1
     assert header.sectionSize(0) == width + 30
+
+
+def test_task_details(qtbot, settings, server):
+    url, _ = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.poll.isActive)
+    window.poll.stop()
+    dock = window.task_details
+    assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
+    assert window.queue.headerItem().text(5) == "Duration"
+    jobs = [job("1", "READY"), job("2", "RUNNING")]
+    window.show_queue(jobs)
+    ready, running = window.rows()
+    assert ready.text(5) == ""
+    duration = running.text(5)
+    assert duration
+    qtbot.mouseClick(
+        window.queue.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=window.queue.visualItemRect(running).center(),
+    )
+    assert dock.summary.text() == "Scan library\nRunning 12.5%"
+    qtbot.waitUntil(lambda: running.text(5) != duration)
+    jobs[1].update(status="FAILED", endTime="2026-12-18T11:22:03Z", error="Scan failed")
+    window.show_queue(jobs)
+    assert running.text(5) == "25:02:03"
+    assert not window.duration_timer.isActive()
+    assert "Failed" in dock.summary.text()
+    properties = dock.properties
+    assert [
+        properties.topLevelItem(i).text(0)
+        for i in range(properties.topLevelItemCount())
+    ] == ["ID", "Added", "Started", "Ended", "Subtasks", "Error"]
+    assert properties.topLevelItem(5).text(1) == "Scan failed"
+    window.show_queue([])
+    assert properties.topLevelItemCount() == 0
+    assert not dock.summary.text()
 
 
 def test_management(qtbot, settings, server):
@@ -294,7 +380,7 @@ def test_activity_dock(qtbot, settings, server):
     window.show()
     dock = window.activity
     assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.BottomDockWidgetArea
-    assert dock.widget() is window.logs
+    assert dock.widget().isAncestorOf(window.logs)
     qtbot.waitUntil(window.poll.isActive)
     qtbot.waitUntil(window.log_poll.isActive)
     assert window.queue.isVisible() and window.logs.isVisible()
@@ -308,6 +394,36 @@ def test_activity_dock(qtbot, settings, server):
     dock.toggleViewAction().trigger()
     qtbot.waitUntil(window.log_poll.isActive)
     assert [r[2] for r in requests].count(api.LOGS) == 2
+
+
+def test_activity_actions(qtbot, settings, monkeypatch):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    entries = [
+        {"time": TIME, "level": "Info", "message": f"Line {i}"} for i in range(50)
+    ]
+    window.show_logs(entries)
+    scroll = window.logs.verticalScrollBar()
+    qtbot.waitUntil(lambda: scroll.maximum() > 0)
+    window.logs.scrollToBottom()
+    assert scroll.value() > scroll.minimum()
+    window.scroll_to_top.click()
+    assert scroll.value() == scroll.minimum()
+
+    clipboard = Mock()
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
+    window.copy_output.click()
+    time = window.logs.topLevelItem(0).text(0)
+    clipboard.setText.assert_called_once_with(
+        "\n".join(f"{time}\tInfo\tLine {i}" for i in range(50))
+    )
+    window.clear_output.click()
+    assert window.logs.topLevelItemCount() == 0
+    window.show_logs([*entries, entries[-1]])
+    assert window.logs.topLevelItemCount() == 1
+    assert window.logs.topLevelItem(0).text(2) == "Line 49"
 
 
 def test_queue_selection(qtbot, settings, server, monkeypatch):
@@ -386,6 +502,8 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
 
 def test_instances(qtbot, settings, server, monkeypatch):
     url, requests = server
+    open_url = Mock()
+    monkeypatch.setattr(QDesktopServices, "openUrl", open_url)
     vault = {}
     monkeypatch.setattr(
         profiles.keyring,
@@ -403,7 +521,11 @@ def test_instances(qtbot, settings, server, monkeypatch):
     qtbot.addWidget(window)
     qtbot.waitUntil(window.poll.isActive)
     assert requests[0][:2] == ("/second/graphql", "sample")
+    window.launch_button.click()
+    open_url.assert_called_once_with(QUrl(url + "/second"))
     window.instances.setCurrentIndex(0)
+    window.launch_button.click()
+    open_url.assert_called_with(QUrl(url))
     qtbot.waitUntil(window.poll.isActive)
     qtbot.waitUntil(window.generation.widget().isEnabled)
     assert requests[-1][:2] == ("/graphql", None)

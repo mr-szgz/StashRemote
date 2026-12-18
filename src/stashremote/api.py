@@ -5,7 +5,7 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 
 QUEUE = """
 query Monitor {
-  jobQueue { id description status progress subTasks addTime }
+  jobQueue { id description status progress subTasks addTime startTime endTime error }
 }
 """
 LOGS = "query Activity { logs { time level message } }"
