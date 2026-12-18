@@ -1,6 +1,6 @@
 [project]
 name = "stashremote"
-version = "0.3.1"
+version = "0.4.0"
 requires-python = ">=3.12"
 dependencies = [
     "PySide6>=6.8,<7",
@@ -17,7 +17,7 @@ build-backend = "hatchling.build"
 stashremote = "stashremote.app:main"
 
 [tool.hatch.build.targets.wheel.force-include]
-"assets/stashremote.ico" = "stashremote/stashremote.ico"
+"assets/stashremote-clean.ico" = "stashremote/stashremote.ico"
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-qt>=4.4", "ruff>=0.9", "graphql-core>=3.2"]

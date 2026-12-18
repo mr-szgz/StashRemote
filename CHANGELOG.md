@@ -7,10 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
 ### Changed
 
 - Replaced **Move to Drafts** with **Duplicate** in Queue. It leaves the original job untouched and selects a new draft in Tasks using saved settings or the task’s defaults.
 - Renamed **Cancel Selected Task** to **Cancel**. The button shows the selection count when multiple jobs are selected.
+- Updated the app, Windows installer, and shortcuts with the new StashRemote icon.
+- Centered the README title and description beneath the teal Wi-Fi box logo.
 
 ## [0.3.1] - 2026-12-17
 
