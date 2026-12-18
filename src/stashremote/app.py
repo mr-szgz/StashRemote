@@ -7,6 +7,7 @@ from pathlib import Path
 
 import keyring
 import qt_themes
+from platformdirs import user_runtime_path
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
@@ -39,6 +40,7 @@ from . import api, windows_files
 from .date_store import DateStore
 from .dates import ModificationDates
 from .history import History
+from .instance import Instance
 from .management import InstanceSettings, Plugins
 from .paths import (
     Paths,
@@ -1100,9 +1102,16 @@ class Window(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    directory = user_runtime_path(APP, appauthor=False, ensure_exists=True)
+    instance = Instance(APP, directory)
+    if not instance.isListening():
+        return 1
+    if not instance.lock.tryLock(0):
+        return int(not instance.activate_running())
     icon = distribution("stashremote").locate_file("stashremote/stashremote.ico")
     app.setWindowIcon(QIcon(str(icon)))
     window = Window(preferences(no_profile="--no-profile" in sys.argv[1:]))
+    instance.activated.connect(window.restore_from_tray)
     window.show()
     if not window.instances.count():
         window.edit(None)

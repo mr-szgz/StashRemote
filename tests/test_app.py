@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +26,7 @@ from stashremote import api, date_store, dates, profiles, windows_files
 from stashremote.app import Window, timestamp
 from stashremote.dates import ModificationDates
 from stashremote.history import log_paths
+from stashremote.instance import Instance
 from stashremote.paths import PathMappingDialog, folder_path, folder_summary
 from stashremote.tasks import (
     GENERATED_OPTIONS,
@@ -343,6 +346,45 @@ def test_tasks(qtbot, settings, server, monkeypatch):
     window.remove()
     assert not window.poll.isActive()
     assert not window.instances.count()
+
+
+def test_second_launch_restores_window(qtbot, settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    instance = Instance("StashRemoteTest", tmp_path)
+    assert instance.isListening()
+    assert instance.lock.tryLock(0)
+    window = Window(settings)
+    qtbot.addWidget(window)
+    instance.activated.connect(window.restore_from_tray)
+    monkeypatch.setattr(window.tray, "show", Mock())
+    monkeypatch.setattr(window.tray, "hide", Mock())
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.showMaximized()
+    window.showMinimized()
+    QApplication.sendPostedEvents(window, QEvent.Type.MetaCall)
+    assert window.isHidden()
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from pathlib import Path
+from stashremote import app
+
+app.APP = "StashRemoteTest"
+app.user_runtime_path = lambda *a, **kw: Path(sys.argv[1])
+raise SystemExit(app.main())
+""",
+            str(tmp_path),
+        ],
+        check=True,
+        timeout=10,
+    )
+    qtbot.waitUntil(window.isVisible)
+    assert window.isMaximized() and not window.isMinimized()
+    window.tray.hide.assert_called_once()
 
 
 def test_minimize_to_tray(qtbot, settings, monkeypatch):
