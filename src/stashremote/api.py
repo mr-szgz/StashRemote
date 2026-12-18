@@ -18,8 +18,10 @@ mutation CleanGenerated($input: CleanGeneratedInput!) {
 """
 LIBRARIES = "query Libraries { configuration { general { stashes { path } } } }"
 PERFORMERS = """
-query Performers($q: String!, $page: Int!) {
-  findPerformers(filter: {q: $q, page: $page, per_page: 40}) {
+query Performers($q: String!, $page: Int!, $sort: String, $direction: SortDirectionEnum) {
+  findPerformers(filter: {
+    q: $q, page: $page, per_page: 40, sort: $sort, direction: $direction
+  }) {
     count
     performers { id name disambiguation alias_list image_path }
   }

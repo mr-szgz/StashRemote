@@ -134,18 +134,25 @@ class HistoryStore:
                 instance TEXT, server BLOB, through TEXT,
                 PRIMARY KEY (instance, server)
             );
+            CREATE TABLE IF NOT EXISTS cleared_types (
+                instance TEXT, server BLOB, kind TEXT, through TEXT,
+                PRIMARY KEY (instance, server, kind)
+            );
         """)
 
     def load(self, uid, url):
         self.scope = (uid, sha256(url.encode()).digest())
-        cutoff = self.db.execute(
-            "SELECT through FROM cleared WHERE instance=? AND server=?", self.scope
-        ).fetchone()
+        cutoffs = self.db.execute(
+            """SELECT NULL, through FROM cleared WHERE instance=? AND server=?
+               UNION ALL
+               SELECT kind, through FROM cleared_types WHERE instance=? AND server=?""",
+            self.scope * 2,
+        )
         rows = self.db.execute(
             "SELECT path, kind, seen FROM history WHERE instance=? AND server=?",
             self.scope,
         )
-        return datetime.fromisoformat(cutoff[0]) if cutoff else None, rows
+        return {kind: datetime.fromisoformat(t) for kind, t in cutoffs}, rows
 
     def save(self, rows):
         self.db.executemany(
@@ -159,17 +166,27 @@ class HistoryStore:
         )
         self.db.commit()
 
-    def clear(self, through):
-        self.db.execute("DELETE FROM history WHERE instance=? AND server=?", self.scope)
+    def clear(self, kind, through):
         self.db.execute(
-            "INSERT OR REPLACE INTO cleared VALUES (?, ?, ?)",
-            (*self.scope, through.isoformat()),
+            "DELETE FROM history WHERE instance=? AND server=? AND (? IS NULL OR kind=?)",
+            (*self.scope, kind, kind),
         )
+        if kind is None:
+            self.db.execute(
+                "INSERT OR REPLACE INTO cleared VALUES (?, ?, ?)",
+                (*self.scope, through.isoformat()),
+            )
+        else:
+            self.db.execute(
+                "INSERT OR REPLACE INTO cleared_types VALUES (?, ?, ?, ?)",
+                (*self.scope, kind, through.isoformat()),
+            )
         self.db.commit()
 
     def remove(self, uid):
         self.db.execute("DELETE FROM history WHERE instance=?", (uid,))
         self.db.execute("DELETE FROM cleared WHERE instance=?", (uid,))
+        self.db.execute("DELETE FROM cleared_types WHERE instance=?", (uid,))
         self.db.commit()
 
 
@@ -179,7 +196,7 @@ class History(QWidget):
         self.store = HistoryStore(settings)
         self.destroyed.connect(self.store.db.close)
         self.pending = {}
-        self.cleared_through = None
+        self.cleared_through = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.filter = QComboBox()
@@ -218,7 +235,7 @@ class History(QWidget):
         self.table.clear()
         self.rows.clear()
         self.pending.clear()
-        self.cleared_through = None
+        self.cleared_through.clear()
         self.clear_button.setEnabled(False)
         self.mappings.clear()
         self.filter.setCurrentIndex(0)
@@ -229,15 +246,23 @@ class History(QWidget):
         for path, kind, seen in rows:
             self.add_row(kind, folder_path(path), datetime.fromisoformat(seen))
         self.table.setSortingEnabled(True)
-        self.clear_button.setEnabled(bool(self.rows))
 
     def clear_history(self):
         # Stash replays recent log entries on each poll, including after a restart.
-        self.cleared_through = max(item.seen for item in self.rows.values())
-        self.store.clear(self.cleared_through)
-        self.pending.clear()
-        self.table.clear()
-        self.rows.clear()
+        kind = self.filter.currentData()
+        visible = [path for path, item in self.rows.items() if not item.isHidden()]
+        through = max(self.rows[path].seen for path in visible)
+        self.store.clear(kind, through)
+        self.cleared_through[kind] = through
+        if kind is None:
+            self.pending.clear()
+            self.table.clear()
+            self.rows.clear()
+        else:
+            for path in visible:
+                self.pending.pop(path, None)
+                item = self.rows.pop(path)
+                self.table.takeTopLevelItem(self.table.indexOfTopLevelItem(item))
         self.clear_button.setEnabled(False)
 
     def set_mappings(self, mappings):
@@ -258,13 +283,17 @@ class History(QWidget):
         self.rows[path] = item
         self.table.addTopLevelItem(item)
         item.setHidden(self.filter.currentData() not in (None, kind))
+        if not item.isHidden():
+            self.clear_button.setEnabled(True)
         return item
 
     def observe(self, time, message):
         seen = datetime.fromisoformat(time)
-        if self.cleared_through and seen <= self.cleared_through:
+        if None in self.cleared_through and seen <= self.cleared_through[None]:
             return
         for kind, path in log_paths(message):
+            if kind in self.cleared_through and seen <= self.cleared_through[kind]:
+                continue
             item = self.rows.get(path)
             if item is None:
                 item = self.add_row(kind, path, seen)
@@ -273,7 +302,6 @@ class History(QWidget):
             else:
                 continue
             self.pending[path] = (item.text(1), item.text(0), seen)
-        self.clear_button.setEnabled(bool(self.rows))
 
     def flush(self):
         if self.pending:
@@ -287,6 +315,9 @@ class History(QWidget):
             if hidden and item.isSelected():
                 item.setSelected(False)
             item.setHidden(hidden)
+        self.clear_button.setEnabled(
+            any(not item.isHidden() for item in self.rows.values())
+        )
 
     def context_menu(self, point):
         item = self.table.itemAt(point)

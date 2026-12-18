@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added sorting to **Performers**. The tab opens with the most recently modified performers first.
+- Added automatic paging after the first **Load More** click in **Performers**. Scrolling to the bottom loads the next 40 results.
+
+### Fixed
+
+- Fixed **Clear History** so it clears only entries matching the selected filter. Cleared entries stay cleared after restarting the app.
+
 ## [0.16.1] - 2026-12-18
 
 ### Fixed

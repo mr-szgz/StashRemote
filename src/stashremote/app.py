@@ -826,6 +826,9 @@ class Window(QMainWindow):
         self.serial += 1
         serial = self.serial
         page = self.tabs.currentWidget()
+        if page == self.performers and self.performers.query is None:
+            self.performers.refresh()
+            return
         if page == self.paths:
             if not self.paths.loaded:
                 self.paths.load(

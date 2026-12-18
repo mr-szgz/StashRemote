@@ -141,7 +141,15 @@ def server(request, directories):
                     "disambiguation": "UK",
                     "image_path": "/portrait",
                 }
-                data = {"findPerformers": {"count": 1, "performers": [performer]}}
+                if body["variables"]["q"] == "":
+                    start = (body["variables"]["page"] - 1) * 40
+                    matches = [
+                        dict(performer, id=str(i), name=f"Person {i}", image_path=None)
+                        for i in range(start, min(start + 40, 121))
+                    ]
+                    data = {"findPerformers": {"count": 121, "performers": matches}}
+                else:
+                    data = {"findPerformers": {"count": 1, "performers": [performer]}}
             elif query == api.UNTAGGED_SCENES:
                 scenes = [
                     {
@@ -647,6 +655,44 @@ def test_task_details(qtbot, settings, server):
     assert properties.topLevelItemCount() == 0
 
 
+def test_performer_pages(qtbot, settings, server):
+    url, requests = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    page = window.performers
+    page.grid.setFixedSize(540, 440)
+    window.show()
+    window.performers_action.trigger()
+
+    def searches():
+        return [args for _, _, query, args in requests if query == api.PERFORMERS]
+
+    qtbot.waitUntil(lambda: page.grid.count() == 40)
+    bar = page.grid.verticalScrollBar()
+    page.grid.scrollToBottom()
+    assert bar.value() == bar.maximum() > 0
+    assert page.more.isVisible() and page.more.isEnabled()
+    page.more.click()
+    assert not page.more.isEnabled()
+    qtbot.waitUntil(lambda: page.grid.count() == 80)
+    page.grid.scrollToBottom()
+    qtbot.waitUntil(lambda: page.grid.count() == 120)
+    page.grid.scrollToBottom()
+    qtbot.waitUntil(lambda: page.grid.count() == 121)
+    assert page.more.isHidden()
+    assert searches() == [
+        {"q": "", "sort": "updated_at", "direction": "DESC", "page": i}
+        for i in range(1, 5)
+    ]
+    page.sort.setCurrentText("Name")
+    page.direction.setCurrentText("Ascending")
+    qtbot.waitUntil(lambda: page.grid.count() == 40)
+    page.grid.scrollToBottom()
+    assert page.more.isEnabled()
+    assert searches()[-1] == {"q": "", "sort": "name", "direction": "ASC", "page": 1}
+
+
 def test_quick_tag(qtbot, settings, server, monkeypatch):
     url, requests = server
     profiles.save_instance(settings, "local", url, "")
@@ -661,7 +707,8 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
     qtbot.waitUntil(
         lambda: bool(page.grid.count()) and not page.grid.item(0).icon().isNull()
     )
-    assert ("/graphql", None, api.PERFORMERS, {"q": "Al", "page": 1}) in requests
+    args = {"q": "Al", "page": 1, "sort": "updated_at", "direction": "DESC"}
+    assert ("/graphql", None, api.PERFORMERS, args) in requests
     assert page.grid.item(0).text() == "Alex (UK)"
 
     monkeypatch.setattr(page.menu, "popup", Mock())
@@ -1132,6 +1179,35 @@ def test_activity_history(qtbot, settings, server, monkeypatch, tmp_path, direct
     qtbot.waitUntil(window.instance_settings.isEnabled)
 
 
+def test_clear_folder_history(qtbot, settings):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    history = window.history
+    history.load("demo", "http://localhost")
+    history.observe(TIME, "Reading /media/a.jpg")
+    history.observe(TIME, "Reading /clips/b.mp4")
+    history.filter.setCurrentText("Folders")
+    history.clear_button.click()
+    assert not history.clear_button.isEnabled()
+    history.observe(TIME, "Reading /media/c.jpg")
+    assert not history.clear_button.isEnabled()
+    history.flush()
+    history.reset()
+    history.load("demo", "http://localhost")
+    history.observe(TIME, "Reading /clips/b.mp4")
+    assert set(history.rows) == {
+        folder_path("/media/a.jpg"),
+        folder_path("/media/c.jpg"),
+        folder_path("/clips/b.mp4"),
+    }
+    assert history.clear_button.isEnabled()
+    history.filter.setCurrentText("Folders")
+    assert not history.clear_button.isEnabled()
+    history.observe("2026-12-17T10:31:00Z", "Reading /clips/b.mp4")
+    assert history.clear_button.isEnabled()
+    assert folder_path("/clips") in history.rows
+
+
 def test_persistent_history(qtbot, settings, server, tmp_path):
     old = tmp_path / "Old"
     new = tmp_path / "New"
@@ -1184,7 +1260,9 @@ def test_persistent_history(qtbot, settings, server, tmp_path):
     second.show_logs([photo, video])
     history.filter.setCurrentText("Images")
     history.clear_button.click()
-    assert not history.rows and not history.clear_button.isEnabled()
+    remaining = {folder_path("/media"), folder_path("/media/b.mp4")}
+    assert set(history.rows) == remaining
+    assert not history.clear_button.isEnabled()
     assert second.logs.topLevelItemCount() == 2
     second.instances.setCurrentIndex(second.instances.findData("other"))
     wait_for_instance(second)
@@ -1194,13 +1272,15 @@ def test_persistent_history(qtbot, settings, server, tmp_path):
     second.close()
     third = launch()
     third.show_logs([photo, video, photo | {"time": later}])
+    assert set(third.history.rows) == remaining
+    third.history.clear_button.click()
     assert not third.history.rows
     third.show_logs([photo | {"time": latest}])
     assert len(third.history.rows) == 2
     assert third.history.rows[folder_path("/media/a.jpg")].text(3) == timestamp(latest)
     third.history.store.remove("first")
-    cutoff, rows = third.history.store.load("first", server[0])
-    assert cutoff is None and not list(rows)
+    cutoffs, rows = third.history.store.load("first", server[0])
+    assert not cutoffs and not list(rows)
 
 
 def test_activity_actions(qtbot, settings, monkeypatch):

@@ -1,5 +1,6 @@
 from functools import partial
 from itertools import batched
+from secrets import randbelow
 
 from PySide6.QtCore import (
     QDateTime,
@@ -13,6 +14,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QCompleter,
     QHBoxLayout,
     QLabel,
@@ -28,6 +30,33 @@ from PySide6.QtWidgets import (
 )
 
 from . import api
+
+PERFORMER_SORTS = {
+    "Date Modified": "updated_at",
+    "Date Added": "created_at",
+    "Name": "name",
+    "Rating": "rating",
+    "Birthdate": "birthdate",
+    "Career Start": "career_start",
+    "Career End": "career_end",
+    "Height": "height",
+    "Weight": "weight",
+    "Measurements": "measurements",
+    "Penis Length": "penis_length",
+    "Scene Count": "scenes_count",
+    "Scene Duration": "scenes_duration",
+    "Scene File Size": "scenes_size",
+    "Latest Scene": "latest_scene",
+    "Gallery Count": "galleries_count",
+    "Image Count": "images_count",
+    "Tag Count": "tag_count",
+    "Play Count": "play_count",
+    "Last Played": "last_played_at",
+    "O Counter": "o_counter",
+    "Last O": "last_o_at",
+    "ID": "id",
+    "Random": "random",
+}
 
 
 def performer_label(performer):
@@ -58,8 +87,27 @@ class Performers(QWidget):
         super().__init__()
         self.host = host
         self.serial = 0
+        self.query = None
+        self.auto_load = False
         layout = QVBoxLayout(self)
         self.search = search_field(layout, "Search performers", self.refresh)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        self.sort = QComboBox()
+        self.sort.setAccessibleName("Sort by")
+        for label, field in PERFORMER_SORTS.items():
+            self.sort.addItem(label, field)
+        self.sort.currentIndexChanged.connect(self.refresh)
+        row.addWidget(self.sort)
+        self.direction = QComboBox()
+        self.direction.setAccessibleName("Sort direction")
+        self.direction.addItem("Descending", "DESC")
+        self.direction.addItem("Ascending", "ASC")
+        self.direction.currentIndexChanged.connect(self.refresh)
+        row.addWidget(self.direction)
+        row.addStretch()
+        self.status = QLabel()
+        row.addWidget(self.status)
         self.grid = QListWidget()
         self.grid.setViewMode(QListWidget.ViewMode.IconMode)
         self.grid.setMovement(QListWidget.Movement.Static)
@@ -68,15 +116,11 @@ class Performers(QWidget):
         self.grid.setGridSize(QSize(156, 204))
         self.grid.setWordWrap(True)
         layout.addWidget(self.grid)
-        row = QHBoxLayout()
-        layout.addLayout(row)
-        self.status = QLabel()
-        row.addWidget(self.status)
-        row.addStretch()
         self.more = QPushButton("Load More")
         self.more.hide()
-        self.more.clicked.connect(self.load_page)
-        row.addWidget(self.more)
+        self.more.clicked.connect(self.load_more)
+        layout.addWidget(self.more, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self.grid.verticalScrollBar().valueChanged.connect(self.scrolled)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self.context_menu)
         self.menu = QMenu(self.grid)
@@ -93,21 +137,45 @@ class Performers(QWidget):
 
     def reset(self):
         self.serial += 1
-        self.grid.clear()
+        self.query = None
+        self.auto_load = False
         self.more.hide()
+        self.grid.clear()
         self.status.clear()
         self.search.clear()
 
     def refresh(self):
         self.serial += 1
+        self.auto_load = False
+        self.more.hide()
         self.grid.clear()
         self.page = 1
-        self.query = self.search.text()
+        sort = self.sort.currentData()
+        if sort == "random":
+            sort = f"random_{randbelow(100_000_000)}"
+        self.query = {
+            "q": self.search.text().strip(),
+            "sort": sort,
+            "direction": self.direction.currentData(),
+        }
         self.load_page()
+
+    def load_more(self):
+        self.auto_load = True
+        self.load_page()
+
+    def scrolled(self, value):
+        if (
+            self.auto_load
+            and self.more.isVisible()
+            and value > 0
+            and value == self.grid.verticalScrollBar().maximum()
+        ):
+            self.more.click()
 
     def load_page(self):
         serial = self.serial
-        self.more.hide()
+        self.more.setEnabled(False)
         self.status.setText("Searching…")
         url, key = self.host.instances.currentText(), self.host.key
 
@@ -128,10 +196,11 @@ class Performers(QWidget):
                     )
             self.page += 1
             self.more.setVisible(self.grid.count() < result["count"])
+            self.more.setEnabled(True)
             self.status.setText(f"{self.grid.count()} of {result['count']} performers")
 
         self.host.client.send(
-            url, key, api.PERFORMERS, {"q": self.query, "page": self.page}, receive
+            url, key, api.PERFORMERS, {**self.query, "page": self.page}, receive
         )
 
     def show_image(self, serial, item, data):
