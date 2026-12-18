@@ -1,5 +1,7 @@
 # StashRemote
 
+Only edit, commit, push, publish, or release StashRemote in this project. Keep all file changes inside this repository and publish only to `mr-szgz/StashRemote`. If a request or screenshot belongs to another project, explain the mismatch and stop.
+
 Use mise and uv with the checked-in lockfile. Run `mise run check` before handing off changes.
 
 Use native PySide6 widgets and qt-themes. Keep Stash Brown as the initial theme. Follow [strict-ui-text](.agents/skills/strict-ui-text/SKILL.md) for every UI change and review.
