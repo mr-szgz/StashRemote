@@ -595,6 +595,40 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
     assert not window.cancel_all.isEnabled()
 
 
+def test_queue_settings_filters(task_window):
+    window, _, _ = task_window
+    combo = window.task_type
+    assert combo.currentText() == "All Tasks"
+    jobs = [job("8", "READY"), job("9", "READY")]
+    window.tasks.sent["8", TIME] = {"title": "Scan library", "checks": {}}
+    window.tasks.sent["9", "2026-12-16T10:20:00Z"] = {
+        "title": "Scan library",
+        "checks": {},
+    }
+    window.show_queue(jobs)
+
+    def visible():
+        return {item.text(0) for item in window.rows() if not item.isHidden()}
+
+    window.select_all.click()
+    combo.setCurrentText("Server Only Tasks")
+    assert visible() == {"9"}
+    assert [item.text(0) for item in window.queue.selectedItems()] == ["9"]
+    window.show_queue([*jobs, job("10", "READY") | {"description": "Cleaning..."}])
+    assert visible() == {"9", "10"}
+    combo.setCurrentText("No Server Tasks")
+    assert visible() == {"8"}
+    assert not window.queue.selectedItems()
+    window.show_queue(jobs)
+    assert visible() == {"8"}
+    window.tasks.sent.clear()
+    window.show_queue(jobs)
+    assert not visible()
+    assert not window.select_all.isEnabled()
+    combo.setCurrentText("All Tasks")
+    assert visible() == {"8", "9"}
+
+
 def test_instances(qtbot, settings, server, monkeypatch):
     url, requests = server
     open_url = Mock()

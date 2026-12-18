@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added two **Queue** filters. **Server Only Tasks** shows jobs without saved settings. **No Server Tasks** shows jobs with saved settings.
+
+### Changed
+
+- Renamed the default **Queue** filter from **All task types** to **All Tasks**.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

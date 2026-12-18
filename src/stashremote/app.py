@@ -193,8 +193,11 @@ class Window(QMainWindow):
         self.tabs.addTab(self.tasks, "Tasks")
         layout = QVBoxLayout(self.queue_page)
         self.task_type = QComboBox()
-        self.task_type.setAccessibleName("Task type")
-        self.task_type.addItem("All task types")
+        self.task_type.setAccessibleName("Filter tasks")
+        self.task_type.addItem("All Tasks")
+        self.task_type.addItem("Server Only Tasks", False)
+        self.task_type.addItem("No Server Tasks", True)
+        self.first_task_type = self.task_type.count()
         self.task_type.currentIndexChanged.connect(self.filter_queue)
         layout.addWidget(self.task_type)
         self.queue = table(["ID", "Task", "Status", "Progress", "Subtasks", "Duration"])
@@ -586,11 +589,15 @@ class Window(QMainWindow):
 
         types = sorted({job["description"] for job in jobs}, key=str.casefold)
         combo = self.task_type
-        if types != [combo.itemData(i) for i in range(1, combo.count())]:
+        if types != [
+            combo.itemData(i) for i in range(self.first_task_type, combo.count())
+        ]:
             current = combo.currentData()
             with QSignalBlocker(combo):
-                combo.clear()
-                combo.addItem("All task types")
+                if combo.currentIndex() >= self.first_task_type:
+                    combo.setCurrentIndex(0)
+                while combo.count() > self.first_task_type:
+                    combo.removeItem(combo.count() - 1)
                 for description in types:
                     combo.addItem(description.removesuffix("..."), description)
                 if current in types:
@@ -622,10 +629,14 @@ class Window(QMainWindow):
             yield self.queue.topLevelItem(i)
 
     def filter_queue(self):
-        task_type = self.task_type.currentData()
+        task_filter = self.task_type.currentData()
         with QSignalBlocker(self.queue):
             for item in self.rows():
-                hidden = task_type is not None and item.text(1) != task_type
+                if isinstance(task_filter, bool):
+                    has_settings = self.tasks.config_for(item.job) is not None
+                    hidden = has_settings != task_filter
+                else:
+                    hidden = task_filter is not None and item.text(1) != task_filter
                 if hidden:
                     item.setSelected(False)
                 item.setHidden(hidden)
