@@ -1,4 +1,5 @@
 import json
+from datetime import date
 from time import time_ns
 
 from PySide6.QtCore import QDateTime, QSignalBlocker, Qt
@@ -70,6 +71,23 @@ GENERATED_OPTIONS = {
 
 
 REMOVE_MISSING = "Remove library entries for missing files"
+
+
+def task_settings(task):
+    title = task["title"]
+    settings = {"title": title, "checks": task["checks"]}
+    if TASKS[title] in (api.SCAN, api.CLEAN):
+        settings["paths"] = task["paths"]
+    if TASKS[title] == api.SCAN:
+        settings["time"] = task["time"]
+    return settings
+
+
+def task_form_state(task):
+    state = task.copy()
+    if "paths" in state:
+        state.update(scope=int(bool(state["paths"])), pathText="", expanded=[])
+    return state
 
 
 def form_checks(task):
@@ -183,20 +201,13 @@ class TaskTemplatesDock(QDockWidget):
         return item
 
     def save_template(self, task):
-        title = task["title"]
-        name = title
+        base = f"{task['title']} - {date.today()}"
+        name = base
         number = 1
         while self.listing.findItems(name, Qt.MatchFlag.MatchExactly):
             number += 1
-            name = f"{title} {number}"
-        template = {"name": name, "title": title, "checks": task["checks"]}
-        if "time" in task:
-            time = task["time"]
-            template["time"] = {
-                "mode": 2 if time["mode"] == 2 else 0,
-                "duration": time["duration"],
-                "units": time["units"],
-            }
+            name = f"{base} {number}"
+        template = dict(task_settings(task), name=name)
         item = self.add_item(str(time_ns()), template)
         self.settings.setValue(item.path, json.dumps(template))
         self.settings.sync()
@@ -213,7 +224,7 @@ class TaskTemplatesDock(QDockWidget):
             TASKS[title],
             self.host.instances.currentText(),
             self.host.key,
-            item.template,
+            task_form_state(item.template),
             None,
             template=True,
         )
@@ -229,15 +240,7 @@ class TaskTemplatesDock(QDockWidget):
 
     def create_task(self):
         template = self.listing.selectedItems()[0].template
-        title = template["title"]
-        draft = {"title": title, "checks": template["checks"]}
-        if TASKS[title] in (api.SCAN, api.CLEAN):
-            draft["paths"] = []
-        if TASKS[title] == api.SCAN:
-            draft["time"] = dict(
-                template["time"], since=QDateTime.currentMSecsSinceEpoch()
-            )
-        self.host.tasks.save(draft)
+        self.host.tasks.duplicate_task(template)
         self.host.focus_task()
 
     def delete_selected(self):
@@ -416,7 +419,7 @@ class Tasks(QWidget):
         return title is not None
 
     def duplicate_task(self, task):
-        self.save({k: v for k, v in task.items() if k not in {"jobId", "addTime"}})
+        self.save(task_settings(task))
 
     def duplicate(self, job):
         task = self.config_for(job)
@@ -520,9 +523,7 @@ class Tasks(QWidget):
         age_key = f"{group}/modifiedUnit"
         state = None
         if key:
-            state = json.loads(self.settings.value(path))
-            if "paths" in state:
-                state.update(scope=int(bool(state["paths"])), pathText="", expanded=[])
+            state = task_form_state(json.loads(self.settings.value(path)))
         elif self.settings.contains(state_key):
             state = json.loads(self.settings.value(state_key))
         operation = TASKS[title]
@@ -565,7 +566,7 @@ class TaskDialog(QDialog, FolderBrowser):
         self.setMinimumWidth(480)
         self.operation = operation
         self.template = template
-        self.has_scope = not template and operation in (api.SCAN, api.CLEAN)
+        self.has_scope = operation in (api.SCAN, api.CLEAN)
         self.state = state
         self.saved_geometry = geometry
         self.url = url
@@ -662,9 +663,8 @@ class TaskDialog(QDialog, FolderBrowser):
                 "mode": self.time_mode.currentData(),
                 "duration": self.duration.value(),
                 "units": self.units.currentIndex(),
+                "since": self.since.dateTime().toMSecsSinceEpoch(),
             }
-            if not self.template:
-                draft["time"]["since"] = self.since.dateTime().toMSecsSinceEpoch()
         return draft
 
     def restore(self):
@@ -687,8 +687,7 @@ class TaskDialog(QDialog, FolderBrowser):
         if self.operation == api.SCAN:
             time = self.state["time"]
             self.time_mode.setCurrentIndex(self.time_mode.findData(time["mode"]))
-            if not self.template:
-                self.since.setDateTime(QDateTime.fromMSecsSinceEpoch(time["since"]))
+            self.since.setDateTime(QDateTime.fromMSecsSinceEpoch(time["since"]))
             self.duration.setValue(time["duration"])
             self.units.setCurrentIndex(time["units"])
 
@@ -711,8 +710,7 @@ class TaskDialog(QDialog, FolderBrowser):
         row = QHBoxLayout()
         self.time_mode = QComboBox()
         self.time_mode.addItem("Any modification time", 0)
-        if not self.template:
-            self.time_mode.addItem("Modified since", 1)
+        self.time_mode.addItem("Modified since", 1)
         self.time_mode.addItem("Modified in the last", 2)
         self.since = QDateTimeEdit(QDateTime.currentDateTime())
         self.since.setCalendarPopup(True)

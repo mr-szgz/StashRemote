@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added **Expand to favourites** to **Paths** to reveal favourite folders inside collapsed branches.
+
+### Changed
+
+- Gave favourite paths green filled stars and other paths dim grey outlines, including on selected rows.
+- Named new task templates by task type and date, with a number for duplicates saved on the same day.
+
+### Fixed
+
+- Fixed task templates losing selected paths and **Modified since** dates. Both settings are now editable in templates. Recreate older **Scan library** and **Clean library** templates from the original tasks because earlier versions omitted the paths.
+
 ## [0.10.0] - 2026-12-18
 
 ### Added

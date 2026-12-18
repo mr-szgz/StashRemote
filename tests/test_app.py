@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -115,7 +115,14 @@ def server():
                     }
                 }
             elif query == api.DIRECTORY:
-                data = {"directory": {"directories": ["/media/subfolder"]}}
+                directories = {
+                    "/media": ["/media/subfolder"],
+                    "/media/subfolder": ["/media/subfolder/deep"],
+                    "/other": [],
+                }
+                data = {
+                    "directory": {"directories": directories[body["variables"]["path"]]}
+                }
             elif query.startswith("query FolderDetails("):
                 data = {}
                 modified = (
@@ -807,8 +814,36 @@ def test_task_menu_and_delete(task_window, monkeypatch):
     assert requests == before
 
 
-def test_task_templates(task_window, monkeypatch):
-    window, requests, open_dialog = task_window
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_template_round_trip(task_window, index):
+    window, _, open_dialog = task_window
+    dialog = open_dialog(index)
+    if index in (0, 1):
+        dialog.scope.setCurrentIndex(1)
+        dialog.check_path("/media/subfolder")
+    if index == 0:
+        dialog.time_mode.setCurrentIndex(1)
+        dialog.since.setDateTime(dialog.since.dateTime().addDays(-7))
+        dialog.checks["rescan"].click()
+    elif index == 1:
+        dialog.checks["removeMissing"].click()
+    else:
+        dialog.checks["sprites"].click()
+    original = dialog.snapshot()
+    dialog.submit.click()
+    dock = window.task_templates
+    dock.save_template(dict(original, jobId="123", addTime=TIME))
+    dock.load("local")
+    dock.listing.setCurrentRow(0)
+    dock.create_button.click()
+    assert window.tasks.drafts.currentItem().task == original
+    editor = open_dialog(None)
+    assert editor.snapshot() == original
+    editor.reject()
+
+
+def test_task_templates(qtbot, task_window, monkeypatch):
+    window, _, open_dialog = task_window
     dock = window.task_templates
     assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
     tasks = window.tasks
@@ -819,26 +854,24 @@ def test_task_templates(task_window, monkeypatch):
     dialog.time_mode.setCurrentIndex(1)
     original = dialog.snapshot()
     dialog.submit.click()
-    before = requests.copy()
     monkeypatch.setattr(tasks.menu, "popup", Mock())
     monkeypatch.setattr(dock.menu, "popup", Mock())
     tasks.task_menu(tasks.drafts.visualItemRect(tasks.drafts.currentItem()).center())
     tasks.menu.actions()[-1].trigger()
     listing = dock.listing
     item = listing.currentItem()
-    assert item.text() == "Scan library"
-    assert "paths" not in item.template
-    assert "since" not in item.template["time"]
-    assert item.template["time"]["mode"] == 0
+    name = f"Scan library - {date.today()}"
+    assert item.text() == name
+    assert item.template == dict(original, name=name)
     listing.itemDoubleClicked.emit(item)
     editor = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
-    assert not hasattr(editor, "scope")
+    qtbot.waitUntil(editor.isEnabled)
+    assert editor.snapshot() == item.template
     editor.template_name.setText("Recent scans")
     editor.time_mode.setCurrentIndex(editor.time_mode.findData(2))
     editor.duration.setValue(5)
     editor.checks["rescan"].click()
     editor.submit.click()
-    assert requests == before
     dock.load("other")
     assert listing.count() == 0
     dock.load("local")
@@ -848,6 +881,7 @@ def test_task_templates(task_window, monkeypatch):
     create, edit, delete = dock.menu.actions()
     edit.trigger()
     editor = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
+    qtbot.waitUntil(editor.isEnabled)
     assert editor.duration.value() == 5
     editor.reject()
     create.trigger()
@@ -855,13 +889,15 @@ def test_task_templates(task_window, monkeypatch):
     assert tasks.drafts.selectedItems() == [tasks.drafts.topLevelItem(1)]
     assert tasks.drafts.topLevelItem(0).task == original
     draft = tasks.drafts.currentItem().task
-    assert draft["paths"] == []
+    assert draft["paths"] == original["paths"]
     assert task_options(draft)["filter"] == {"minModTime": "<300m"}
     assert draft["checks"]["rescan"] != original["checks"]["rescan"]
     assert "name" not in draft
     dock.save_template(dict(original, jobId="123", addTime=TIME))
     assert "jobId" not in listing.currentItem().template
     assert "addTime" not in listing.currentItem().template
+    dock.save_template(original)
+    assert listing.currentItem().text() == f"{name} 2"
     listing.selectAll()
     dock.template_menu(listing.visualItemRect(listing.item(0)).center())
     assert not create.isEnabled() and not edit.isEnabled()
@@ -870,7 +906,7 @@ def test_task_templates(task_window, monkeypatch):
     )
     monkeypatch.setattr(QMessageBox, "question", confirm)
     dock.delete_button.click()
-    assert listing.count() == 2
+    assert listing.count() == 3
     delete.trigger()
     assert listing.count() == 0
     dock.load("local")
@@ -1485,6 +1521,28 @@ def test_dismiss_scan(task_window):
     )
 
 
+def test_expand_to_favorites(qtbot, settings, server):
+    url, _ = server
+    profiles.save_instance(settings, "local", url, "")
+    favorite = "/media/subfolder/deep"
+    settings.setValue("instances/local/favoritePaths", [favorite])
+    window = Window(settings)
+    qtbot.addWidget(window)
+    page = window.paths
+    window.tabs.setCurrentWidget(page)
+    qtbot.waitUntil(page.expand_button.isEnabled)
+    page.expand_button.click()
+    qtbot.waitUntil(lambda: favorite in page.paths)
+    assert page.paths["/media"].isExpanded()
+    assert page.paths["/media/subfolder"].isExpanded()
+    assert not page.paths[favorite].isExpanded()
+    assert not page.paths["/other"].isExpanded()
+    page.tree.collapseAll()
+    page.expand_button.click()
+    assert page.paths["/media"].isExpanded()
+    assert page.paths["/media/subfolder"].isExpanded()
+
+
 def test_path_browser(qtbot, settings, server, monkeypatch):
     url, _ = server
     profiles.save_instance(settings, "local", url, "")
@@ -1501,6 +1559,8 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
     qtbot.waitUntil(lambda: "/media" in page.paths)
     root = page.paths["/media"]
     assert root.text(0) == "☆"
+    assert not page.expand_button.isEnabled()
+    assert root.foreground(0).color().name() == "#888888"
     assert root.data(0, Qt.ItemDataRole.CheckStateRole) is None
     page.tree.setCurrentItem(root)
     qtbot.waitUntil(lambda: dock.properties.topLevelItemCount() == 4)
@@ -1511,6 +1571,8 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
     ]
     dock.favorite.click()
     assert root.text(0) == "★"
+    assert page.expand_button.isEnabled()
+    assert root.foreground(0).color().name() == "#52d681"
     root.setExpanded(True)
     qtbot.waitUntil(lambda: "/media/subfolder" in page.folder_stats)
     child = root.child(0)
@@ -1524,6 +1586,7 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
     assert dock.favorite.text() == "Remove from favorites"
     dock.favorite.click()
     assert root.text(0) == child.text(0) == "☆"
+    assert child.foreground(0).color().name() == "#888888"
     page.tree.clearSelection()
     assert not dock.favorite.isEnabled()
     page.tree.setCurrentItem(root)

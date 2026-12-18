@@ -1,12 +1,15 @@
 from datetime import UTC, datetime
 from itertools import batched
+from pathlib import PurePosixPath, PureWindowsPath
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QPalette
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
     QMenu,
+    QPushButton,
+    QStyledItemDelegate,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -169,6 +172,15 @@ class FolderBrowser:
             self.request(api.DIRECTORY, {"path": item.text(self.path_column)}, populate)
 
 
+class StarDelegate(QStyledItemDelegate):
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.palette.setBrush(
+            QPalette.ColorRole.HighlightedText,
+            option.palette.brush(QPalette.ColorRole.Text),
+        )
+
+
 class Paths(QWidget, FolderBrowser):
     def __init__(self, window):
         super().__init__()
@@ -176,7 +188,12 @@ class Paths(QWidget, FolderBrowser):
         self.settings = window.settings
         self.details = window.path_details
         self.init_tree(checkable=False)
-        QVBoxLayout(self).addWidget(self.tree)
+        self.tree.setItemDelegateForColumn(0, StarDelegate(self.tree))
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.tree)
+        self.expand_button = QPushButton("Expand to favourites")
+        self.expand_button.clicked.connect(self.expand_to_favorites)
+        layout.addWidget(self.expand_button)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.itemSelectionChanged.connect(self.update_details)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -192,6 +209,8 @@ class Paths(QWidget, FolderBrowser):
         self.details_timer.stop()
         self.age_timer.stop()
         self.tree.clear()
+        self.expanded_paths.clear()
+        self.expand_button.setEnabled(False)
         self.paths.clear()
         self.folder_stats.clear()
         self.file_counts.clear()
@@ -208,11 +227,23 @@ class Paths(QWidget, FolderBrowser):
         def populate(data):
             for root in data["configuration"]["general"]["stashes"]:
                 self.add_folder(self.tree, root["path"])
+            self.expand_button.setEnabled(bool(self.favorites))
 
         self.request(api.LIBRARIES, {}, populate)
 
+    def expand_to_favorites(self):
+        self.expanded_paths.clear()
+        for path in self.favorites:
+            folder = PureWindowsPath(path) if "\\" in path else PurePosixPath(path)
+            self.expanded_paths.update(str(parent) for parent in folder.parents)
+        for path, item in self.paths.items():
+            if path.rstrip("/\\") in self.expanded_paths or path in self.expanded_paths:
+                item.setExpanded(True)
+
     def show_star(self, item):
-        item.setText(0, "★" if item.text(1) in self.favorites else "☆")
+        favorite = item.text(1) in self.favorites
+        item.setText(0, "★" if favorite else "☆")
+        item.setForeground(0, QColor("#52d681" if favorite else "#888888"))
 
     def context_menu(self, point):
         item = self.tree.itemAt(point)
@@ -231,6 +262,7 @@ class Paths(QWidget, FolderBrowser):
         else:
             self.favorites.update(selected)
         self.settings.setValue(self.setting, sorted(self.favorites))
+        self.expand_button.setEnabled(bool(self.favorites))
         for path in selected:
             self.show_star(self.paths[path])
         self.update_details()
