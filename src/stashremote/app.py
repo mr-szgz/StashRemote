@@ -39,14 +39,13 @@ from . import api, windows_files
 from .date_store import DateStore
 from .dates import ModificationDates
 from .history import History
-from .management import GenerationDock, Plugins, ScanDefaultsDock
+from .management import InstanceSettings, Plugins
 from .paths import (
     Paths,
     folder_path,
     folder_properties,
     folder_stats,
     mapped_path,
-    normalized_mappings,
     path_mappings,
 )
 from .performers import Performers, QuickTagScenes
@@ -287,6 +286,7 @@ class Window(QMainWindow):
             "&Edit...", lambda: self.edit(self.instances.currentData())
         )
         self.remove_action = menu.addAction("&Remove...", self.remove)
+        self.settings_action = menu.addAction("&Settings", self.open_settings)
         self.add_themes()
 
         central = QWidget()
@@ -317,13 +317,10 @@ class Window(QMainWindow):
         self.queue_page = QWidget()
         self.tabs.addTab(self.queue_page, "Queue")
         self.plugins = Plugins(self.mutate)
-        self.tabs.addTab(self.plugins, "Plugins")
         self.tasks = Tasks(self)
         self.tabs.addTab(self.tasks, "Tasks")
         self.paths = Paths(self)
-        self.tabs.addTab(self.paths, "Paths")
         self.performers = Performers(self)
-        self.tabs.addTab(self.performers, "Performers")
         self.quick_tag = QuickTagScenes(self)
         self.performers.chosen.connect(self.open_quick_tag)
         layout = QVBoxLayout(self.queue_page)
@@ -417,9 +414,8 @@ class Window(QMainWindow):
         actions.addWidget(self.scroll_to_top)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.activity)
         self.resizeDocks([self.activity], [225], Qt.Orientation.Vertical)
-        self.generation = GenerationDock(self)
-        self.scan_defaults = ScanDefaultsDock(self)
-        self.settings_docks = (self.generation, self.scan_defaults)
+        self.instance_settings = InstanceSettings(lambda: self.save_settings())
+        self.saving_settings = False
         self.setCorner(
             Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea
         )
@@ -434,18 +430,16 @@ class Window(QMainWindow):
             lambda checked: settings.setValue("minimizeToTray", checked)
         )
         view.addAction(self.activity.toggleViewAction())
-        for dock in (
-            self.details,
-            self.task_templates,
-            *self.settings_docks,
-        ):
+        for dock in (self.details, self.task_templates):
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
             view.addAction(dock.toggleViewAction())
-        self.resizeDocks([self.generation], [340], Qt.Orientation.Horizontal)
-        self.quick_tag_action = (
-            self.menuBar()
-            .addMenu("&Tools")
-            .addAction("Quick Tag Scenes", lambda: self.open_quick_tag())
+        self.resizeDocks([self.details], [340], Qt.Orientation.Horizontal)
+        self.tools = self.menuBar().addMenu("&Tools")
+        self.plugins_action = self.add_tool(self.plugins, "Plugins")
+        self.paths_action = self.add_tool(self.paths, "Paths")
+        self.performers_action = self.add_tool(self.performers, "Performers")
+        self.quick_tag_action = self.tools.addAction(
+            "Quick Tag Scenes", lambda: self.open_quick_tag()
         )
         self.menuBar().addMenu("&Help").addAction(
             "Check for &updates…", self.show_updates
@@ -461,33 +455,93 @@ class Window(QMainWindow):
             self.restoreGeometry(settings.value("layout/geometry"))
             for name, widget in self.layout_widgets.items():
                 widget.restoreState(settings.value(f"layout/{name}"))
-            for index, title in enumerate(settings.value("layout/tabOrder", type=list)):
-                bar = self.tabs.tabBar()
-                position = next(
-                    i for i in range(bar.count()) if bar.tabText(i) == title
-                )
-                bar.moveTab(position, index)
-            self.tabs.setCurrentIndex(settings.value("layout/currentTab", type=int))
+            order = settings.value("layout/tabOrder", type=list)
+            current = order[settings.value("layout/currentTab", type=int)]
+            if order.index("Tasks") < order.index("Queue"):
+                self.tabs.tabBar().moveTab(1, 0)
+            if current == "Tasks":
+                self.tabs.setCurrentWidget(self.tasks)
 
         self.tabs.currentChanged.connect(self.refresh)
         self.activity.visibilityChanged.connect(self.refresh_logs)
         self.load_instances()
 
-    def open_quick_tag(self, performer=None):
-        if self.tabs.indexOf(self.quick_tag) < 0:
-            index = self.tabs.addTab(self.quick_tag, "Quick Tag Scenes")
+    def add_tool(self, page, title):
+        def close():
+            self.tabs.removeTab(self.tabs.indexOf(page))
+
+        return self.tools.addAction(title, lambda: self.open_tab(page, title, close))
+
+    def open_tab(self, page, title, on_close):
+        if self.tabs.indexOf(page) < 0:
+            index = self.tabs.addTab(page, title)
             close = QToolButton()
-            self.quick_tag.close_button = close
+            page.close_button = close
             close.setAutoRaise(True)
             close.setIcon(
                 self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarCloseButton)
             )
-            close.setToolTip("Close Quick Tag Scenes")
-            close.clicked.connect(self.close_quick_tag)
+            close.setToolTip(f"Close {title}")
+            close.clicked.connect(on_close)
             self.tabs.tabBar().setTabButton(
                 index, QTabBar.ButtonPosition.RightSide, close
             )
-        self.tabs.setCurrentWidget(self.quick_tag)
+        self.tabs.setCurrentWidget(page)
+
+    def open_settings(self):
+        self.open_tab(self.instance_settings, "Settings", self.close_settings)
+
+    def close_settings(self):
+        if self.confirm_settings(self.close_settings):
+            self.tabs.removeTab(self.tabs.indexOf(self.instance_settings))
+
+    def confirm_settings(self, proceed):
+        if self.saving_settings:
+            return False
+        if not self.instance_settings.dirty:
+            return True
+        button = QMessageBox.StandardButton
+        choice = QMessageBox.question(
+            self,
+            "Unsaved settings",
+            f"Save changes to {self.instances.currentText()}?",
+            button.Save | button.Discard | button.Cancel,
+            button.Save,
+        )
+        if choice == button.Discard:
+            self.instance_settings.revert()
+            return True
+        if choice == button.Save:
+            self.save_settings(proceed)
+        return False
+
+    def save_settings(self, proceed=None):
+        page = self.instance_settings
+        self.saving_settings = True
+        pending = []
+        if changes := page.generation.changes():
+            pending.append((api.CONFIGURE, {"general": changes}))
+        if page.scan_defaults.changes():
+            pending.append((api.CONFIGURE_SCAN, {"scan": page.scan_defaults.values()}))
+
+        def advance():
+            if pending:
+                self.mutate(*pending.pop(0), on_saved=advance)
+                return
+            for section in page.sections:
+                section.baseline = section.values()
+            page.changed()
+            self.saving_settings = False
+            self.refresh_settings()
+            if proceed:
+                proceed()
+            else:
+                self.refresh()
+
+        advance()
+
+    def open_quick_tag(self, performer=None):
+        self.open_tab(self.quick_tag, "Quick Tag Scenes", self.close_quick_tag)
         if performer is None:
             self.quick_tag.reset()
             self.quick_tag.picker.setFocus()
@@ -525,22 +579,21 @@ class Window(QMainWindow):
         self.tray.hide()
 
     def quit_from_tray(self):
-        self.close()
-        QApplication.quit()
+        if self.confirm_settings(self.quit_from_tray) and self.close():
+            QApplication.quit()
 
     def closeEvent(self, event):
+        if not self.confirm_settings(self.close):
+            event.ignore()
+            return
         self.tray.hide()
         self.settings.setValue("layout/geometry", self.saveGeometry())
         for name, widget in self.layout_widgets.items():
             self.settings.setValue(f"layout/{name}", widget.saveState())
-        pages = [
-            self.tabs.widget(i)
-            for i in range(self.tabs.count())
-            if self.tabs.widget(i) != self.quick_tag
-        ]
-        current = self.tabs.currentWidget()
-        if current == self.quick_tag:
-            current = self.performers
+        pages = sorted((self.queue_page, self.tasks), key=self.tabs.indexOf)
+        current = (
+            self.tasks if self.tabs.currentWidget() == self.tasks else self.queue_page
+        )
         self.settings.setValue(
             "layout/tabOrder",
             [self.tabs.tabText(self.tabs.indexOf(page)) for page in pages],
@@ -659,8 +712,7 @@ class Window(QMainWindow):
         self.cleared_logs = Counter()
         self.logs.clear()
         self.history.reset()
-        for dock in self.settings_docks:
-            dock.revert()
+        self.instance_settings.revert()
         self.plugins.listing.clear()
         self.tasks.drafts.clear()
         self.task_templates.listing.clear()
@@ -668,12 +720,13 @@ class Window(QMainWindow):
         self.plugins.enabled_filter.setCurrentIndex(-1)
         active = self.instances.currentIndex() >= 0
         for widget in (
+            self.settings_action,
             self.edit_action,
             self.remove_action,
             self.refresh_button,
             self.clear_cache_button,
             self.launch_button,
-            self.quick_tag_action,
+            *self.tools.actions(),
             self.tabs,
         ):
             widget.setEnabled(active)
@@ -681,7 +734,7 @@ class Window(QMainWindow):
             uid = self.instances.currentData()
             self.settings.setValue("current", uid)
             self.key = credentials(self.settings, uid)
-            self.refresh_mappings()
+            self.paths.mappings.load(uid)
             self.history.load(uid, self.instances.currentText())
             self.tasks.load(uid)
             self.task_templates.load(uid)
@@ -694,8 +747,8 @@ class Window(QMainWindow):
     def refresh_settings(self):
         self.settings_serial += 1
         serial = self.settings_serial
-        for dock in self.settings_docks:
-            dock.widget().setEnabled(False)
+        page = self.instance_settings
+        page.setEnabled(False)
         if self.instances.currentIndex() < 0:
             return
 
@@ -703,13 +756,14 @@ class Window(QMainWindow):
             if serial != self.settings_serial:
                 return
             config = data["configuration"]
-            for dock, values in (
-                (self.generation, config["general"]),
-                (self.scan_defaults, config["defaults"]["scan"]),
+            for section, values in (
+                (page.generation, config["general"]),
+                (page.scan_defaults, config["defaults"]["scan"]),
             ):
-                if dock.values() == dock.baseline:
-                    dock.load(values)
-                dock.widget().setEnabled(True)
+                if not section.changes():
+                    section.load(values)
+            page.changed()
+            page.setEnabled(True)
             self.selection()
 
         self.client.send(
@@ -723,18 +777,12 @@ class Window(QMainWindow):
                 self.settings,
                 self.instances.currentData(),
                 self.instances.currentText(),
-                mappings,
+                path_mappings(self.settings, self.instances.currentData()),
             )
         return ModificationDates(mappings, store)
 
-    def modification_dates(self):
-        mappings = path_mappings(self.settings, self.instances.currentData())
-        if self.dates.mappings != normalized_mappings(mappings):
-            self.dates = self.create_dates(mappings)
-        return self.dates
-
     def refresh_mappings(self):
-        mappings = path_mappings(self.settings, self.instances.currentData())
+        mappings = self.paths.mappings.valid
         self.dates = self.create_dates(mappings)
         self.history.set_mappings(mappings)
         if self.paths.loaded:
@@ -760,9 +808,7 @@ class Window(QMainWindow):
             self.dates.store.clear()
         if self.paths.loaded:
             self.paths.clear_dates()
-        self.dates = self.create_dates(
-            path_mappings(self.settings, self.instances.currentData())
-        )
+        self.dates = self.create_dates(self.paths.mappings.valid)
         self.paths.dates = self.dates
 
     def refresh_current(self):
@@ -772,6 +818,7 @@ class Window(QMainWindow):
             return
         if page == self.paths:
             self.paths.reset()
+            self.paths.mappings.load(self.instances.currentData())
         self.refresh()
 
     def refresh(self):
@@ -789,7 +836,12 @@ class Window(QMainWindow):
             else:
                 self.paths.refresh_expired()
             return
-        if page in (self.tasks, self.performers, self.quick_tag):
+        if page in (
+            self.tasks,
+            self.performers,
+            self.quick_tag,
+            self.instance_settings,
+        ):
             return
         query = api.QUEUE if page == self.queue_page else api.PLUGINS
         if page != self.queue_page:
@@ -1029,26 +1081,18 @@ class Window(QMainWindow):
         ):
             self.mutate(*api.cancel_jobs(ids))
 
-    def mutate(self, query, variables, *, draft_path=None):
-        for dock in self.settings_docks:
-            dock.setEnabled(False)
+    def mutate(self, query, variables, *, draft_path=None, on_saved=None):
         self.poll.stop()
         self.serial += 1
         self.centralWidget().setEnabled(False)
         self.menuBar().setEnabled(False)
 
         def complete(data):
-            for dock in self.settings_docks:
-                dock.setEnabled(True)
-            if query in (api.CONFIGURE, api.CONFIGURE_SCAN):
-                saved = (
-                    self.generation if query == api.CONFIGURE else self.scan_defaults
-                )
-                saved.baseline = saved.values()
-                self.refresh_settings()
             self.centralWidget().setEnabled(True)
             self.menuBar().setEnabled(True)
-            if draft_path and any(data.values()):
+            if on_saved:
+                on_saved()
+            elif draft_path and any(data.values()):
                 self.tasks.mark_sent(draft_path, next(iter(data.values())))
                 self.task_type.setCurrentIndex(0)
                 self.tabs.setCurrentWidget(self.queue_page)

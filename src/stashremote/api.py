@@ -30,7 +30,16 @@ query UntaggedScenes($q: String!, $performer: ID!, $page: Int!) {
   findScenes(
     filter: {q: $q, page: $page, per_page: 250, sort: "id", direction: ASC}
     scene_filter: {performers: {modifier: EXCLUDES, value: [$performer]}}
-  ) { count scenes { id title files { path } } }
+  ) {
+    count
+    scenes {
+      id
+      created_at
+      files { path }
+      tags { name }
+      performers { name disambiguation }
+    }
+  }
 }
 """
 ADD_PERFORMER = """

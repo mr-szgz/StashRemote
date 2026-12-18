@@ -1,7 +1,15 @@
 from functools import partial
 from itertools import batched
 
-from PySide6.QtCore import QModelIndex, QSize, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QDateTime,
+    QModelIndex,
+    QSize,
+    QStringListModel,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -172,8 +180,14 @@ class QuickTagScenes(QWidget):
         self.scenes = QTreeWidget()
         self.scenes.setUniformRowHeights(True)
         self.scenes.setRootIsDecorated(False)
-        self.scenes.setHeaderLabels(["Title", "Path"])
-        self.scenes.setColumnWidth(0, 260)
+        self.scenes.setHeaderLabels(["Path", "Date Added", "Tags", "Performers"])
+        header = self.scenes.header()
+        header.setSectionsMovable(True)
+        header.setFirstSectionMovable(True)
+        for column, width in enumerate((380, 180, 200, 200)):
+            header.resizeSection(column, width)
+        header.setSortIndicator(1, Qt.SortOrder.DescendingOrder)
+        self.scenes.setSortingEnabled(True)
         self.scenes.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         layout.addWidget(self.scenes)
         row = QHBoxLayout()
@@ -273,8 +287,13 @@ class QuickTagScenes(QWidget):
             items = []
             for scene in result["scenes"]:
                 paths = "\n".join(file["path"] for file in scene["files"])
-                item = QTreeWidgetItem([scene["title"], paths])
-                item.setToolTip(1, paths)
+                added = QDateTime.fromString(scene["created_at"], Qt.DateFormat.ISODate)
+                tags = ", ".join(tag["name"] for tag in scene["tags"])
+                performers = ", ".join(performer_label(p) for p in scene["performers"])
+                item = QTreeWidgetItem([paths, "", tags, performers])
+                item.setData(1, Qt.ItemDataRole.DisplayRole, added.toLocalTime())
+                for column in (0, 2, 3):
+                    item.setToolTip(column, item.text(column))
                 item.setData(0, Qt.ItemDataRole.UserRole, scene["id"])
                 items.append(item)
             self.scenes.addTopLevelItems(items)

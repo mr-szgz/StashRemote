@@ -1,8 +1,9 @@
+import os
 from datetime import UTC, datetime
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Event
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -281,9 +282,7 @@ class PathMappingDialog(QDialog):
         self.tree.header().setStretchLastSection(False)
         self.tree.itemExpanded.connect(self.expand)
         layout.addWidget(self.tree)
-        for item in page.paths.values():
-            if item.parent() is None:
-                self.add_folder(self.tree, item.text(page.path_column))
+        self.copy_children(page.tree.invisibleRootItem(), self.tree)
 
         row = QHBoxLayout()
         self.local = QLineEdit()
@@ -309,6 +308,27 @@ class PathMappingDialog(QDialog):
     def add_folder(self, parent, path):
         item = QTreeWidgetItem(parent, [path])
         item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+
+    def copy_children(self, source, target):
+        for index in range(source.childCount()):
+            self.add_folder(target, source.child(index).text(self.parent().path_column))
+
+    def select_folder(self, source):
+        branch = []
+        while source.parent() is not None:
+            branch.append(source)
+            source = source.parent()
+        item = self.tree.topLevelItem(source.treeWidget().indexOfTopLevelItem(source))
+        for child in reversed(branch):
+            item.setChildIndicatorPolicy(
+                QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicatorWhenChildless
+            )
+            self.copy_children(source, item)
+            item.setExpanded(True)
+            item = item.child(source.indexOfChild(child))
+            source = child
+        self.tree.setCurrentItem(item)
+        self.tree.scrollToItem(item)
 
     def expand(self, item):
         if (
@@ -338,8 +358,27 @@ class PathMappingDialog(QDialog):
         self.save.setEnabled(bool(self.tree.selectedItems() and self.local.text()))
 
 
+def mapping_matches(local, directories):
+    if not Path(local).is_dir():
+        return False
+
+    def names(values):
+        return {
+            name.casefold()
+            for name in values
+            if not name.startswith((".", "$"))
+            and name.casefold() != "system volume information"
+        }
+
+    server = names(folder_path(path).name for path in directories)
+    with os.scandir(local) as entries:
+        computer = names(entry.name for entry in entries if entry.is_dir())
+    return server == computer
+
+
 class PathMappings(QGroupBox):
     changed = Signal()
+    checked = Signal(str, object, bool)
 
     def __init__(self, page):
         super().__init__("Path Mappings", page)
@@ -348,11 +387,19 @@ class PathMappings(QGroupBox):
         layout = QVBoxLayout(self)
         self.table = QTreeWidget()
         self.table.setRootIsDecorated(False)
-        self.table.setHeaderLabels(["Server path", "Computer path"])
+        self.pending = {}
+        self.valid = {}
+        self.checked.connect(self.apply_check)
+        self.table.setHeaderLabels(["Server path", "Computer path", "Valid"])
         self.table.header().setStretchLastSection(False)
-        self.table.header().setSectionResizeMode(
-            QHeaderView.ResizeMode.ResizeToContents
-        )
+        self.table.header().setSectionsMovable(True)
+        self.table.header().setFirstSectionMovable(True)
+        self.table.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(0, 220)
+        self.table.setColumnWidth(1, 260)
+        self.table.setColumnWidth(2, 70)
+        self.table.sortItems(0, Qt.SortOrder.AscendingOrder)
+        self.table.setSortingEnabled(True)
         self.table.setMinimumHeight(
             self.table.header().sizeHint().height()
             + 4 * self.table.fontMetrics().height()
@@ -361,7 +408,7 @@ class PathMappings(QGroupBox):
         row = QHBoxLayout()
         layout.addLayout(row)
         self.add_button = QPushButton("Add...")
-        self.add_button.clicked.connect(self.add_mapping)
+        self.add_button.clicked.connect(lambda: self.add_mapping())
         self.remove_button = QPushButton("Remove")
         self.remove_button.clicked.connect(self.remove_mapping)
         row.addWidget(self.add_button)
@@ -378,13 +425,52 @@ class PathMappings(QGroupBox):
         self.table.itemSelectionChanged.connect(self.update_actions)
 
     def reset(self):
+        self.pending.clear()
+        self.valid.clear()
         self.table.clear()
         self.update_actions()
 
     def load(self, uid):
         self.setting = mappings_key(uid)
         for server, local in path_mappings(self.settings, uid).items():
-            QTreeWidgetItem(self.table, [server, local])
+            self.check(QTreeWidgetItem(self.table, [server, local]))
+        self.changed.emit()
+
+    def check(self, item):
+        server, local = item.text(0), item.text(1)
+        item.setText(2, "")
+        item.setTextAlignment(2, Qt.AlignmentFlag.AlignCenter)
+        self.valid.pop(server, None)
+        token = object()
+        self.pending[server] = token
+
+        def receive(data):
+            directories = data["directory"]["directories"]
+
+            def compare():
+                self.checked.emit(server, token, mapping_matches(local, directories))
+
+            QThreadPool.globalInstance().start(compare)
+
+        window = self.page.host
+        window.client.send(
+            window.instances.currentText(),
+            window.key,
+            api.DIRECTORY,
+            {"path": server},
+            receive,
+        )
+
+    def apply_check(self, server, token, valid):
+        if self.pending.get(server) is not token:
+            return
+        del self.pending[server]
+        item = self.table.findItems(server, Qt.MatchFlag.MatchCaseSensitive)[0]
+        item.setText(2, "✓" if valid else "✗")
+        if valid:
+            self.valid[server] = item.text(1)
+        if not self.pending:
+            self.changed.emit()
 
     def update_actions(self):
         can_add = bool(self.page.paths)
@@ -398,8 +484,10 @@ class PathMappings(QGroupBox):
         self.table.setCurrentItem(self.table.itemAt(point))
         self.menu.popup(self.table.viewport().mapToGlobal(point))
 
-    def add_mapping(self):
+    def add_mapping(self, source=None):
         dialog = PathMappingDialog(self.page)
+        if source is not None:
+            dialog.select_folder(source)
 
         def save():
             server = dialog.tree.selectedItems()[0].text(0)
@@ -407,12 +495,16 @@ class PathMappings(QGroupBox):
             item = matches[0] if matches else QTreeWidgetItem(self.table, [server])
             item.setText(1, dialog.local.text())
             self.table.setCurrentItem(item)
+            self.check(item)
             self.persist()
 
         dialog.accepted.connect(save)
         dialog.open()
 
     def remove_mapping(self):
+        server = self.table.currentItem().text(0)
+        self.pending.pop(server, None)
+        self.valid.pop(server, None)
         self.table.takeTopLevelItem(
             self.table.indexOfTopLevelItem(self.table.currentItem())
         )
@@ -474,6 +566,9 @@ class Paths(QWidget, FolderBrowser):
             "Expand", lambda: self.context_item.setExpanded(True)
         )
         self.action = self.menu.addAction("Add to favorites", self.toggle_favorites)
+        self.add_mapping_action = self.menu.addAction(
+            "Add Mapping...", lambda: self.mappings.add_mapping(self.context_item)
+        )
         self.reset()
 
     def reset(self):
@@ -519,10 +614,14 @@ class Paths(QWidget, FolderBrowser):
                 item.setText(self.summary_column, "")
                 item.setData(self.summary_column, Qt.ItemDataRole.UserRole, None)
 
+    def load_details(self):
+        if not self.mappings.pending:
+            super().load_details()
+
     def reload_dates(self):
         self.cancelled.set()
         self.cancelled = Event()
-        self.dates = self.host.modification_dates()
+        self.dates = self.host.dates
         self.folder_times = None
         self.loading_times = False
         super().reload_dates()
@@ -583,12 +682,11 @@ class Paths(QWidget, FolderBrowser):
 
     def load(self, uid, url, key):
         self.loaded = True
-        self.dates = self.host.modification_dates()
+        self.dates = self.host.dates
         self.expiration = self.dates.expires()
         self.roots = []
         self.url, self.key = url, key
         self.setting = favorite_paths_key(uid)
-        self.mappings.load(uid)
         self.favorites = set(self.settings.value(self.setting, type=list))
         self.set_active(True)
 

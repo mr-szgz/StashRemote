@@ -2,9 +2,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDockWidget,
     QDoubleSpinBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
@@ -22,22 +22,25 @@ from . import api
 from .tasks import SCAN_OPTIONS
 
 
-class SettingsDock(QDockWidget):
-    def __init__(self, parent, title, name):
-        super().__init__(title, parent)
-        self.mutate = parent.mutate
-        self.setObjectName(name)
-        panel = QWidget()
-        self.setWidget(panel)
-        layout = QVBoxLayout(panel)
+class InstanceSettings(QWidget):
+    def __init__(self, save):
+        super().__init__()
+        layout = QVBoxLayout(self)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         content = QWidget()
-        self.numbers = {}
-        self.flags = {}
-        self.build_form(content)
-        content.layout().setContentsMargins(0, 0, 0, 0)
+        groups = QHBoxLayout(content)
+        groups.setContentsMargins(0, 0, 0, 0)
+        self.generation = GenerationSettings("Scan && Generation")
+        self.scan_defaults = ScanDefaults("Scan Defaults")
+        self.sections = (self.generation, self.scan_defaults)
+        for section in self.sections:
+            groups.addWidget(section, 1, Qt.AlignmentFlag.AlignTop)
+            for control in section.numbers.values():
+                control.valueChanged.connect(self.changed)
+            for check in section.flags.values():
+                check.toggled.connect(self.changed)
         scroll.setWidget(content)
         layout.addWidget(scroll)
         buttons = QHBoxLayout()
@@ -46,15 +49,32 @@ class SettingsDock(QDockWidget):
         self.reset.clicked.connect(self.revert)
         buttons.addWidget(self.reset)
         self.save = QPushButton("Save")
-        self.save.clicked.connect(self.submit)
+        self.save.clicked.connect(save)
         buttons.addWidget(self.save)
         layout.addLayout(buttons)
-        self.baseline = self.values()
         self.changed()
-        for control in self.numbers.values():
-            control.valueChanged.connect(self.changed)
-        for check in self.flags.values():
-            check.toggled.connect(self.changed)
+
+    def revert(self):
+        for section in self.sections:
+            section.load(section.baseline)
+        self.changed()
+
+    def changed(self):
+        self.dirty = any(section.changes() for section in self.sections)
+        self.save.setEnabled(self.dirty)
+        self.reset.setEnabled(self.dirty)
+
+
+class SettingsSection(QGroupBox):
+    def __init__(self, title):
+        super().__init__(title)
+        self.numbers = {}
+        self.flags = {}
+        self.build_form()
+        self.baseline = self.values()
+
+    def changes(self):
+        return {k: v for k, v in self.values().items() if self.baseline[k] != v}
 
     def load(self, values):
         for key, control in self.numbers.items():
@@ -62,28 +82,16 @@ class SettingsDock(QDockWidget):
         for key, check in self.flags.items():
             check.setChecked(values is not None and values[key] is True)
         self.baseline = self.values()
-        self.changed()
-
-    def revert(self):
-        self.load(self.baseline)
 
     def values(self):
         return {key: control.value() for key, control in self.numbers.items()} | {
             key: check.isChecked() for key, check in self.flags.items()
         }
 
-    def changed(self):
-        dirty = self.values() != self.baseline
-        self.save.setEnabled(dirty)
-        self.reset.setEnabled(dirty)
 
-
-class GenerationDock(SettingsDock):
-    def __init__(self, parent):
-        super().__init__(parent, "Scan && Generation", "scanGeneration")
-
-    def build_form(self, content):
-        form = QFormLayout(content)
+class GenerationSettings(SettingsSection):
+    def build_form(self):
+        form = QFormLayout(self)
         parallel = QSpinBox()
         parallel.setRange(0, 2147483647)
         parallel.setSpecialValueText("Automatic")
@@ -110,26 +118,16 @@ class GenerationDock(SettingsDock):
             self.flags[field] = QCheckBox(label)
             form.addRow(self.flags[field])
 
-    def submit(self):
-        changes = {k: v for k, v in self.values().items() if self.baseline[k] != v}
-        self.mutate(api.CONFIGURE, {"general": changes})
 
-
-class ScanDefaultsDock(SettingsDock):
-    def __init__(self, parent):
-        super().__init__(parent, "Scan Defaults", "scanDefaults")
-
-    def build_form(self, content):
-        form = QVBoxLayout(content)
+class ScanDefaults(SettingsSection):
+    def build_form(self):
+        form = QVBoxLayout(self)
         self.flags["rescan"] = QCheckBox("Rescan unchanged files")
         form.addWidget(self.flags["rescan"])
         for field, label in SCAN_OPTIONS.items():
             self.flags[field] = QCheckBox("Generate " + label[0].lower() + label[1:])
             form.addWidget(self.flags[field])
         form.addStretch()
-
-    def submit(self):
-        self.mutate(api.CONFIGURE_SCAN, {"scan": self.values()})
 
 
 class Plugins(QWidget):

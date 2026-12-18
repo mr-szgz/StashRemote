@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-18
+
+### Added
+
+- Added **Add Mapping** to the folder menu in **Paths**. The **Valid** column shows whether server and computer folders have matching subfolders.
+
+### Changed
+
+- Moved **Plugins**, **Paths**, and **Performers** to **Tools** as closable tabs. Only **Queue** and **Tasks** open at startup.
+- Combined **Scan & Generation** and **Scan Defaults** in **Instance > Settings** with shared save and reset controls.
+- Updated **Quick Tag Scenes** to show paths, dates added, tags, and performers in sortable, movable columns.
+
+### Fixed
+
+- Fixed rapid task duplication overwriting an existing draft when two saves shared a timestamp.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added

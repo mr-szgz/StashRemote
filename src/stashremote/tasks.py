@@ -433,7 +433,7 @@ class Tasks(QWidget):
             return True
         title = QUEUE_TITLES.get(job["description"])
         if title == "Scan library":
-            return self.host.scan_defaults.widget().isEnabled()
+            return self.host.instance_settings.isEnabled()
         return title is not None
 
     def duplicate_task(self, task):
@@ -452,7 +452,7 @@ class Tasks(QWidget):
         if TASKS[title] == api.SCAN:
             draft.update(
                 paths=paths,
-                checks=self.host.scan_defaults.baseline,
+                checks=self.host.instance_settings.scan_defaults.baseline,
                 time={
                     "mode": 0,
                     "since": QDateTime.currentMSecsSinceEpoch(),
@@ -481,7 +481,9 @@ class Tasks(QWidget):
         self.drafts.header().setStretchLastSection(not show)
         self.drafts.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.settings.beginGroup(self.group)
+        self.last_draft_key = 0
         for key in sorted(self.settings.childKeys(), key=int):
+            self.last_draft_key = int(key)
             draft = json.loads(self.settings.value(key))
             if "jobId" in draft:
                 if "addTime" in draft:
@@ -530,7 +532,7 @@ class Tasks(QWidget):
 
     def save(self, draft, key=None):
         if key is None:
-            key = str(time_ns())
+            key = str(max(time_ns(), self.last_draft_key + 1))
         self.settings.setValue(f"{self.group}/{key}", json.dumps(draft))
         self.settings.sync()
         self.load(self.host.instances.currentData(), key)
@@ -649,7 +651,7 @@ class SmartTaskDialog(QDialog):
         self.client = api.Stash(self)
         self.url = window.instances.currentText()
         self.key = window.key
-        self.dates = window.modification_dates()
+        self.dates = window.dates
 
     def range_changed(self):
         self.status.hide()
@@ -881,7 +883,7 @@ class TaskDialog(QDialog, FolderBrowser):
         self.units.setVisible(mode == 2)
 
     def add_scope(self, window):
-        self.dates = window.modification_dates()
+        self.dates = window.dates
         self.expiration = self.dates.expires()
         self.scope = QComboBox()
         self.scope.addItems(["All library paths", "Selected paths"])
