@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from . import api
 from .management import GenerationDock, Plugins, ScanDefaultsDock
+from .paths import Paths
 from .profiles import APP, credentials, edit_instance, preferences
 from .tasks import Tasks, TaskTemplatesDock, task_properties
 from .updates import UpdateDialog
@@ -72,10 +73,10 @@ def timestamp(value):
     return datetime.fromisoformat(value).astimezone().strftime("%x %X")
 
 
-class TaskDetailsDock(QDockWidget):
-    def __init__(self, parent):
-        super().__init__("Task Details", parent)
-        self.setObjectName("task_details")
+class DetailsDock(QDockWidget):
+    def __init__(self, title, name, parent):
+        super().__init__(title, parent)
+        self.setObjectName(name)
         panel = QWidget()
         self.setWidget(panel)
         layout = QVBoxLayout(panel)
@@ -94,6 +95,30 @@ class TaskDetailsDock(QDockWidget):
         self.properties.setUniformRowHeights(False)
         self.properties.setWordWrap(True)
         layout.addWidget(self.properties)
+
+    def show_details(self, summary, rows):
+        self.summary.setVisible(bool(summary))
+        self.summary.setText(summary)
+        while self.properties.topLevelItemCount() > len(rows):
+            self.properties.takeTopLevelItem(len(rows))
+        for index, (label, value) in enumerate(rows):
+            row = self.properties.topLevelItem(index)
+            if row is None:
+                row = QTreeWidgetItem(self.properties)
+            row.setText(0, label)
+            row.setText(1, value)
+
+
+class PathDetailsDock(DetailsDock):
+    def __init__(self, parent):
+        super().__init__("Path Details", "path_details", parent)
+        self.favorite = QPushButton()
+        self.widget().layout().addWidget(self.favorite)
+
+
+class TaskDetailsDock(DetailsDock):
+    def __init__(self, parent):
+        super().__init__("Task Details", "task_details", parent)
 
     def show_job(self, item, task):
         job = item.job
@@ -119,18 +144,6 @@ class TaskDetailsDock(QDockWidget):
         if "jobId" in task:
             rows.insert(0, ("Job ID", task["jobId"]))
         self.show_details(task["title"], rows)
-
-    def show_details(self, summary, rows):
-        self.summary.setVisible(bool(summary))
-        self.summary.setText(summary)
-        while self.properties.topLevelItemCount() > len(rows):
-            self.properties.takeTopLevelItem(len(rows))
-        for index, (label, value) in enumerate(rows):
-            row = self.properties.topLevelItem(index)
-            if row is None:
-                row = QTreeWidgetItem(self.properties)
-            row.setText(0, label)
-            row.setText(1, value)
 
 
 class Window(QMainWindow):
@@ -173,7 +186,7 @@ class Window(QMainWindow):
         self.instances.currentIndexChanged.connect(self.switch)
         row.addWidget(self.instances, 1)
         self.refresh_button = QPushButton("Refresh")
-        self.refresh_button.clicked.connect(self.refresh)
+        self.refresh_button.clicked.connect(self.refresh_current)
         self.refresh_button.clicked.connect(self.refresh_logs)
         self.refresh_button.clicked.connect(self.refresh_settings)
         row.addWidget(self.refresh_button)
@@ -191,6 +204,9 @@ class Window(QMainWindow):
         self.tabs.addTab(self.plugins, "Plugins")
         self.tasks = Tasks(self)
         self.tabs.addTab(self.tasks, "Tasks")
+        self.path_details = PathDetailsDock(self)
+        self.paths = Paths(self)
+        self.tabs.addTab(self.paths, "Paths")
         layout = QVBoxLayout(self.queue_page)
         self.task_type = QComboBox()
         self.task_type.setAccessibleName("Filter tasks")
@@ -272,9 +288,16 @@ class Window(QMainWindow):
         view = self.menuBar().addMenu("&View")
         view.addAction("&Theme…", self.show_theme)
         view.addAction(self.activity.toggleViewAction())
-        for dock in (self.task_details, self.task_templates, *self.settings_docks):
+        for dock in (
+            self.task_details,
+            self.path_details,
+            self.task_templates,
+            *self.settings_docks,
+        ):
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
             view.addAction(dock.toggleViewAction())
+        self.tabifyDockWidget(self.task_details, self.path_details)
+        self.task_details.raise_()
         self.resizeDocks([self.generation], [340], Qt.Orientation.Horizontal)
         self.menuBar().addMenu("&Help").addAction(
             "Check for &updates…", self.show_updates
@@ -290,9 +313,12 @@ class Window(QMainWindow):
             self.restoreGeometry(settings.value("layout/geometry"))
             for name, widget in self.layout_widgets.items():
                 widget.restoreState(settings.value(f"layout/{name}"))
-            if settings.value("layout/tasksBeforePlugins", type=bool):
-                self.tabs.tabBar().moveTab(2, 1)
-            self.tabs.tabBar().moveTab(0, settings.value("layout/queueIndex", type=int))
+            for index, title in enumerate(settings.value("layout/tabOrder", type=list)):
+                bar = self.tabs.tabBar()
+                position = next(
+                    i for i in range(bar.count()) if bar.tabText(i) == title
+                )
+                bar.moveTab(position, index)
             self.tabs.setCurrentIndex(settings.value("layout/currentTab", type=int))
 
         self.tabs.currentChanged.connect(self.refresh)
@@ -333,10 +359,8 @@ class Window(QMainWindow):
         self.settings.setValue("layout/geometry", self.saveGeometry())
         for name, widget in self.layout_widgets.items():
             self.settings.setValue(f"layout/{name}", widget.saveState())
-        self.settings.setValue("layout/queueIndex", self.tabs.indexOf(self.queue_page))
         self.settings.setValue(
-            "layout/tasksBeforePlugins",
-            self.tabs.indexOf(self.tasks) < self.tabs.indexOf(self.plugins),
+            "layout/tabOrder", [self.tabs.tabText(i) for i in range(self.tabs.count())]
         )
         self.settings.setValue("layout/currentTab", self.tabs.currentIndex())
         self.settings.sync()
@@ -438,6 +462,7 @@ class Window(QMainWindow):
     def switch(self):
         self.serial += 1
         self.poll.stop()
+        self.paths.reset()
         self.tasks.pending = None
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
@@ -511,11 +536,22 @@ class Window(QMainWindow):
 
         self.client.send(self.instances.currentText(), self.key, api.LOGS, {}, receive)
 
+    def refresh_current(self):
+        if self.tabs.currentWidget() == self.paths:
+            self.paths.reset()
+        self.refresh()
+
     def refresh(self):
         self.poll.stop()
         self.serial += 1
         serial = self.serial
         page = self.tabs.currentWidget()
+        if page == self.paths:
+            if not self.paths.loaded:
+                self.paths.load(
+                    self.instances.currentData(), self.instances.currentText(), self.key
+                )
+            return
         if page == self.tasks:
             return
         query = api.QUEUE if page == self.queue_page else api.PLUGINS
@@ -612,12 +648,16 @@ class Window(QMainWindow):
 
     def update_details(self):
         page = self.tabs.currentWidget()
-        if page == self.tasks:
+        if page == self.paths:
+            self.path_details.raise_()
+        elif page == self.tasks:
+            self.task_details.raise_()
             selected = self.tasks.drafts.selectedItems()
             if selected:
                 self.task_details.show_task(selected[0].task)
                 return
         elif page == self.queue_page:
+            self.task_details.raise_()
             item = self.queue.currentItem()
             if item and item.isSelected():
                 self.task_details.show_job(item, self.tasks.config_for(item.job))

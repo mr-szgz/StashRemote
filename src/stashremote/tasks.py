@@ -1,10 +1,7 @@
 import json
-from datetime import UTC, datetime
-from itertools import batched
 from time import time_ns
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QPalette
+from PySide6.QtCore import QDateTime, QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -34,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import api
+from .paths import AGE_UNITS, FolderBrowser, favorite_paths_key
 
 TASKS = {
     "Scan library": api.SCAN,
@@ -69,27 +67,6 @@ GENERATED_OPTIONS = {
     "markers": "Markers",
     "imageThumbnails": "Image thumbnails and clips",
 }
-
-
-AGE_UNITS = {"minute": 60, "hour": 3600, "day": 86400, "week": 604800, "month": 2592000}
-
-
-def age_unit(seconds):
-    if seconds < 3600:
-        return "minute"
-    return next(unit for unit in reversed(AGE_UNITS) if seconds >= AGE_UNITS[unit])
-
-
-def folder_summary(count, seconds):
-    items = "item" if count == 1 else "items"
-    unit = age_unit(seconds)
-    amount = int(seconds // AGE_UNITS[unit])
-    age = (
-        "just now"
-        if seconds < 60
-        else f"{amount} {unit}{'s' if amount != 1 else ''} ago"
-    )
-    return f"({count:,} {items}, modified {age})"
 
 
 REMOVE_MISSING = "Remove library entries for missing files"
@@ -578,7 +555,7 @@ class Tasks(QWidget):
         dialog.open()
 
 
-class TaskDialog(QDialog):
+class TaskDialog(QDialog, FolderBrowser):
     def __init__(
         self, parent, title, operation, url, key, state, geometry, *, template=False
     ):
@@ -595,7 +572,6 @@ class TaskDialog(QDialog):
         self.key = key
         self.client = api.Stash(self)
         self.checks = {}
-        self.paths = {}
         self.body = QVBoxLayout(self)
         if state and "jobId" in state:
             self.show_sent(state)
@@ -612,7 +588,7 @@ class TaskDialog(QDialog):
             form.addRow("Template name", self.template_name)
             self.body.addLayout(form)
         if self.has_scope:
-            self.add_scope()
+            self.add_scope(parent)
         if operation == api.SCAN:
             self.add_time_filter()
             self.body.addWidget(self.checkbox("rescan", "Rescan unchanged files"))
@@ -759,29 +735,23 @@ class TaskDialog(QDialog):
         self.duration.setVisible(mode == 2)
         self.units.setVisible(mode == 2)
 
-    def add_scope(self):
+    def add_scope(self, window):
         self.scope = QComboBox()
         self.scope.addItems(["All library paths", "Selected paths"])
         self.body.addWidget(self.scope)
         self.picker = QWidget()
         layout = QVBoxLayout(self.picker)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.tree = QTreeWidget()
-        self.tree.setColumnCount(2)
-        self.tree.setHeaderHidden(True)
-        self.tree.header().setStretchLastSection(False)
-        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.pending_paths = []
-        self.folder_stats = {}
-        self.details_timer = QTimer(self, singleShot=True)
-        self.details_timer.timeout.connect(self.load_details)
-        self.age_timer = QTimer(self, interval=60000)
-        self.age_timer.timeout.connect(self.update_ages)
-        self.tree.setMinimumHeight(160)
-        self.tree.setUniformRowHeights(True)
-        self.tree.itemExpanded.connect(self.expand_path)
+        self.init_tree(checkable=True)
         self.tree.itemChanged.connect(self.update_submit)
         layout.addWidget(self.tree)
+        self.favorites = window.settings.value(
+            favorite_paths_key(window.instances.currentData()), type=list
+        )
+        self.select_favorites = QPushButton("Select favorites")
+        self.select_favorites.setAutoDefault(False)
+        self.select_favorites.setEnabled(bool(self.favorites))
+        self.select_favorites.clicked.connect(self.check_favorites)
         modified = QHBoxLayout()
         self.select_modified = QPushButton("Select modified")
         self.deselect_modified = QPushButton("Deselect modified")
@@ -800,6 +770,7 @@ class TaskDialog(QDialog):
         modified.addWidget(self.select_modified)
         modified.addWidget(self.deselect_modified)
         modified.addWidget(self.modified_unit, 1)
+        modified.addWidget(self.select_favorites)
         layout.addLayout(modified)
         row = QHBoxLayout()
         self.path = QLineEdit()
@@ -815,6 +786,14 @@ class TaskDialog(QDialog):
         self.body.addWidget(self.picker, 1)
         self.picker.hide()
         self.scope.currentIndexChanged.connect(self.change_scope)
+
+    def check_favorites(self):
+        with QSignalBlocker(self.tree):
+            for path in self.favorites:
+                if path not in self.paths:
+                    self.restored_paths.add(path)
+                self.check_path(path)
+        self.update_submit()
 
     def check_modified(self, state):
         unit = self.modified_unit.currentData()
@@ -834,12 +813,7 @@ class TaskDialog(QDialog):
 
     def change_scope(self, index):
         self.picker.setVisible(index == 1)
-        if index == 1:
-            self.details_timer.start()
-            self.update_ages()
-            self.age_timer.start()
-        else:
-            self.age_timer.stop()
+        self.set_active(index == 1)
         self.update_submit()
         self.adjustSize()
 
@@ -852,90 +826,13 @@ class TaskDialog(QDialog):
                     check.setChecked(defaults[field] is True)
         for root in config["general"]["stashes"]:
             self.add_folder(self.tree, root["path"])
+        if self.state:
+            self.expanded_paths = set(self.state["expanded"])
         self.restored_paths = (
             set(self.state["paths"]) - self.paths.keys() if self.state else set()
         )
         self.restore()
         self.setEnabled(True)
-
-    def add_folder(self, parent, path):
-        item = QTreeWidgetItem(parent, [path])
-        item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
-        with QSignalBlocker(self.tree):
-            item.setCheckState(0, Qt.CheckState.Unchecked)
-            item.setForeground(
-                1, self.tree.palette().brush(QPalette.ColorRole.PlaceholderText)
-            )
-        self.paths[path] = item
-        self.pending_paths.append(path)
-        if self.scope.currentIndex() == 1:
-            self.details_timer.start()
-        return item
-
-    def load_details(self):
-        for paths in batched(self.pending_paths, 25):
-            query, variables = api.folder_details(paths)
-            self.client.send(
-                self.url,
-                self.key,
-                query,
-                variables,
-                lambda data, batch=paths: self.show_details(batch, data),
-            )
-        self.pending_paths.clear()
-
-    def show_details(self, paths, data):
-        with QSignalBlocker(self.tree):
-            for i, path in enumerate(paths):
-                folders = data[f"folder{i}"]["folders"]
-                if folders:
-                    folder = folders[0]
-                    count = data[f"files{i}"]["count"] + len(folder["sub_folders"])
-                    self.folder_stats[path] = (
-                        count,
-                        datetime.fromisoformat(folder["mod_time"]),
-                    )
-                else:
-                    self.paths[path].setText(1, "(not indexed)")
-        self.update_ages()
-
-    def update_ages(self):
-        now = datetime.now(UTC)
-        with QSignalBlocker(self.tree):
-            for path, (count, modified) in self.folder_stats.items():
-                seconds = (now - modified).total_seconds()
-                item = self.paths[path]
-                item.setText(1, folder_summary(count, seconds))
-                item.setData(1, Qt.ItemDataRole.UserRole, age_unit(seconds))
-
-    def expand_path(self, item):
-        if (
-            item.childIndicatorPolicy()
-            == QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator
-        ):
-            item.setChildIndicatorPolicy(
-                QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicatorWhenChildless
-            )
-
-            def populate(data):
-                for path in data["directory"]["directories"]:
-                    if path not in self.paths:
-                        child = self.add_folder(item, path)
-                    elif (
-                        self.paths[path].parent() is None
-                        and path in self.restored_paths
-                    ):
-                        child = self.paths[path]
-                        self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(child))
-                        item.addChild(child)
-                    else:
-                        continue
-                    if self.state and path in self.state["expanded"]:
-                        child.setExpanded(True)
-
-            self.client.send(
-                self.url, self.key, api.DIRECTORY, {"path": item.text(0)}, populate
-            )
 
     def add_path(self):
         path = self.path.text().strip()

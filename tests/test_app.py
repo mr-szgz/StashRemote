@@ -18,11 +18,11 @@ from PySide6.QtWidgets import (
 
 from stashremote import api, profiles
 from stashremote.app import Window
+from stashremote.paths import folder_summary
 from stashremote.tasks import (
     GENERATED_OPTIONS,
     SCAN_OPTIONS,
     TaskDialog,
-    folder_summary,
     task_options,
 )
 
@@ -397,6 +397,7 @@ def test_management(qtbot, settings, server):
         "Queue",
         "Plugins",
         "Tasks",
+        "Paths",
     ]
     tabs.tabBar().moveTab(1, 0)
     general, defaults = window.settings_docks
@@ -1165,10 +1166,29 @@ def test_folder_details(qtbot, task_window, index):
 
 
 @pytest.mark.parametrize("index", [0, 1])
+def test_select_favorites(qtbot, task_window, index):
+    window, _, open_dialog = task_window
+    favorites = ["/media", "/media/subfolder"]
+    window.settings.setValue("instances/local/favoritePaths", favorites)
+    dialog = open_dialog(index)
+    dialog.scope.setCurrentIndex(1)
+    dialog.check_path("/other")
+    dialog.select_favorites.click()
+    assert set(dialog.selected_paths()) == {*favorites, "/other"}
+    root = dialog.paths["/media"]
+    root.setExpanded(True)
+    qtbot.waitUntil(lambda: root.childCount() == 1)
+    assert root.child(0).checkState(0) == Qt.CheckState.Checked
+    assert dialog.tree.topLevelItemCount() == 2
+    dialog.reject()
+
+
+@pytest.mark.parametrize("index", [0, 1])
 def test_modified_paths(qtbot, task_window, index):
     _, _, open_dialog = task_window
     dialog = open_dialog(index)
     dialog.scope.setCurrentIndex(1)
+    assert not dialog.select_favorites.isEnabled()
     root = dialog.paths["/media"]
     root.setExpanded(True)
     dialog.check_path("/new")
@@ -1405,3 +1425,55 @@ def test_dismiss_scan(task_window):
     assert sorted(r[2] for r in requests) == sorted(
         [api.QUEUE, api.SETTINGS, api.SCAN_SETTINGS]
     )
+
+
+def test_path_browser(qtbot, settings, server, monkeypatch):
+    url, _ = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.poll.isActive)
+    page = window.paths
+    dock = window.path_details
+    window.tabs.setCurrentWidget(page)
+    assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
+    assert not dock.favorite.isEnabled()
+    qtbot.waitUntil(lambda: "/media" in page.paths)
+    root = page.paths["/media"]
+    assert root.text(0) == "☆"
+    assert root.data(0, Qt.ItemDataRole.CheckStateRole) is None
+    page.tree.setCurrentItem(root)
+    qtbot.waitUntil(lambda: dock.properties.topLevelItemCount() == 4)
+    assert [dock.properties.topLevelItem(i).text(1) for i in range(3)] == [
+        "/media",
+        "3",
+        "1",
+    ]
+    dock.favorite.click()
+    assert root.text(0) == "★"
+    root.setExpanded(True)
+    qtbot.waitUntil(lambda: "/media/subfolder" in page.folder_stats)
+    child = root.child(0)
+    child.setSelected(True)
+    monkeypatch.setattr(page.menu, "popup", Mock())
+    page.context_menu(page.tree.visualItemRect(child).center())
+    page.menu.popup.assert_called_once()
+    assert page.action.text() == "Add to favorites"
+    page.action.trigger()
+    assert root.text(0) == child.text(0) == "★"
+    assert dock.favorite.text() == "Remove from favorites"
+    dock.favorite.click()
+    assert root.text(0) == child.text(0) == "☆"
+    page.tree.clearSelection()
+    assert not dock.favorite.isEnabled()
+    page.tree.setCurrentItem(root)
+    dock.favorite.click()
+    window.tabs.tabBar().moveTab(3, 0)
+    window.close()
+    reopened = Window(settings)
+    qtbot.addWidget(reopened)
+    assert reopened.tabs.currentWidget() == reopened.tabs.widget(0) == reopened.paths
+    qtbot.waitUntil(lambda: "/media" in reopened.paths.folder_stats)
+    assert reopened.paths.paths["/media"].text(0) == "★"

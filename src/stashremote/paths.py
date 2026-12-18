@@ -1,0 +1,264 @@
+from datetime import UTC, datetime
+from itertools import batched
+
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
+from PySide6.QtGui import QPalette
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHeaderView,
+    QMenu,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import api
+
+AGE_UNITS = {"minute": 60, "hour": 3600, "day": 86400, "week": 604800, "month": 2592000}
+
+
+def favorite_paths_key(uid):
+    return f"instances/{uid}/favoritePaths"
+
+
+def age_unit(seconds):
+    if seconds < 3600:
+        return "minute"
+    return next(unit for unit in reversed(AGE_UNITS) if seconds >= AGE_UNITS[unit])
+
+
+def folder_summary(count, seconds):
+    items = "item" if count == 1 else "items"
+    unit = age_unit(seconds)
+    amount = int(seconds // AGE_UNITS[unit])
+    age = (
+        "just now"
+        if seconds < 60
+        else f"{amount} {unit}{'s' if amount != 1 else ''} ago"
+    )
+    return f"({count:,} {items}, modified {age})"
+
+
+class FolderBrowser:
+    def init_tree(self, *, checkable):
+        self.checkable = checkable
+        self.path_column = 0 if checkable else 1
+        self.summary_column = self.path_column + 1
+        self.paths = {}
+        self.file_counts = {}
+        self.expanded_paths = set()
+        self.restored_paths = set()
+        self.generation = 0
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(self.summary_column + 1)
+        self.tree.setHeaderHidden(True)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.pending_paths = []
+        self.folder_stats = {}
+        self.details_timer = QTimer(self, singleShot=True)
+        self.details_timer.timeout.connect(self.load_details)
+        self.age_timer = QTimer(self, interval=60000)
+        self.age_timer.timeout.connect(self.update_ages)
+        self.tree.setMinimumHeight(160)
+        self.tree.setUniformRowHeights(True)
+        self.tree.itemExpanded.connect(self.expand_path)
+
+    def set_active(self, active):
+        if active:
+            self.details_timer.start()
+            self.update_ages()
+            self.age_timer.start()
+        else:
+            self.age_timer.stop()
+
+    def request(self, query, variables, receive):
+        generation = self.generation
+
+        def deliver(data):
+            if generation == self.generation:
+                receive(data)
+
+        self.client.send(self.url, self.key, query, variables, deliver)
+
+    def add_folder(self, parent, path):
+        item = QTreeWidgetItem(parent)
+        item.setText(self.path_column, path)
+        item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+        with QSignalBlocker(self.tree):
+            if self.checkable:
+                item.setCheckState(0, Qt.CheckState.Unchecked)
+            else:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                self.show_star(item)
+            item.setForeground(
+                self.summary_column,
+                self.tree.palette().brush(QPalette.ColorRole.PlaceholderText),
+            )
+        self.paths[path] = item
+        self.pending_paths.append(path)
+        if self.age_timer.isActive():
+            self.details_timer.start()
+        return item
+
+    def load_details(self):
+        for paths in batched(self.pending_paths, 25):
+            query, variables = api.folder_details(paths)
+            self.request(
+                query,
+                variables,
+                lambda data, batch=paths: self.show_details(batch, data),
+            )
+        self.pending_paths.clear()
+
+    def show_details(self, paths, data):
+        with QSignalBlocker(self.tree):
+            for i, path in enumerate(paths):
+                folders = data[f"folder{i}"]["folders"]
+                if folders:
+                    folder = folders[0]
+                    self.file_counts[path] = data[f"files{i}"]["count"]
+                    count = self.file_counts[path] + len(folder["sub_folders"])
+                    self.folder_stats[path] = (
+                        count,
+                        datetime.fromisoformat(folder["mod_time"]),
+                    )
+                else:
+                    self.paths[path].setText(self.summary_column, "(not indexed)")
+        self.update_ages()
+        if not self.checkable:
+            self.update_details()
+
+    def update_ages(self):
+        now = datetime.now(UTC)
+        with QSignalBlocker(self.tree):
+            for path, (count, modified) in self.folder_stats.items():
+                seconds = (now - modified).total_seconds()
+                item = self.paths[path]
+                item.setText(self.summary_column, folder_summary(count, seconds))
+                item.setData(
+                    self.summary_column, Qt.ItemDataRole.UserRole, age_unit(seconds)
+                )
+
+    def expand_path(self, item):
+        if (
+            item.childIndicatorPolicy()
+            == QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator
+        ):
+            item.setChildIndicatorPolicy(
+                QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicatorWhenChildless
+            )
+
+            def populate(data):
+                for path in data["directory"]["directories"]:
+                    if path not in self.paths:
+                        child = self.add_folder(item, path)
+                    elif (
+                        self.paths[path].parent() is None
+                        and path in self.restored_paths
+                    ):
+                        child = self.paths[path]
+                        self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(child))
+                        item.addChild(child)
+                    else:
+                        continue
+                    if path in self.expanded_paths:
+                        child.setExpanded(True)
+
+            self.request(api.DIRECTORY, {"path": item.text(self.path_column)}, populate)
+
+
+class Paths(QWidget, FolderBrowser):
+    def __init__(self, window):
+        super().__init__()
+        self.client = window.client
+        self.settings = window.settings
+        self.details = window.path_details
+        self.init_tree(checkable=False)
+        QVBoxLayout(self).addWidget(self.tree)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.itemSelectionChanged.connect(self.update_details)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.context_menu)
+        self.menu = QMenu(self)
+        self.action = self.menu.addAction("Add to favorites", self.toggle_favorites)
+        self.details.favorite.clicked.connect(self.toggle_favorites)
+        self.reset()
+
+    def reset(self):
+        self.generation += 1
+        self.loaded = False
+        self.details_timer.stop()
+        self.age_timer.stop()
+        self.tree.clear()
+        self.paths.clear()
+        self.folder_stats.clear()
+        self.file_counts.clear()
+        self.pending_paths.clear()
+        self.update_details()
+
+    def load(self, uid, url, key):
+        self.loaded = True
+        self.url, self.key = url, key
+        self.setting = favorite_paths_key(uid)
+        self.favorites = set(self.settings.value(self.setting, type=list))
+        self.set_active(True)
+
+        def populate(data):
+            for root in data["configuration"]["general"]["stashes"]:
+                self.add_folder(self.tree, root["path"])
+
+        self.request(api.LIBRARIES, {}, populate)
+
+    def show_star(self, item):
+        item.setText(0, "★" if item.text(1) in self.favorites else "☆")
+
+    def context_menu(self, point):
+        item = self.tree.itemAt(point)
+        if item is not None:
+            if not item.isSelected():
+                self.tree.setCurrentItem(item)
+            self.menu.popup(self.tree.viewport().mapToGlobal(point))
+
+    def selected_paths(self):
+        return {item.text(1) for item in self.tree.selectedItems()}
+
+    def toggle_favorites(self):
+        selected = self.selected_paths()
+        if selected <= self.favorites:
+            self.favorites.difference_update(selected)
+        else:
+            self.favorites.update(selected)
+        self.settings.setValue(self.setting, sorted(self.favorites))
+        for path in selected:
+            self.show_star(self.paths[path])
+        self.update_details()
+
+    def update_details(self):
+        selected = self.selected_paths()
+        remove = bool(selected) and selected <= self.favorites
+        label = "Remove from favorites" if remove else "Add to favorites"
+        self.action.setText(label)
+        self.details.favorite.setText(label)
+        self.details.favorite.setEnabled(bool(selected))
+        rows = []
+        if len(selected) == 1:
+            path = selected.pop()
+            rows.append(("Path", path))
+            if path in self.folder_stats:
+                count, modified = self.folder_stats[path]
+                files = self.file_counts[path]
+                rows.extend(
+                    [
+                        ("Files", str(files)),
+                        ("Subfolders", str(count - files)),
+                        ("Modified", modified.astimezone().strftime("%x %X")),
+                    ]
+                )
+            elif self.paths[path].text(self.summary_column):
+                rows.append(("Indexed", "No"))
+        elif selected:
+            rows.append(("Paths", str(len(selected))))
+            rows.append(("Favorites", str(len(selected & self.favorites))))
+        self.details.show_details("", rows)
