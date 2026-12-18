@@ -1618,11 +1618,11 @@ def test_template_round_trip(task_window, index):
         dialog.checks["sprites"].click()
     original = dialog.snapshot()
     dialog.submit.click()
-    dock = window.task_templates
-    dock.save_template(dict(original, jobId="123", addTime=TIME))
-    dock.load("local")
-    dock.listing.setCurrentRow(0)
-    dock.create_button.click()
+    templates = window.tasks.templates
+    templates.save_template(dict(original, jobId="123", addTime=TIME))
+    templates.load("local")
+    templates.listing.setCurrentRow(0)
+    templates.create_button.click()
     assert window.tasks.drafts.currentItem().task == original
     editor = open_dialog(None)
     assert editor.snapshot() == original
@@ -1631,10 +1631,13 @@ def test_template_round_trip(task_window, index):
 
 def test_task_templates(qtbot, task_window, monkeypatch):
     window, _, open_dialog = task_window
-    dock = window.task_templates
-    assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
     tasks = window.tasks
+    templates = tasks.templates
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    assert templates.title() == "Task Templates"
     dialog = open_dialog(0)
+    assert templates.y() > tasks.queue_button.geometry().bottom()
     dialog.scope.setCurrentIndex(1)
     dialog.path.setText("/media/subfolder")
     dialog.add_path()
@@ -1642,10 +1645,11 @@ def test_task_templates(qtbot, task_window, monkeypatch):
     original = dialog.snapshot()
     dialog.submit.click()
     monkeypatch.setattr(tasks.menu, "popup", Mock())
-    monkeypatch.setattr(dock.menu, "popup", Mock())
+    monkeypatch.setattr(templates.menu, "popup", Mock())
     tasks.task_menu(tasks.drafts.visualItemRect(tasks.drafts.currentItem()).center())
     tasks.menu.actions()[-1].trigger()
-    listing = dock.listing
+    listing = templates.listing
+    assert window.focusWidget() == listing
     item = listing.currentItem()
     name = f"Scan library - {date.today()}"
     assert item.text() == name
@@ -1659,13 +1663,16 @@ def test_task_templates(qtbot, task_window, monkeypatch):
     editor.duration.setValue(5)
     editor.checks["rescan"].click()
     editor.submit.click()
-    dock.load("other")
+    templates.load("other")
     assert listing.count() == 0
-    dock.load("local")
+    templates.load("local")
     assert listing.item(0).text() == "Recent scans"
     window.tabs.setCurrentWidget(window.queue_page)
-    dock.template_menu(listing.visualItemRect(listing.item(0)).center())
-    create, edit, delete = dock.menu.actions()
+    assert not listing.isVisibleTo(window)
+    window.tabs.setCurrentWidget(tasks)
+    assert listing.isVisibleTo(window)
+    templates.template_menu(listing.visualItemRect(listing.item(0)).center())
+    create, edit, delete = templates.menu.actions()
     edit.trigger()
     editor = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
     qtbot.waitUntil(editor.isEnabled)
@@ -1673,6 +1680,7 @@ def test_task_templates(qtbot, task_window, monkeypatch):
     editor.reject()
     create.trigger()
     assert window.tabs.currentWidget() == tasks
+    assert window.focusWidget() == tasks.drafts
     assert tasks.drafts.selectedItems() == [tasks.drafts.topLevelItem(1)]
     assert tasks.drafts.topLevelItem(0).task == original
     draft = tasks.drafts.currentItem().task
@@ -1680,23 +1688,23 @@ def test_task_templates(qtbot, task_window, monkeypatch):
     assert task_options(draft)["filter"] == {"minModTime": "<300m"}
     assert draft["checks"]["rescan"] != original["checks"]["rescan"]
     assert "name" not in draft
-    dock.save_template(dict(original, jobId="123", addTime=TIME))
+    templates.save_template(dict(original, jobId="123", addTime=TIME))
     assert "jobId" not in listing.currentItem().template
     assert "addTime" not in listing.currentItem().template
-    dock.save_template(original)
+    templates.save_template(original)
     assert listing.currentItem().text() == f"{name} 2"
     listing.selectAll()
-    dock.template_menu(listing.visualItemRect(listing.item(0)).center())
+    templates.template_menu(listing.visualItemRect(listing.item(0)).center())
     assert not create.isEnabled() and not edit.isEnabled()
     confirm = Mock(
         side_effect=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
     )
     monkeypatch.setattr(QMessageBox, "question", confirm)
-    dock.delete_button.click()
+    templates.delete_button.click()
     assert listing.count() == 3
     delete.trigger()
     assert listing.count() == 0
-    dock.load("local")
+    templates.load("local")
     assert listing.count() == 0
     assert tasks.drafts.topLevelItemCount() == 2
 

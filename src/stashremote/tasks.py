@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
-    QDockWidget,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -155,25 +154,21 @@ def task_properties(task):
     return rows
 
 
-class TaskTemplatesDock(QDockWidget):
-    def __init__(self, window):
-        super().__init__("Task Templates", window)
-        self.setObjectName("task_templates")
-        self.host = window
-        self.settings = window.settings
-        body = QWidget()
-        self.setWidget(body)
-        layout = QVBoxLayout(body)
+class TaskTemplates(QGroupBox):
+    def __init__(self, tasks):
+        super().__init__("Task Templates", tasks)
+        self.tasks = tasks
+        self.settings = tasks.settings
+        layout = QHBoxLayout(self)
         self.listing = QListWidget()
+        self.listing.setMaximumHeight(5 * self.listing.fontMetrics().lineSpacing())
         self.listing.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.listing.customContextMenuRequested.connect(self.template_menu)
         self.listing.itemDoubleClicked.connect(self.edit)
         layout.addWidget(self.listing)
-        row = QHBoxLayout()
-        layout.addLayout(row)
         self.menu = QMenu(self)
-        self.create_button = QPushButton("Create Task with Template")
+        self.create_button = QPushButton("Create Task")
         self.edit_button = QPushButton("Edit")
         self.delete_button = QPushButton("Delete")
         self.create_button.clicked.connect(self.create_task)
@@ -183,7 +178,7 @@ class TaskTemplatesDock(QDockWidget):
         self.delete_button.clicked.connect(self.delete_selected)
         self.buttons = (self.create_button, self.edit_button, self.delete_button)
         for button in self.buttons:
-            row.addWidget(button)
+            layout.addWidget(button)
             self.menu.addAction(button.text(), button.click)
         self.listing.itemSelectionChanged.connect(self.selection)
         self.selection()
@@ -229,19 +224,18 @@ class TaskTemplatesDock(QDockWidget):
         item = self.add_item(str(time_ns()), template)
         self.settings.setValue(item.path, json.dumps(template))
         self.settings.sync()
-        self.show()
-        self.raise_()
+        self.listing.setFocus()
         self.listing.setCurrentItem(item)
         self.listing.scrollToItem(item)
 
     def edit(self, item):
         title = item.template["title"]
         dialog = TaskDialog(
-            self.host,
+            self.tasks.host,
             title,
             TASKS[title],
-            self.host.instances.currentText(),
-            self.host.key,
+            self.tasks.host.instances.currentText(),
+            self.tasks.host.key,
             task_form_state(item.template),
             None,
             template=True,
@@ -258,8 +252,8 @@ class TaskTemplatesDock(QDockWidget):
 
     def create_task(self):
         template = self.listing.selectedItems()[0].template
-        self.host.tasks.duplicate_task(template)
-        self.host.focus_task()
+        self.tasks.duplicate_task(template)
+        self.tasks.focus_draft()
 
     def delete_selected(self):
         items = self.listing.selectedItems()
@@ -268,7 +262,7 @@ class TaskTemplatesDock(QDockWidget):
             if len(items) == 1
             else f"Delete {len(items)} selected templates?"
         )
-        if self.host.tasks.confirm_delete("Delete task templates", question):
+        if self.tasks.confirm_delete("Delete task templates", question):
             for item in items:
                 self.settings.remove(item.path)
                 self.listing.takeItem(self.listing.row(item))
@@ -313,7 +307,7 @@ class Tasks(QWidget):
         self.menu = QMenu(self.drafts)
         self.drafts.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.drafts.customContextMenuRequested.connect(self.task_menu)
-        layout.addWidget(self.drafts)
+        layout.addWidget(self.drafts, 1)
         self.edit_button = QPushButton()
         self.edit_button.clicked.connect(self.edit)
         self.duplicate_button = QPushButton("Duplicate")
@@ -331,6 +325,8 @@ class Tasks(QWidget):
         actions.addWidget(self.delete_button)
         actions.addWidget(self.queue_button)
         layout.addLayout(actions)
+        self.templates = TaskTemplates(self)
+        layout.addWidget(self.templates)
         self.drafts.itemSelectionChanged.connect(self.selection)
         self.selection()
 
@@ -358,7 +354,7 @@ class Tasks(QWidget):
             action.setEnabled(button.isEnabled())
         self.menu.addAction(
             "Save as Task Template",
-            lambda: self.host.task_templates.save_template(item.task),
+            lambda: self.templates.save_template(item.task),
         )
         self.menu.popup(self.drafts.viewport().mapToGlobal(position))
 
@@ -435,6 +431,10 @@ class Tasks(QWidget):
         if title == "Scan library":
             return self.host.instance_settings.isEnabled()
         return title is not None
+
+    def focus_draft(self):
+        self.drafts.scrollToItem(self.drafts.currentItem())
+        self.drafts.setFocus()
 
     def duplicate_task(self, task):
         self.save(task_settings(task))

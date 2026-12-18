@@ -50,7 +50,7 @@ from .paths import (
 )
 from .performers import Performers, QuickTagScenes
 from .profiles import APP, SessionSettings, credentials, edit_instance, preferences
-from .tasks import Tasks, TaskTemplatesDock, task_properties
+from .tasks import Tasks, task_properties
 from .updates import UpdateDialog
 
 
@@ -347,7 +347,6 @@ class Window(QMainWindow):
         self.duration_timer = QTimer(self, interval=1000)
         self.duration_timer.timeout.connect(self.update_durations)
         self.details = DetailsDock(self)
-        self.task_templates = TaskTemplatesDock(self)
         actions = QHBoxLayout()
         layout.addLayout(actions)
         self.cancel_all = QPushButton("Cancel All")
@@ -430,9 +429,8 @@ class Window(QMainWindow):
             lambda checked: settings.setValue("minimizeToTray", checked)
         )
         view.addAction(self.activity.toggleViewAction())
-        for dock in (self.details, self.task_templates):
-            self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-            view.addAction(dock.toggleViewAction())
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.details)
+        view.addAction(self.details.toggleViewAction())
         self.resizeDocks([self.details], [340], Qt.Orientation.Horizontal)
         self.tools = self.menuBar().addMenu("&Tools")
         self.plugins_action = self.add_tool(self.plugins, "Plugins")
@@ -715,7 +713,7 @@ class Window(QMainWindow):
         self.instance_settings.revert()
         self.plugins.listing.clear()
         self.tasks.drafts.clear()
-        self.task_templates.listing.clear()
+        self.tasks.templates.listing.clear()
         self.plugins.search.clear()
         self.plugins.enabled_filter.setCurrentIndex(-1)
         active = self.instances.currentIndex() >= 0
@@ -737,7 +735,7 @@ class Window(QMainWindow):
             self.paths.mappings.load(uid)
             self.history.load(uid, self.instances.currentText())
             self.tasks.load(uid)
-            self.task_templates.load(uid)
+            self.tasks.templates.load(uid)
             self.refresh()
         else:
             self.settings.remove("current")
@@ -1061,12 +1059,8 @@ class Window(QMainWindow):
 
     def duplicate_job(self):
         self.tasks.duplicate(self.queue.selectedItems()[0].job)
-        self.focus_task()
-
-    def focus_task(self):
         self.tabs.setCurrentWidget(self.tasks)
-        self.tasks.drafts.scrollToItem(self.tasks.drafts.currentItem())
-        self.tasks.drafts.setFocus()
+        self.tasks.focus_draft()
 
     def stop_jobs(self):
         ids = self.cancellable_ids()
