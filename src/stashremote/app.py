@@ -202,9 +202,9 @@ class Window(QMainWindow):
         layout.addLayout(actions)
         self.cancel_all = QPushButton("Cancel All")
         actions.addWidget(self.cancel_all)
-        self.move_to_drafts = QPushButton("Move to Drafts")
-        self.move_to_drafts.clicked.connect(self.move_job_to_drafts)
-        actions.addWidget(self.move_to_drafts)
+        self.duplicate = QPushButton("Duplicate")
+        self.duplicate.clicked.connect(self.duplicate_job)
+        actions.addWidget(self.duplicate)
         actions.addStretch()
         self.select_all = QPushButton("Select All")
         self.select_all.clicked.connect(self.queue.selectAll)
@@ -387,9 +387,7 @@ class Window(QMainWindow):
     def switch(self):
         self.serial += 1
         self.poll.stop()
-        self.pending_generation = None
         self.tasks.pending = None
-        self.generations = {}
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
         self.log_entries = Counter()
@@ -415,9 +413,6 @@ class Window(QMainWindow):
             self.settings.setValue("current", uid)
             self.key = credentials(self.settings, uid)
             self.tasks.load(uid)
-            self.generation_key = f"instances/{uid}/generationJobs"
-            if self.settings.contains(self.generation_key):
-                self.generations = self.settings.value(self.generation_key)
             self.refresh()
         else:
             self.settings.remove("current")
@@ -443,6 +438,7 @@ class Window(QMainWindow):
                 if dock.values() == dock.baseline:
                     dock.load(values)
                 dock.widget().setEnabled(True)
+            self.selection()
 
         self.client.send(
             self.instances.currentText(), self.key, api.SETTINGS, {}, receive
@@ -478,7 +474,6 @@ class Window(QMainWindow):
                 return
             if page == self.queue_page:
                 self.tasks.match_queue(data["jobQueue"])
-                self.track_generation_jobs(data["jobQueue"])
                 self.show_queue(data["jobQueue"])
                 self.poll.start()
             else:
@@ -492,25 +487,6 @@ class Window(QMainWindow):
             {},
             receive,
         )
-
-    def track_generation_jobs(self, jobs):
-        active = {}
-        for job in jobs:
-            if job["description"] != "Generating..." or job["status"] not in {
-                "READY",
-                "RUNNING",
-            }:
-                continue
-            identity = f"{job['id']}@{job['addTime']}"
-            if self.pending_generation and self.pending_generation[0] == job["id"]:
-                active[identity] = self.pending_generation[1]
-            elif identity in self.generations:
-                active[identity] = self.generations[identity]
-        self.pending_generation = None
-        if active != self.generations:
-            self.generations = active
-            self.settings.setValue(self.generation_key, active)
-            self.settings.sync()
 
     def show_queue(self, jobs):
         now = datetime.now(UTC)
@@ -644,12 +620,13 @@ class Window(QMainWindow):
 
     def selection(self):
         self.update_details()
-        self.move_to_drafts.setEnabled(self.movable_job() is not None)
-        count = len(self.cancellable_ids())
-        self.stop.setText(
-            "Cancel Selected Task" if count == 1 else f"Cancel Selected Tasks ({count})"
+        selected = self.queue.selectedItems()
+        count = len(selected)
+        self.duplicate.setEnabled(
+            count == 1 and self.tasks.can_duplicate(selected[0].job)
         )
-        self.stop.setEnabled(count > 0)
+        self.stop.setText(f"Cancel ({count})" if count > 1 else "Cancel")
+        self.stop.setEnabled(any(self.is_cancellable(item) for item in selected))
 
     @staticmethod
     def is_cancellable(item):
@@ -662,19 +639,11 @@ class Window(QMainWindow):
             if self.is_cancellable(item)
         ]
 
-    def movable_job(self):
-        selected = self.queue.selectedItems()
-        if len(selected) == 1 and self.is_cancellable(selected[0]):
-            job = selected[0].job
-            if job["description"] == "Optimising database...":
-                return job["id"], "Optimize database"
-            identity = f"{job['id']}@{job['addTime']}"
-            if job["description"] == "Generating..." and identity in self.generations:
-                return job["id"], self.generations[identity]
-
-    def move_job_to_drafts(self):
-        uid, title = self.movable_job()
-        self.mutate(api.STOP, {"id": uid}, move_title=title)
+    def duplicate_job(self):
+        self.tasks.duplicate(self.queue.selectedItems()[0].job)
+        self.tabs.setCurrentWidget(self.tasks)
+        self.tasks.drafts.scrollToItem(self.tasks.drafts.currentItem())
+        self.tasks.drafts.setFocus()
 
     def stop_jobs(self):
         ids = self.cancellable_ids()
@@ -689,7 +658,7 @@ class Window(QMainWindow):
         ):
             self.mutate(*api.cancel_jobs(ids))
 
-    def mutate(self, query, variables, *, draft_path=None, move_title=None):
+    def mutate(self, query, variables, *, draft_path=None):
         for dock in self.settings_docks:
             dock.setEnabled(False)
         self.poll.stop()
@@ -708,12 +677,8 @@ class Window(QMainWindow):
                 self.refresh_settings()
             self.centralWidget().setEnabled(True)
             self.menuBar().setEnabled(True)
-            if move_title and data["stopJob"]:
-                self.tasks.save({"title": move_title, "checks": {}})
             if draft_path and any(data.values()):
-                task = self.tasks.mark_sent(draft_path, next(iter(data.values())))
-                if "metadataGenerate" in data:
-                    self.pending_generation = (data["metadataGenerate"], task["title"])
+                self.tasks.mark_sent(draft_path, next(iter(data.values())))
                 self.task_type.setCurrentIndex(0)
                 self.tabs.setCurrentWidget(self.queue_page)
             else:

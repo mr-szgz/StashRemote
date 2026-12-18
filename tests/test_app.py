@@ -493,14 +493,17 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
         pos = queue.visualItemRect(queue.topLevelItem(row)).center()
         qtbot.mouseClick(queue.viewport(), Qt.MouseButton.LeftButton, modifier, pos=pos)
 
-    assert window.stop.text() == "Cancel Selected Tasks (0)"
+    assert window.stop.text() == "Cancel"
+    assert not window.stop.isEnabled()
     click(0)
-    assert window.stop.text() == "Cancel Selected Task"
+    assert window.stop.text() == "Cancel"
+    assert window.stop.isEnabled()
     window.show_queue(jobs)
     click(2, Qt.KeyboardModifier.ShiftModifier)
     assert selected() == {"8", "9", "10"}
     click(1, Qt.KeyboardModifier.ControlModifier)
     assert selected() == {"8", "10"}
+    assert window.stop.text() == "Cancel (2)"
     window.show_queue(jobs)
     assert selected() == {"8", "10"}
     window.select_all.click()
@@ -510,10 +513,11 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
     assert "9" not in selected()
     window.select_done.click()
     assert selected() == {"11", "12", "13"}
+    assert window.stop.text() == "Cancel (3)"
     assert not window.stop.isEnabled()
     window.select_all.click()
     assert len(selected()) == 6
-    assert window.stop.text() == "Cancel Selected Tasks (2)"
+    assert window.stop.text() == "Cancel (6)"
     monkeypatch.setattr(
         QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
     )
@@ -611,36 +615,103 @@ def task_window(qtbot, settings, server, monkeypatch):
     return window, requests, open_dialog
 
 
-def test_move_to_drafts(qtbot, task_window):
+def test_duplicate_saved_job(qtbot, task_window):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    dialog = open_dialog(1)
+    dialog.checks["removeMissing"].click()
+    dialog.checks["ignoreZipFileContents"].click()
+    dialog.scope.setCurrentIndex(1)
+    dialog.check_path("/media")
+    expected = dialog.snapshot()
+    dialog.submit.click()
+    tasks.queue_button.click()
+    qtbot.waitUntil(window.poll.isActive)
+    tasks.show_server.setChecked(True)
+    item = next(row for row in window.rows() if row.text(0) == "11")
+    window.queue.setCurrentItem(item)
+    before = requests.copy()
+    window.duplicate.click()
+    assert window.tabs.currentWidget() == tasks
+    assert requests == before
+    assert tasks.drafts.topLevelItemCount() == 2
+    draft = tasks.drafts.topLevelItem(1)
+    assert tasks.drafts.selectedItems() == [draft]
+    assert tasks.queue_button.isEnabled()
+    key = draft.data(0, Qt.ItemDataRole.UserRole)
+    assert json.loads(tasks.settings.value(f"{tasks.group}/{key}")) == expected
+    assert tasks.config_for(item.job) == expected | {"jobId": "11", "addTime": TIME}
+    assert open_dialog(None).snapshot() == expected
+
+
+@pytest.mark.parametrize("title", api.TASKS)
+def test_duplicate_submitted_task(qtbot, task_window, title):
     window, requests, _ = task_window
     tasks = window.tasks
-    tasks.save({"title": "Generate covers", "checks": {}})
-    for index, title in enumerate(api.TASKS, start=3):
-        window.tabs.setCurrentWidget(tasks)
-        tasks.buttons[title].click()
-        tasks.queue_button.click()
-        qtbot.waitUntil(window.poll.isActive)
-        window.switch()
-        qtbot.waitUntil(window.poll.isActive)
-        uid = "14" if title == "Optimize database" else "15"
-        item = next(row for row in window.rows() if row.text(0) == uid)
-        window.queue.setCurrentItem(item)
-        assert window.move_to_drafts.isEnabled()
-        window.move_to_drafts.click()
-        qtbot.waitUntil(window.poll.isActive)
-        assert (api.STOP, {"id": uid}) in [r[2:] for r in requests]
-        assert all(row.text(0) != uid for row in window.rows())
-        drafts = tasks.drafts
-        assert drafts.topLevelItemCount() == index - 1
-        assert drafts.topLevelItem(index - 2).text(0) == title
-    for description, status in [
-        ("Generating...", "READY"),
-        ("Optimising database...", "FINISHED"),
-        ("Scanning...", "RUNNING"),
-    ]:
-        window.show_queue([job("15", status) | {"description": description}])
-        window.queue.setCurrentItem(window.queue.topLevelItem(0))
-        assert not window.move_to_drafts.isEnabled()
+    window.tabs.setCurrentWidget(tasks)
+    tasks.buttons[title].click()
+    tasks.queue_button.click()
+    qtbot.waitUntil(window.poll.isActive)
+    window.switch()
+    qtbot.waitUntil(window.poll.isActive)
+    uid = "14" if title == "Optimize database" else "15"
+    window.queue.setCurrentItem(
+        next(row for row in window.rows() if row.text(0) == uid)
+    )
+    window.duplicate.click()
+    assert window.tabs.currentWidget() == tasks
+    assert tasks.drafts.currentItem().text(0) == title
+    assert not any(r[2] == api.STOP for r in requests)
+
+
+@pytest.mark.parametrize(
+    ("description", "title"),
+    [
+        ("Scanning...", "Scan library"),
+        ("Cleaning...", "Clean library"),
+        ("Cleaning generated files...", "Clean generated files"),
+        ("Optimising database...", "Optimize database"),
+    ],
+)
+def test_duplicate_default_task(task_window, description, title):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    window.show_queue([job("21", "FINISHED") | {"description": description}])
+    window.queue.setCurrentItem(window.queue.topLevelItem(0))
+    before = requests.copy()
+    window.duplicate.click()
+    assert window.tabs.currentWidget() == tasks
+    assert requests == before
+    assert tasks.drafts.selectedItems() == [tasks.drafts.currentItem()]
+    assert tasks.drafts.currentItem().text(0) == title
+    if title == "Optimize database":
+        assert tasks.queue_button.isEnabled()
+        return
+    dialog = open_dialog(None)
+    draft = dialog.snapshot()
+    if title == "Scan library":
+        assert draft["checks"] == DEFAULTS
+        assert draft["paths"] == []
+        assert draft["time"]["mode"] == 0
+    elif title == "Clean library":
+        assert draft["checks"] == {"ignoreZipFileContents": False, "dryRun": False}
+        assert draft["paths"] == []
+    else:
+        assert not any(draft["checks"].values())
+        assert not tasks.queue_button.isEnabled()
+        dialog.checks["sprites"].click()
+        dialog.submit.click()
+        assert tasks.queue_button.isEnabled()
+
+
+def test_duplicate_selection(task_window):
+    window, _, _ = task_window
+    assert not window.duplicate.isEnabled()
+    window.queue.selectAll()
+    assert not window.duplicate.isEnabled()
+    window.show_queue([job("21", "READY") | {"description": "Generating..."}])
+    window.queue.setCurrentItem(window.queue.topLevelItem(0))
+    assert not window.duplicate.isEnabled()
 
 
 def test_instance_task_drafts(qtbot, task_window):

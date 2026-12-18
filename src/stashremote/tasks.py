@@ -34,6 +34,14 @@ TASKS = {
     **api.TASKS,
 }
 
+QUEUE_TITLES = {
+    "Scanning...": "Scan library",
+    "Cleaning...": "Clean library",
+    "Cleaning generated files...": "Clean generated files",
+    "Optimising database...": "Optimize database",
+    **{title: title for title in TASKS},
+}
+
 SCAN_OPTIONS = {
     "scanGenerateCovers": "Covers",
     "scanGeneratePreviews": "Video previews",
@@ -181,7 +189,9 @@ class Tasks(QWidget):
         self.edit_button.setEnabled(
             sent or bool(items and items[0].text(0) not in api.TASKS)
         )
-        self.queue_button.setEnabled(bool(items) and not sent)
+        self.queue_button.setEnabled(
+            bool(items) and not sent and items[0].data(1, Qt.ItemDataRole.UserRole)
+        )
 
     def queue_selected(self):
         item = self.drafts.currentItem()
@@ -212,7 +222,6 @@ class Tasks(QWidget):
         self.settings.setValue(path, json.dumps(task))
         self.settings.sync()
         self.load(self.host.instances.currentData())
-        return task
 
     def match_queue(self, jobs):
         if self.pending is None:
@@ -229,6 +238,40 @@ class Tasks(QWidget):
 
     def config_for(self, job):
         return self.sent.get((job["id"], job["addTime"]))
+
+    def can_duplicate(self, job):
+        if self.config_for(job) is not None:
+            return True
+        title = QUEUE_TITLES.get(job["description"])
+        if title == "Scan library":
+            return self.host.scan_defaults.widget().isEnabled()
+        return title is not None
+
+    def duplicate(self, job):
+        task = self.config_for(job)
+        if task is not None:
+            self.save({k: v for k, v in task.items() if k not in {"jobId", "addTime"}})
+            return
+        title = QUEUE_TITLES[job["description"]]
+        draft = {"title": title, "checks": {}}
+        if TASKS[title] == api.SCAN:
+            draft.update(
+                paths=[],
+                checks=self.host.scan_defaults.baseline,
+                time={
+                    "mode": 0,
+                    "since": QDateTime.currentMSecsSinceEpoch(),
+                    "duration": 24,
+                    "units": 0,
+                },
+            )
+        elif TASKS[title] == api.CLEAN:
+            draft.update(
+                paths=[], checks={"ignoreZipFileContents": False, "dryRun": False}
+            )
+        elif TASKS[title] == api.CLEAN_GENERATED:
+            draft["checks"] = dict.fromkeys([*GENERATED_OPTIONS, "dryRun"], False)
+        self.save(draft)
 
     def load(self, uid, selected=None):
         self.group = f"instances/{uid}/drafts"
@@ -256,6 +299,10 @@ class Tasks(QWidget):
                 columns.append(draft["jobId"])
             item = QTreeWidgetItem(self.drafts, columns)
             item.setData(0, Qt.ItemDataRole.UserRole, key)
+            ready = TASKS[draft["title"]] != api.CLEAN_GENERATED or any(
+                draft["checks"][field] for field in GENERATED_OPTIONS
+            )
+            item.setData(1, Qt.ItemDataRole.UserRole, ready)
             if key == selected:
                 self.drafts.setCurrentItem(item)
         self.settings.endGroup()

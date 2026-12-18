@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Replaced **Move to Drafts** with **Duplicate** in Queue. It leaves the original job untouched and selects a new draft in Tasks using saved settings or the task’s defaults.
+- Renamed **Cancel Selected Task** to **Cancel**. The button shows the selection count when multiple jobs are selected.
+
 ## [0.3.1] - 2026-12-17
 
 ### Changed
