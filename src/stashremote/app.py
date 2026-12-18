@@ -6,7 +6,7 @@ from importlib.metadata import distribution
 
 import keyring
 import qt_themes
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -19,8 +19,10 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
+    QSystemTrayIcon,
     QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
@@ -131,6 +133,13 @@ class Window(QMainWindow):
         self.settings = settings
         self.client = api.Stash(self)
         self.setWindowTitle(APP)
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        self.tray.setToolTip(APP)
+        tray_menu = QMenu(self)
+        tray_menu.addAction(f"Show {APP}", self.restore_from_tray)
+        tray_menu.addAction("Quit", self.quit_from_tray)
+        self.tray.setContextMenu(tray_menu)
+        self.tray.activated.connect(self.tray_activated)
         self.resize(1320, 720)
         self.settings_serial = 0
         self.serial = 0
@@ -278,7 +287,37 @@ class Window(QMainWindow):
         self.activity.visibilityChanged.connect(self.refresh_logs)
         self.load_instances()
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
+            QTimer.singleShot(0, self, self.minimize_to_tray)
+
+    def minimize_to_tray(self):
+        if (
+            self.isVisible()
+            and self.isMinimized()
+            and QSystemTrayIcon.isSystemTrayAvailable()
+        ):
+            self.tray.show()
+            self.hide()
+
+    def tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.restore_from_tray()
+
+    def restore_from_tray(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.tray.hide()
+
+    def quit_from_tray(self):
+        self.close()
+        QApplication.quit()
+
     def closeEvent(self, event):
+        self.tray.hide()
         self.settings.setValue("layout/geometry", self.saveGeometry())
         for name, widget in self.layout_widgets.items():
             self.settings.setValue(f"layout/{name}", widget.saveState())

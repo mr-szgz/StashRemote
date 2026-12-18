@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added minimize to system tray with **Show StashRemote** and **Quit** actions. Closing the window still exits the app.
+
 ## [0.4.1] - 2026-12-17
 
 ### Changed

@@ -7,9 +7,9 @@ from unittest.mock import Mock
 
 import pytest
 import qt_themes
-from PySide6.QtCore import QPoint, QSettings, Qt, QUrl
+from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QMessageBox, QTreeWidget
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon, QTreeWidget
 
 from stashremote import api, profiles
 from stashremote.app import Window
@@ -198,6 +198,55 @@ def test_tasks(qtbot, settings, server, monkeypatch):
     window.remove()
     assert not window.poll.isActive()
     assert not window.instances.count()
+
+
+def test_minimize_to_tray(qtbot, settings, monkeypatch):
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    quit_app = Mock()
+    monkeypatch.setattr(QApplication, "quit", quit_app)
+    window = Window(settings)
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window.tray, "show", Mock())
+    monkeypatch.setattr(window.tray, "hide", Mock())
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.showMaximized()
+    show, quit_action = window.tray.contextMenu().actions()
+
+    def minimize():
+        window.showMinimized()
+        QApplication.sendPostedEvents(window, QEvent.Type.MetaCall)
+        assert window.isHidden()
+
+    minimize()
+    window.tray.show.assert_called_once()
+    assert not settings.contains("layout/geometry")
+    window.tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
+    assert window.isVisible() and window.isMaximized()
+    assert not window.isMinimized()
+    window.tray.hide.assert_called_once()
+    window.showNormal()
+    minimize()
+    show.trigger()
+    assert window.isVisible() and not window.isMinimized()
+    minimize()
+    quit_action.trigger()
+    quit_app.assert_called_once()
+    assert settings.contains("layout/geometry")
+    assert window.tray.hide.call_count == 3
+
+
+def test_close_before_tray_minimize(qtbot, settings, monkeypatch):
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    window = Window(settings)
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window.tray, "show", Mock())
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    window.showMinimized()
+    window.close()
+    QApplication.sendPostedEvents(window, QEvent.Type.MetaCall)
+    window.tray.show.assert_not_called()
+    assert settings.contains("layout/geometry")
 
 
 def test_layout_persists_on_close(qtbot, settings, server):
