@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import batched
 from pathlib import PurePosixPath, PureWindowsPath
 
@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QMenu,
     QPushButton,
     QStyledItemDelegate,
@@ -39,6 +40,8 @@ def age_unit(seconds):
 
 def folder_summary(count, seconds):
     items = "item" if count == 1 else "items"
+    if seconds is None:
+        return f"({count:,} {items})"
     unit = age_unit(seconds)
     amount = int(seconds // AGE_UNITS[unit])
     age = (
@@ -129,9 +132,10 @@ class FolderBrowser:
                     folder = folders[0]
                     self.file_counts[path] = data[f"files{i}"]["count"]
                     count = self.file_counts[path] + len(folder["sub_folders"])
+                    times = data[f"modified{i}"]["folders"]
                     self.folder_stats[path] = (
                         count,
-                        datetime.fromisoformat(folder["mod_time"]),
+                        datetime.fromisoformat(times[0]["mod_time"]) if times else None,
                     )
                 else:
                     self.paths[path].setText(self.summary_column, "(not indexed)")
@@ -143,12 +147,13 @@ class FolderBrowser:
         now = datetime.now(UTC)
         with QSignalBlocker(self.tree):
             for path, (count, modified) in self.folder_stats.items():
-                seconds = (now - modified).total_seconds()
+                seconds = (now - modified).total_seconds() if modified else None
                 item = self.paths[path]
                 item.setText(self.summary_column, folder_summary(count, seconds))
-                item.setData(
-                    self.summary_column, Qt.ItemDataRole.UserRole, age_unit(seconds)
-                )
+                if modified:
+                    item.setData(
+                        self.summary_column, Qt.ItemDataRole.UserRole, age_unit(seconds)
+                    )
 
     def expand_path(self, item):
         if (
@@ -204,6 +209,8 @@ class Paths(QWidget, FolderBrowser):
         self.path_filter.currentIndexChanged.connect(self.change_filter)
         self.age_timer.timeout.connect(self.apply_filter)
         layout.addWidget(self.path_filter)
+        self.filter_status = QLabel()
+        layout.addWidget(self.filter_status)
         layout.addWidget(self.tree)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
@@ -241,17 +248,27 @@ class Paths(QWidget, FolderBrowser):
         self.file_counts.clear()
         self.pending_paths.clear()
         self.folder_times = None
-        self.visible_paths = set()
+        self.loading_times = False
+        self.visible_paths = None
+        self.filter_status.hide()
         self.path_filter.setCurrentIndex(0)
         self.update_details()
 
     def change_filter(self):
         if self.path_filter.currentData() and self.folder_times is None:
-            self.folder_times = {}
-            self.request(api.FOLDER_TIMES, {}, self.receive_times)
+            self.filter_status.setText("Loading folder dates…")
+            self.filter_status.show()
+            if not self.loading_times:
+                self.loading_times = True
+                since = datetime.now(UTC) - timedelta(seconds=AGE_UNITS["month"])
+                self.request(
+                    api.FOLDER_TIMES, {"since": since.isoformat()}, self.receive_times
+                )
+            return
         self.apply_filter()
 
     def receive_times(self, data):
+        self.loading_times = False
         self.folder_times = {
             folder_path(folder["path"]): datetime.fromisoformat(folder["mod_time"])
             for folder in data["findFolders"]["folders"]
@@ -260,20 +277,30 @@ class Paths(QWidget, FolderBrowser):
 
     def apply_filter(self):
         unit = self.path_filter.currentData()
-        self.visible_paths.clear()
+        if unit and self.folder_times is None:
+            return
+        self.filter_status.hide()
+        self.visible_paths = None
         if unit:
+            self.visible_paths = set()
             now = datetime.now(UTC)
             for path, modified in self.folder_times.items():
                 if age_unit((now - modified).total_seconds()) == unit:
                     self.visible_paths.add(path)
                     self.visible_paths.update(path.parents)
         for path, item in self.paths.items():
-            item.setHidden(bool(unit) and folder_path(path) not in self.visible_paths)
+            item.setHidden(
+                self.visible_paths is not None
+                and folder_path(path) not in self.visible_paths
+            )
+        if unit and not any(not item.isHidden() for item in self.paths.values()):
+            self.filter_status.setText("No matching paths")
+            self.filter_status.show()
         self.update_details()
 
     def add_folder(self, parent, path):
         item = super().add_folder(parent, path)
-        if self.path_filter.currentData():
+        if self.visible_paths is not None:
             item.setHidden(folder_path(path) not in self.visible_paths)
         return item
 
@@ -355,9 +382,10 @@ class Paths(QWidget, FolderBrowser):
                     [
                         ("Files", str(files)),
                         ("Subfolders", str(count - files)),
-                        ("Modified", modified.astimezone().strftime("%x %X")),
                     ]
                 )
+                if modified:
+                    rows.append(("Modified", modified.astimezone().strftime("%x %X")))
             elif self.paths[path].text(self.summary_column):
                 rows.append(("Indexed", "No"))
         elif selected:

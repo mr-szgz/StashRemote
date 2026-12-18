@@ -33,8 +33,11 @@ query ScanSettings {
 """
 DIRECTORY = "query Folders($path: String!) { directory(path: $path) { directories } }"
 FOLDER_TIMES = """
-query FolderTimes {
-  findFolders(filter: {per_page: -1}) { folders { path mod_time } }
+query FolderTimes($since: String!) {
+  findFolders(
+    folder_filter: {mod_time: {modifier: GREATER_THAN, value: $since}}
+    filter: {per_page: -1}
+  ) { folders { path mod_time } }
 }
 """
 
@@ -47,7 +50,12 @@ def folder_details(paths):
         criterion = f"{{value: ${key}, modifier: EQUALS}}"
         fields.append(
             f"folder{i}: findFolders(folder_filter: {{path: {criterion}}}, "
-            "filter: {per_page: 1}) { folders { mod_time sub_folders { id } } }"
+            "filter: {per_page: 1}) { folders { sub_folders { id } } }"
+        )
+        fields.append(
+            f"modified{i}: findFolders(folder_filter: {{path: {criterion}, "
+            'mod_time: {modifier: GREATER_THAN, value: "0001-01-01T00:00:00Z"}}, '
+            "filter: {per_page: 1}) { folders { mod_time } }"
         )
         fields.append(
             f"files{i}: findFiles(file_filter: {{dir: {criterion}}}) {{ count }}"

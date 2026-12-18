@@ -125,8 +125,10 @@ def server():
                 }
             elif query == api.FOLDER_TIMES:
                 now = datetime.now(UTC)
+                since = datetime.fromisoformat(body["variables"]["since"])
                 ages = {
-                    "/media": timedelta(days=50),
+                    "/media": None,
+                    "/archive": timedelta(days=50),
                     "/media/subfolder": timedelta(days=3),
                     "/media/subfolder/deep": timedelta(minutes=5),
                     "/other": timedelta(weeks=2),
@@ -136,6 +138,7 @@ def server():
                         "folders": [
                             {"path": path, "mod_time": (now - age).isoformat()}
                             for path, age in ages.items()
+                            if age is not None and now - age > since
                         ]
                     }
                 }
@@ -146,8 +149,12 @@ def server():
                 ).isoformat()
                 for i, path in enumerate(body["variables"].values()):
                     folder = {
-                        "mod_time": modified,
                         "sub_folders": [{"id": "5"}] if path == "/media" else [],
+                    }
+                    data[f"modified{i}"] = {
+                        "folders": []
+                        if path in ("/new", "/media/subfolder/deep")
+                        else [{"mod_time": modified}]
                     }
                     data[f"folder{i}"] = {"folders": [] if path == "/new" else [folder]}
                     data[f"files{i}"] = {"count": 3 if path == "/media" else 0}
@@ -1551,7 +1558,10 @@ def test_path_filter(qtbot, settings, server):
     assert not root.isHidden() and not other.isHidden()
     assert not any(r[2] == api.FOLDER_TIMES for r in requests)
     page.path_filter.setCurrentText("Modified Minutes Ago")
+    assert not root.isHidden() and not other.isHidden()
     qtbot.waitUntil(lambda: not root.isHidden() and other.isHidden())
+    assert "mod_time: {modifier: GREATER_THAN, value: $since}" in api.FOLDER_TIMES
+    assert len(page.folder_times) == 3
     root.setExpanded(True)
     qtbot.waitUntil(lambda: root.childCount() == 1)
     child = root.child(0)
@@ -1565,7 +1575,10 @@ def test_path_filter(qtbot, settings, server):
     assert root.isHidden() and not other.isHidden()
     page.path_filter.setCurrentText("Modified Hours Ago")
     assert all(item.isHidden() for item in page.paths.values())
+    assert page.filter_status.text() == "No matching paths"
+    assert not page.filter_status.isHidden()
     page.path_filter.setCurrentText("All Paths")
+    assert page.filter_status.isHidden()
     assert not any(item.isHidden() for item in page.paths.values())
     assert root.isExpanded() and child.isExpanded()
 
@@ -1634,6 +1647,7 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
     assert not page.collapse_action.isEnabled()
     page.expand_action.trigger()
     qtbot.waitUntil(lambda: "/media/subfolder/deep" in page.folder_stats)
+    assert child.child(0).text(page.summary_column) == "(0 items)"
     assert child.isExpanded()
     assert not child.child(0).isExpanded()
     assert not page.paths["/other"].isExpanded()
