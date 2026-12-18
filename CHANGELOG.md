@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-18
+
 ### Added
 
 - Added **Expand to favourites** to **Paths** to reveal favourite folders inside collapsed branches.
