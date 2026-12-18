@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QTabWidget,
@@ -180,6 +181,8 @@ class Window(QMainWindow):
         self.task_type.currentIndexChanged.connect(self.filter_queue)
         layout.addWidget(self.task_type)
         self.queue = table(["ID", "Task", "Status", "Progress", "Subtasks", "Duration"])
+        self.queue.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.queue.customContextMenuRequested.connect(self.queue_menu)
         header = self.queue.header()
         header.setSectionsMovable(True)
         header.setFirstSectionMovable(True)
@@ -385,6 +388,7 @@ class Window(QMainWindow):
         self.serial += 1
         self.poll.stop()
         self.pending_generation = None
+        self.tasks.pending = None
         self.generations = {}
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
@@ -473,6 +477,7 @@ class Window(QMainWindow):
             if serial != self.serial:
                 return
             if page == self.queue_page:
+                self.tasks.match_queue(data["jobQueue"])
                 self.track_generation_jobs(data["jobQueue"])
                 self.show_queue(data["jobQueue"])
                 self.poll.start()
@@ -654,6 +659,18 @@ class Window(QMainWindow):
             if self.is_cancellable(item)
         ]
 
+    def queue_menu(self, pos):
+        item = self.queue.itemAt(pos)
+        if item is None:
+            return
+        task = self.tasks.config_for(item.job)
+        menu = QMenu(self.queue)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        view = menu.addAction("View task settings...")
+        view.setEnabled(task is not None)
+        view.triggered.connect(lambda: self.tasks.view(task))
+        menu.popup(self.queue.viewport().mapToGlobal(pos))
+
     def movable_job(self):
         selected = self.queue.selectedItems()
         if len(selected) == 1 and self.is_cancellable(selected[0]):
@@ -681,9 +698,7 @@ class Window(QMainWindow):
         ):
             self.mutate(*api.cancel_jobs(ids))
 
-    def mutate(
-        self, query, variables, *, task_title=None, draft_path=None, move_title=None
-    ):
+    def mutate(self, query, variables, *, draft_path=None, move_title=None):
         for dock in self.settings_docks:
             dock.setEnabled(False)
         self.poll.stop()
@@ -704,13 +719,10 @@ class Window(QMainWindow):
             self.menuBar().setEnabled(True)
             if move_title and data["stopJob"]:
                 self.tasks.save({"title": move_title, "checks": {}})
-            if task_title and any(data.values()):
+            if draft_path and any(data.values()):
+                task = self.tasks.mark_sent(draft_path, next(iter(data.values())))
                 if "metadataGenerate" in data:
-                    self.pending_generation = (data["metadataGenerate"], task_title)
-                if draft_path:
-                    self.settings.remove(draft_path)
-                    self.settings.sync()
-                    self.tasks.load(self.instances.currentData())
+                    self.pending_generation = (data["metadataGenerate"], task["title"])
                 self.task_type.setCurrentIndex(0)
                 self.tabs.setCurrentWidget(self.queue_page)
             else:

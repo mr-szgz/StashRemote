@@ -9,7 +9,7 @@ import pytest
 import qt_themes
 from PySide6.QtCore import QPoint, QSettings, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QTreeWidget
 
 from stashremote import api, profiles
 from stashremote.app import Window
@@ -97,6 +97,7 @@ def server():
                     data[f"files{i}"] = {"count": 3 if path == "/media" else 0}
             elif query == api.CLEAN:
                 data = {"metadataClean": "11"}
+                jobs.append(job("11", "READY") | {"description": "Cleaning..."})
             elif query == api.CLEAN_GENERATED:
                 data = {"metadataCleanGenerated": "12"}
             elif query == api.LOGS:
@@ -660,6 +661,67 @@ def test_instance_task_drafts(qtbot, task_window):
         assert [r[3] for r in requests if r[2] == query] == [{}]
 
 
+def test_server_jobs(qtbot, task_window, monkeypatch):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    dialog = open_dialog(1)
+    dialog.checks["ignoreZipFileContents"].click()
+    dialog.scope.setCurrentIndex(1)
+    dialog.check_path("/media")
+    dialog.submit.click()
+    tasks.queue_button.click()
+    qtbot.waitUntil(window.poll.isActive)
+    assert tasks.drafts.topLevelItemCount() == 0
+    assert not tasks.show_server.isChecked()
+    window.switch()
+    qtbot.waitUntil(window.poll.isActive)
+    menus = []
+    monkeypatch.setattr(QMenu, "popup", lambda menu, pos: menus.append(menu))
+    item = next(row for row in window.rows() if row.text(0) == "11")
+    window.queue_menu(window.queue.visualItemRect(item).center())
+    view = menus[-1].actions()[0]
+    assert view.isEnabled()
+
+    def check_details():
+        shown = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
+        assert shown.windowTitle() == "Clean library"
+        details = shown.findChild(QTreeWidget)
+        rows = {
+            details.topLevelItem(i).text(0): details.topLevelItem(i).text(1)
+            for i in range(details.topLevelItemCount())
+        }
+        assert rows == {
+            "Job ID": "11",
+            "Path": "/media",
+            "Dry run": "Yes",
+            "Ignore ZIP file contents": "Yes",
+        }
+        shown.reject()
+
+    view.trigger()
+    check_details()
+    window.show_queue([job("11", "READY") | {"addTime": "2026-12-18T10:00:00Z"}])
+    window.queue_menu(
+        window.queue.visualItemRect(window.queue.topLevelItem(0)).center()
+    )
+    assert not menus[-1].actions()[0].isEnabled()
+    window.tabs.setCurrentWidget(tasks)
+    tasks.show_server.click()
+    assert tasks.drafts.topLevelItemCount() == 1
+    sent = tasks.drafts.topLevelItem(0)
+    assert sent.text(2) == "11"
+    tasks.drafts.setCurrentItem(sent)
+    assert not tasks.queue_button.isEnabled()
+    tasks.edit_button.click()
+    check_details()
+    tasks.buttons["Generate covers"].click()
+    assert tasks.drafts.topLevelItemCount() == 2
+    tasks.show_server.click()
+    assert tasks.drafts.topLevelItemCount() == 1
+    assert tasks.drafts.topLevelItem(0).text(0) == "Generate covers"
+    assert sum(r[2] == api.CLEAN for r in requests) == 1
+
+
 def test_scan_draft(qtbot, task_window):
     window, requests, open_dialog = task_window
     tasks = window.tasks
@@ -675,6 +737,10 @@ def test_scan_draft(qtbot, task_window):
     assert dialog.submit.text() == "Save"
     dialog.submit.click()
     assert tasks.drafts.topLevelItemCount() == 1
+    assert tasks.drafts.columnCount() == 2
+    assert tasks.drafts.headerItem().text(0) == "Task"
+    assert tasks.drafts.headerItem().text(1) == "Paths"
+    assert tasks.drafts.currentItem().text(1) == "/media/subfolder"
     assert not any(query == api.SCAN for _, _, query, _ in requests)
     tasks.load("other")
     assert tasks.drafts.topLevelItemCount() == 0
@@ -750,6 +816,60 @@ def test_folder_details(qtbot, task_window, index):
     dialog.add_path()
     qtbot.waitUntil(lambda: dialog.paths["/new"].text(1) == "(not indexed)")
     assert task_options(dialog.snapshot())["paths"] == ["/new"]
+    dialog.reject()
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_modified_paths(qtbot, task_window, index):
+    _, _, open_dialog = task_window
+    dialog = open_dialog(index)
+    dialog.scope.setCurrentIndex(1)
+    root = dialog.paths["/media"]
+    root.setExpanded(True)
+    dialog.check_path("/new")
+    qtbot.waitUntil(
+        lambda: (
+            len(dialog.folder_stats) == 3
+            and dialog.paths["/new"].text(1) == "(not indexed)"
+        )
+    )
+    dialog.modified_unit.setCurrentText("Hours ago")
+    root.setExpanded(False)
+    dialog.select_modified.click()
+    assert set(dialog.selected_paths()) == {"/new", "/media", "/other"}
+    root.setExpanded(True)
+    dialog.select_modified.click()
+    root.setExpanded(False)
+    dialog.deselect_modified.click()
+    assert set(dialog.selected_paths()) == {"/new", "/media/subfolder"}
+    root.setExpanded(True)
+    dialog.deselect_modified.click()
+    assert dialog.selected_paths() == ["/new"]
+    dialog.paths["/new"].setCheckState(0, Qt.CheckState.Unchecked)
+    for label, seconds in [
+        ("Minutes ago", 10),
+        ("Minutes ago", 1200),
+        ("Hours ago", 7200),
+        ("Days ago", 86400),
+        ("Weeks ago", 604800),
+        ("Months ago", 2592000),
+    ]:
+        dialog.folder_stats["/media"] = (
+            1,
+            datetime.now(UTC) - timedelta(seconds=seconds),
+        )
+        dialog.update_ages()
+        dialog.modified_unit.setCurrentText(label)
+        dialog.select_modified.click()
+        assert "/media" in dialog.selected_paths()
+        assert ("/other" in dialog.selected_paths()) == (label == "Hours ago")
+        assert dialog.submit.isEnabled()
+        dialog.deselect_modified.click()
+        assert not dialog.submit.isEnabled()
+    dialog.reject()
+    dialog = open_dialog(index)
+    assert dialog.modified_unit.currentText() == "Months ago"
+    qtbot.waitUntil(lambda: len(dialog.folder_stats) == 3)
     dialog.reject()
 
 

@@ -55,21 +55,24 @@ GENERATED_OPTIONS = {
 }
 
 
+AGE_UNITS = {"minute": 60, "hour": 3600, "day": 86400, "week": 604800, "month": 2592000}
+
+
+def age_unit(seconds):
+    if seconds < 3600:
+        return "minute"
+    return next(unit for unit in reversed(AGE_UNITS) if seconds >= AGE_UNITS[unit])
+
+
 def folder_summary(count, seconds):
     items = "item" if count == 1 else "items"
-    for size, unit in (
-        (2592000, "month"),
-        (604800, "week"),
-        (86400, "day"),
-        (3600, "hour"),
-        (60, "minute"),
-    ):
-        if seconds >= size:
-            amount = int(seconds // size)
-            age = f"{amount} {unit}{'s' if amount != 1 else ''} ago"
-            break
-    else:
-        age = "just now"
+    unit = age_unit(seconds)
+    amount = int(seconds // AGE_UNITS[unit])
+    age = (
+        "just now"
+        if seconds < 60
+        else f"{amount} {unit}{'s' if amount != 1 else ''} ago"
+    )
     return f"({count:,} {items}, modified {age})"
 
 
@@ -78,6 +81,8 @@ class Tasks(QWidget):
         super().__init__()
         self.host = window
         self.settings = window.settings
+        self.sent = {}
+        self.pending = None
         layout = QVBoxLayout(self)
         grid = QGridLayout()
         layout.addLayout(grid)
@@ -97,9 +102,14 @@ class Tasks(QWidget):
                 )
             grid.addWidget(button, i // 4, i % 4)
             self.buttons[title] = button
+        self.show_server = QCheckBox("Show server jobs")
+        self.show_server.toggled.connect(
+            lambda: self.load(window.instances.currentData())
+        )
+        layout.addWidget(self.show_server)
         self.drafts = QTreeWidget()
         self.drafts.setRootIsDecorated(False)
-        self.drafts.setHeaderLabels(["Draft", "Saved", "Paths"])
+        self.drafts.setHeaderLabels(["Task", "Paths"])
         self.drafts.itemDoubleClicked.connect(self.edit)
         layout.addWidget(self.drafts)
         self.edit_button = QPushButton("Edit draft...")
@@ -116,8 +126,12 @@ class Tasks(QWidget):
 
     def selection(self):
         items = self.drafts.selectedItems()
-        self.edit_button.setEnabled(bool(items) and items[0].text(0) not in api.TASKS)
-        self.queue_button.setEnabled(bool(items))
+        sent = bool(items and items[0].text(2))
+        self.edit_button.setText("View task settings..." if sent else "Edit draft...")
+        self.edit_button.setEnabled(
+            sent or bool(items and items[0].text(0) not in api.TASKS)
+        )
+        self.queue_button.setEnabled(bool(items) and not sent)
 
     def queue_selected(self):
         item = self.drafts.currentItem()
@@ -146,31 +160,89 @@ class Tasks(QWidget):
             ):
                 return
         variables = {} if title in api.TASKS else {"input": task_options(draft)}
-        self.host.mutate(operation, variables, task_title=title, draft_path=path)
+        self.host.mutate(operation, variables, draft_path=path)
+
+    def mark_sent(self, path, job_id):
+        task = json.loads(self.settings.value(path))
+        task["jobId"] = job_id
+        self.pending = path, task
+        self.settings.setValue(path, json.dumps(task))
+        self.settings.sync()
+        self.load(self.host.instances.currentData())
+        return task
+
+    def match_queue(self, jobs):
+        if self.pending is None:
+            return
+        path, task = self.pending
+        self.pending = None
+        for job in jobs:
+            if job["id"] == task["jobId"]:
+                task["addTime"] = job["addTime"]
+                self.settings.setValue(path, json.dumps(task))
+                self.settings.sync()
+                self.sent[job["id"], job["addTime"]] = task
+                break
+
+    def config_for(self, job):
+        return self.sent.get((job["id"], job["addTime"]))
 
     def load(self, uid, selected=None):
         self.group = f"instances/{uid}/drafts"
+        self.sent.clear()
         self.drafts.clear()
+        show = self.show_server.isChecked()
+        headers = ["Task", "Paths"]
+        if show:
+            headers.append("Job ID")
+        self.drafts.setColumnCount(len(headers))
+        self.drafts.setHeaderLabels(headers)
+        self.drafts.header().setStretchLastSection(not show)
+        self.drafts.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.settings.beginGroup(self.group)
-        for key in self.settings.childKeys():
+        for key in sorted(self.settings.childKeys(), key=int):
             draft = json.loads(self.settings.value(key))
+            if "jobId" in draft:
+                if "addTime" in draft:
+                    self.sent[draft["jobId"], draft["addTime"]] = draft
+                if not show:
+                    continue
             paths = ", ".join(draft["paths"]) if "paths" in draft else ""
-            item = QTreeWidgetItem(self.drafts, [draft["title"], draft["saved"], paths])
+            columns = [draft["title"], paths]
+            if "jobId" in draft:
+                columns.append(draft["jobId"])
+            item = QTreeWidgetItem(self.drafts, columns)
             item.setData(0, Qt.ItemDataRole.UserRole, key)
             if key == selected:
                 self.drafts.setCurrentItem(item)
         self.settings.endGroup()
-        self.drafts.sortItems(1, Qt.SortOrder.AscendingOrder)
-        for column in (0, 1):
-            self.drafts.resizeColumnToContents(column)
+        self.drafts.resizeColumnToContents(0)
+        if show:
+            self.drafts.resizeColumnToContents(2)
+        self.selection()
 
     def edit(self):
         item = self.drafts.currentItem()
         if self.edit_button.isEnabled():
-            self.open_task(item.text(0), item.data(0, Qt.ItemDataRole.UserRole))
+            key = item.data(0, Qt.ItemDataRole.UserRole)
+            if item.text(2):
+                self.view(json.loads(self.settings.value(f"{self.group}/{key}")))
+            else:
+                self.open_task(item.text(0), key)
+
+    def view(self, task):
+        dialog = TaskDialog(
+            self.host,
+            task["title"],
+            TASKS[task["title"]],
+            self.host.instances.currentText(),
+            self.host.key,
+            task,
+            None,
+        )
+        dialog.open()
 
     def save(self, draft, key=None):
-        draft["saved"] = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
         if key is None:
             key = str(time_ns())
         self.settings.setValue(f"{self.group}/{key}", json.dumps(draft))
@@ -183,6 +255,7 @@ class Tasks(QWidget):
         group = f"instances/{window.instances.currentData()}/taskDialogs/{title}"
         state_key = f"{group}/state"
         geometry_key = f"{group}/geometry"
+        age_key = f"{group}/modifiedUnit"
         state = None
         if key:
             state = json.loads(self.settings.value(path))
@@ -200,9 +273,15 @@ class Tasks(QWidget):
             state,
             self.settings.value(geometry_key),
         )
+        if operation in (api.SCAN, api.CLEAN) and self.settings.contains(age_key):
+            dialog.modified_unit.setCurrentIndex(
+                dialog.modified_unit.findData(self.settings.value(age_key))
+            )
 
         def remember(result):
             self.settings.setValue(geometry_key, dialog.saveGeometry())
+            if operation in (api.SCAN, api.CLEAN):
+                self.settings.setValue(age_key, dialog.modified_unit.currentData())
             if dialog.isEnabled() and (
                 key is None or result == QDialog.DialogCode.Accepted
             ):
@@ -229,6 +308,9 @@ class TaskDialog(QDialog):
         self.checks = {}
         self.paths = {}
         self.body = QVBoxLayout(self)
+        if state and "jobId" in state:
+            self.show_sent(state)
+            return
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.submit = buttons.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.rejected.connect(self.reject)
@@ -264,6 +346,54 @@ class TaskDialog(QDialog):
             self.client.send(url, key, query, {}, self.load_settings)
         else:
             self.restore()
+
+    def show_sent(self, task):
+        details = QTreeWidget()
+        details.setRootIsDecorated(False)
+        details.setHeaderLabels(["Setting", "Value"])
+        labels = (
+            SCAN_OPTIONS
+            | GENERATED_OPTIONS
+            | {
+                "rescan": "Rescan unchanged files",
+                "dryRun": "Dry run",
+                "ignoreZipFileContents": "Ignore ZIP file contents",
+            }
+        )
+        rows = [("Job ID", task["jobId"])]
+        if "paths" in task:
+            if task["paths"]:
+                rows.extend(("Path", path) for path in task["paths"])
+            else:
+                rows.append(("Paths", "All library paths"))
+        if "time" in task:
+            time = task["time"]
+            if time["mode"] == 1:
+                rows.append(
+                    (
+                        "Modified since",
+                        QDateTime.fromMSecsSinceEpoch(time["since"]).toString(
+                            "yyyy-MM-dd HH:mm:ss"
+                        ),
+                    )
+                )
+            elif time["mode"] == 2:
+                units = ("hours", "minutes", "days")[time["units"]]
+                rows.append(("Modified in the last", f"{time['duration']} {units}"))
+            else:
+                rows.append(("Modification time", "Any"))
+        rows.extend(
+            (labels[field], "Yes" if checked else "No")
+            for field, checked in task["checks"].items()
+        )
+        for label, value in rows:
+            QTreeWidgetItem(details, [label, value])
+        details.header().setStretchLastSection(False)
+        details.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.body.addWidget(details)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        self.body.addWidget(buttons)
 
     def form_state(self):
         state = self.snapshot()
@@ -379,6 +509,25 @@ class TaskDialog(QDialog):
         self.tree.itemExpanded.connect(self.expand_path)
         self.tree.itemChanged.connect(self.update_submit)
         layout.addWidget(self.tree)
+        modified = QHBoxLayout()
+        self.select_modified = QPushButton("Select modified")
+        self.deselect_modified = QPushButton("Deselect modified")
+        self.select_modified.setAutoDefault(False)
+        self.deselect_modified.setAutoDefault(False)
+        self.modified_unit = QComboBox()
+        self.modified_unit.setAccessibleName("Folder modification age")
+        for unit in AGE_UNITS:
+            self.modified_unit.addItem(f"{unit.capitalize()}s ago", unit)
+        self.select_modified.clicked.connect(
+            lambda: self.check_modified(Qt.CheckState.Checked)
+        )
+        self.deselect_modified.clicked.connect(
+            lambda: self.check_modified(Qt.CheckState.Unchecked)
+        )
+        modified.addWidget(self.select_modified)
+        modified.addWidget(self.deselect_modified)
+        modified.addWidget(self.modified_unit, 1)
+        layout.addLayout(modified)
         row = QHBoxLayout()
         self.path = QLineEdit()
         self.path.setPlaceholderText("Server path")
@@ -393,6 +542,22 @@ class TaskDialog(QDialog):
         self.body.addWidget(self.picker)
         self.picker.hide()
         self.scope.currentIndexChanged.connect(self.change_scope)
+
+    def check_modified(self, state):
+        unit = self.modified_unit.currentData()
+        with QSignalBlocker(self.tree):
+            for path in self.folder_stats:
+                item = self.paths[path]
+                if item.data(1, Qt.ItemDataRole.UserRole) != unit or item.isHidden():
+                    continue
+                parent = item.parent()
+                while (
+                    parent is not None and parent.isExpanded() and not parent.isHidden()
+                ):
+                    parent = parent.parent()
+                if parent is None:
+                    item.setCheckState(0, state)
+        self.update_submit()
 
     def change_scope(self, index):
         self.picker.setVisible(index == 1)
@@ -466,9 +631,10 @@ class TaskDialog(QDialog):
         now = datetime.now(UTC)
         with QSignalBlocker(self.tree):
             for path, (count, modified) in self.folder_stats.items():
-                self.paths[path].setText(
-                    1, folder_summary(count, (now - modified).total_seconds())
-                )
+                seconds = (now - modified).total_seconds()
+                item = self.paths[path]
+                item.setText(1, folder_summary(count, seconds))
+                item.setData(1, Qt.ItemDataRole.UserRole, age_unit(seconds))
 
     def expand_path(self, item):
         if (
