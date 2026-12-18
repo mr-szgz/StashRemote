@@ -761,16 +761,21 @@ class TaskDialog(QDialog, FolderBrowser):
         self.modified_unit.setAccessibleName("Folder modification age")
         for unit in AGE_UNITS:
             self.modified_unit.addItem(f"{unit.capitalize()}s ago", unit)
+        self.modified_scope = QComboBox()
+        self.modified_scope.setAccessibleName("Paths to filter by modification age")
+        self.modified_scope.addItems(["Visible Paths", "Favourite Paths"])
+        self.modified_scope.currentIndexChanged.connect(self.change_modified_scope)
         self.select_modified.clicked.connect(
             lambda: self.check_modified(Qt.CheckState.Checked)
         )
         self.deselect_modified.clicked.connect(
             lambda: self.check_modified(Qt.CheckState.Unchecked)
         )
+        modified.addWidget(self.select_favorites)
+        modified.addWidget(self.modified_unit, 1)
+        modified.addWidget(self.modified_scope, 1)
         modified.addWidget(self.select_modified)
         modified.addWidget(self.deselect_modified)
-        modified.addWidget(self.modified_unit, 1)
-        modified.addWidget(self.select_favorites)
         layout.addLayout(modified)
         row = QHBoxLayout()
         self.path = QLineEdit()
@@ -787,20 +792,48 @@ class TaskDialog(QDialog, FolderBrowser):
         self.picker.hide()
         self.scope.currentIndexChanged.connect(self.change_scope)
 
+    def load_favorites(self):
+        for path in self.favorites:
+            if path not in self.paths:
+                self.restored_paths.add(path)
+                self.add_folder(self.tree, path)
+
     def check_favorites(self):
+        self.load_favorites()
         with QSignalBlocker(self.tree):
             for path in self.favorites:
-                if path not in self.paths:
-                    self.restored_paths.add(path)
                 self.check_path(path)
         self.update_submit()
 
+    def change_modified_scope(self):
+        if self.modified_scope.currentIndex() == 1:
+            self.load_favorites()
+        self.update_modified_buttons()
+
+    def show_details(self, paths, data):
+        super().show_details(paths, data)
+        self.update_modified_buttons()
+
+    def update_modified_buttons(self):
+        enabled = self.modified_scope.currentIndex() == 0 or (
+            bool(self.favorites)
+            and all(self.paths[path].text(1) for path in self.favorites)
+        )
+        self.select_modified.setEnabled(enabled)
+        self.deselect_modified.setEnabled(enabled)
+
     def check_modified(self, state):
         unit = self.modified_unit.currentData()
+        favorites_only = self.modified_scope.currentIndex() == 1
         with QSignalBlocker(self.tree):
-            for path in self.folder_stats:
+            for path in self.favorites if favorites_only else self.folder_stats:
                 item = self.paths[path]
-                if item.data(1, Qt.ItemDataRole.UserRole) != unit or item.isHidden():
+                if item.data(1, Qt.ItemDataRole.UserRole) != unit:
+                    continue
+                if favorites_only:
+                    item.setCheckState(0, state)
+                    continue
+                if item.isHidden():
                     continue
                 parent = item.parent()
                 while (

@@ -1184,6 +1184,36 @@ def test_select_favorites(qtbot, task_window, index):
 
 
 @pytest.mark.parametrize("index", [0, 1])
+def test_modified_favorites(qtbot, task_window, index):
+    window, _, open_dialog = task_window
+    window.settings.setValue(
+        "instances/local/favoritePaths", ["/media", "/media/subfolder", "/new"]
+    )
+    dialog = open_dialog(index)
+    dialog.scope.setCurrentIndex(1)
+    assert dialog.modified_scope.currentText() == "Visible Paths"
+    dialog.modified_unit.setCurrentText("Hours ago")
+    dialog.modified_scope.setCurrentText("Favourite Paths")
+    assert not dialog.select_modified.isEnabled()
+    qtbot.waitUntil(dialog.select_modified.isEnabled)
+    dialog.folder_stats["/media"] = (1, datetime.now(UTC) - timedelta(days=2))
+    dialog.update_ages()
+    dialog.select_modified.click()
+    assert dialog.selected_paths() == ["/media/subfolder"]
+    root = dialog.paths["/media"]
+    root.setExpanded(True)
+    qtbot.waitUntil(lambda: root.childCount() == 1)
+    root.setExpanded(False)
+    dialog.check_path("/other")
+    dialog.deselect_modified.click()
+    assert dialog.selected_paths() == ["/other"]
+    dialog.modified_scope.setCurrentText("Visible Paths")
+    dialog.select_modified.click()
+    assert dialog.selected_paths() == ["/other"]
+    dialog.reject()
+
+
+@pytest.mark.parametrize("index", [0, 1])
 def test_modified_paths(qtbot, task_window, index):
     _, _, open_dialog = task_window
     dialog = open_dialog(index)
