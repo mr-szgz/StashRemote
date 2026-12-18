@@ -4,13 +4,13 @@ A PySide6 desktop client for the Stash GraphQL API.
 
 ## Install
 
-Both installers need internet access. On Windows x64, run `StashRemote-Windows-x64-Setup-0.1.0.exe`. Setup downloads a private Python 3.12.10 runtime, installs the locked packages from PyPI, and adds a Start menu shortcut. The desktop shortcut is optional. Uninstalling preserves preferences and credentials.
+Both installers need internet access. On Windows x64, run `StashRemote-Windows-x64-Setup-0.2.0.exe`. Setup downloads a private Python 3.12.10 runtime, installs the locked packages from PyPI, and adds a Start menu shortcut. The desktop shortcut is optional. Uninstalling preserves preferences and credentials.
 
 On Windows, macOS or Linux with Python 3.12 and venv support, use the Python installer. Keep the downloaded file for launching the app. On systems where the interpreter is named `python3`, use that command.
 
 ```sh
-python StashRemote-Setup-0.1.0.pyz
-python StashRemote-Setup-0.1.0.pyz --run
+python StashRemote-Setup-0.2.0.pyz
+python StashRemote-Setup-0.2.0.pyz --run
 ```
 
 The virtual environment lives under the platform's StashRemote user data directory in `venv`. On Windows, use one installer type at a time because they share this environment.
