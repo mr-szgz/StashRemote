@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-17
+
+### Added
+
+- Added **Favourite Paths** to the modification age filter in **Scan library** and **Clean library**. Select or deselect matching favorites even inside collapsed or unopened folders. **Visible Paths** remains the default.
+
+### Changed
+
+- Moved **Select favorites** to the start of the row and placed both filters before **Select modified** and **Deselect modified**.
+
 ## [0.8.0] - 2026-12-17
 
 ### Added
