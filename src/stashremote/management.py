@@ -1,4 +1,4 @@
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -20,6 +20,46 @@ from PySide6.QtWidgets import (
 
 from . import api
 from .tasks import SCAN_OPTIONS
+
+
+class ApplicationSettings(QWidget):
+    notifications_changed = Signal()
+
+    def __init__(self, settings):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        group = QGroupBox("System Notifications")
+        layout.addWidget(group, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch()
+        rows = QVBoxLayout(group)
+        self.notifications = {}
+        self.sounds = {}
+        for event, label in (
+            ("started", "Task started"),
+            ("completed", "Task completed"),
+        ):
+            row = QHBoxLayout()
+            rows.addLayout(row)
+            check = QCheckBox(label)
+            sound = QCheckBox("Sound")
+            sound.setAccessibleName(f"{label} sound")
+            self.notifications[event] = check
+            self.sounds[event] = sound
+            row.addWidget(check)
+            row.addStretch()
+            row.addWidget(sound)
+            for box, name in ((check, event), (sound, event + "Sound")):
+                key = f"notifications/{name}"
+                box.setChecked(settings.value(key, False, type=bool))
+                box.toggled.connect(
+                    lambda enabled, k=key: settings.setValue(k, enabled)
+                )
+            sound.setVisible(check.isChecked())
+            check.toggled.connect(sound.setVisible)
+            check.toggled.connect(self.notifications_changed)
+
+    def notifications_enabled(self):
+        return any(box.isChecked() for box in self.notifications.values())
 
 
 class InstanceSettings(QWidget):

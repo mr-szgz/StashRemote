@@ -9,12 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added **File > Application Settings** with separate system notifications and optional sound for task starts and completions. Notifications work on any tab and while minimized to the tray.
+- Added a closable **Tools > Instances** tab. Double-click a server URL or masked API token to edit it, or click **Add** and press Tab to move between fields.
 - Added performer aliases and scene files, tags, and performers to **Details** when selecting items in **Performers** and **Quick Tag Scenes**.
 
 ### Changed
 
+- Moved the instance selector and **Launch** to a movable dock at the top of the window. Added an **Instance Settings** button next to **Launch**.
+- Moved **Clear Modification Date Cache** to **Instances**. It clears cached file and folder dates for the selected instance.
 - Updated **Details** to show lists as numbered rows with a total count. Long values now show both ends and reveal the full text on hover.
 - Shortened lists in **Queue**, **Tasks**, and **Quick Tag Scenes** to the first item and a count of additional items.
+
+### Removed
+
+- Removed the **Refresh** button and separate instance management menu actions.
 
 ## [0.17.0] - 2026-12-18
 

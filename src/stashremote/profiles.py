@@ -2,8 +2,20 @@ from uuid import uuid4
 
 import keyring
 from platformdirs import user_config_path
-from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QFormLayout, QLineEdit
+from PySide6.QtCore import QSettings, QSignalBlocker
+from PySide6.QtWidgets import (
+    QAbstractItemDelegate,
+    QAbstractItemView,
+    QHBoxLayout,
+    QHeaderView,
+    QLineEdit,
+    QPushButton,
+    QStyledItemDelegate,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 APP = "StashRemote"
 
@@ -91,31 +103,144 @@ def save_instance(settings, uid, url, key):
     settings.setValue("current", uid)
 
 
-def edit_instance(parent, settings, uid=None):
-    dialog = QDialog(parent)
-    dialog.setWindowTitle("Edit instance" if uid else "Add instance")
-    form = QFormLayout(dialog)
-    url = QLineEdit()
-    url.setMinimumWidth(330)
-    key = QLineEdit()
-    key.setEchoMode(QLineEdit.EchoMode.Password)
-    if uid:
-        url.setText(settings.value(f"instances/{uid}/url"))
-        key.setText(credentials(settings, uid))
-        url.textChanged.connect(key.clear)
-    form.addRow("Server URL", url)
-    form.addRow("API key (optional)", key)
-    buttons = QDialogButtonBox(
-        QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
-    )
-    buttons.accepted.connect(dialog.accept)
-    buttons.rejected.connect(dialog.reject)
-    form.addRow(buttons)
-    if dialog.exec():
-        save_instance(
-            settings,
-            uid if uid else uuid4().hex,
-            url.text().strip().rstrip("/"),
-            key.text().strip(),
-        )
-        return True
+class InstanceDelegate(QStyledItemDelegate):
+    def createEditor(self, parent, option, index):
+        editor = QLineEdit(parent)
+        if index.column() == 1:
+            editor.setEchoMode(QLineEdit.EchoMode.Password)
+        return editor
+
+    def setEditorData(self, editor, index):
+        editor.setText(self.parent().key if index.column() else index.data())
+        editor.selectAll()
+
+    def setModelData(self, editor, model, index):
+        table = self.parent()
+        value = editor.text().strip()
+        if index.column():
+            table.key = value
+        elif (url := value.rstrip("/")) != index.data():
+            table.key = ""
+            model.setData(index, url)
+
+
+class InstanceTable(QTableWidget):
+    def __init__(self, window):
+        super().__init__(0, 2)
+        self.host = window
+        self.setHorizontalHeaderLabels(["Server URL", "API token (optional)"])
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.verticalHeader().hide()
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setItemDelegate(InstanceDelegate(self))
+
+    def closeEditor(self, editor, hint):
+        hints = QAbstractItemDelegate.EndEditHint
+        row, column = self.currentRow(), self.currentColumn()
+        super().closeEditor(editor, hints.NoHint)
+        url = self.item(row, 0).text()
+        if hint == hints.RevertModelCache or not url:
+            self.host.instances_page.reset()
+            return
+        if (column == 0 and hint == hints.EditNextItem) or (
+            column == 1 and hint == hints.EditPreviousItem
+        ):
+            self.setCurrentCell(row, 1 - column)
+            self.editItem(self.currentItem())
+            return
+        combo = self.host.instances
+        new = row == combo.count()
+        if new or url != combo.currentText() or self.key != self.host.key:
+            uid = uuid4().hex if new else combo.itemData(row)
+            save_instance(self.host.settings, uid, url, self.key)
+            with QSignalBlocker(combo):
+                if new:
+                    combo.addItem(url, uid)
+                else:
+                    combo.setItemText(row, url)
+                combo.setCurrentIndex(row)
+            self.host.switch()
+
+
+class Instances(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.host = window
+        layout = QVBoxLayout(self)
+        self.listing = InstanceTable(window)
+        self.listing.currentCellChanged.connect(self.select_instance)
+        layout.addWidget(self.listing)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        self.add = QPushButton("Add")
+        self.add.clicked.connect(self.new_instance)
+        self.remove = QPushButton("Remove")
+        self.remove.clicked.connect(self.confirm_remove)
+        self.confirm = QPushButton("Confirm Removal")
+        self.confirm.clicked.connect(window.remove_instance)
+        self.cancel = QPushButton("Cancel")
+        self.cancel.clicked.connect(self.reset)
+        for button in (self.add, self.remove, self.confirm, self.cancel):
+            actions.addWidget(button)
+        actions.addStretch()
+        self.clear_cache = QPushButton("Clear Modification Date Cache")
+        self.clear_cache.clicked.connect(window.clear_cache)
+        actions.addWidget(self.clear_cache)
+
+    def select_instance(self, row, column, previous, previous_column):
+        if row != previous:
+            self.host.instances.setCurrentIndex(row)
+
+    def load(self):
+        combo = self.host.instances
+        table = self.listing
+        with QSignalBlocker(table):
+            table.setRowCount(combo.count())
+            for row in range(combo.count()):
+                uid = combo.itemData(row)
+                path = f"instances/{uid}"
+                has_key = self.host.settings.contains(
+                    path + "/credential"
+                ) or self.host.settings.value(path + "/apiKey")
+                table.setItem(row, 0, QTableWidgetItem(combo.itemText(row)))
+                table.setItem(row, 1, QTableWidgetItem("********" if has_key else ""))
+
+    def reset(self):
+        combo = self.host.instances
+        table = self.listing
+        row = combo.currentIndex()
+        with QSignalBlocker(table):
+            table.setRowCount(combo.count())
+            if row >= 0:
+                table.key = self.host.key
+                table.item(row, 0).setText(combo.currentText())
+                table.item(row, 1).setText("********" if table.key else "")
+                if table.currentRow() != row:
+                    table.setCurrentCell(row, 0)
+        self.add.setEnabled(True)
+        self.remove.setEnabled(bool(combo.count()))
+        self.clear_cache.setEnabled(bool(combo.count()))
+        self.remove.show()
+        self.confirm.hide()
+        self.cancel.hide()
+
+    def new_instance(self):
+        table = self.listing
+        with QSignalBlocker(table):
+            row = table.rowCount()
+            table.insertRow(row)
+            table.setItem(row, 0, QTableWidgetItem(""))
+            table.setItem(row, 1, QTableWidgetItem(""))
+            table.key = ""
+            table.setCurrentCell(row, 0)
+        self.add.setEnabled(False)
+        self.remove.setEnabled(False)
+        self.clear_cache.setEnabled(False)
+        table.setFocus()
+        table.editItem(table.currentItem())
+
+    def confirm_remove(self):
+        self.remove.hide()
+        self.confirm.show()
+        self.cancel.show()

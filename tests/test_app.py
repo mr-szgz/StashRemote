@@ -15,6 +15,7 @@ from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QSystemTrayIcon,
@@ -351,7 +352,9 @@ def test_tasks(qtbot, settings, server, monkeypatch):
     window.tasks.queue_button.click()
     qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (api.TASKS["Generate previews"], {})
-    window.remove()
+    window.instances_action.trigger()
+    window.instances_page.remove.click()
+    window.instances_page.confirm.click()
     assert not window.poll.isActive()
     assert not window.instances.count()
 
@@ -471,6 +474,90 @@ def test_close_before_tray_minimize(qtbot, settings, monkeypatch):
     assert settings.contains("layout/geometry")
 
 
+def test_application_settings(qtbot, settings, monkeypatch):
+    monkeypatch.setattr(QSystemTrayIcon, "show", Mock())
+    window = Window(settings)
+    qtbot.addWidget(window)
+    file_menu = window.menuBar().actions()[0].menu()
+    assert file_menu.title() == "&File"
+    assert file_menu.actions()[0].text() == "Application Settings"
+    file_menu.actions()[0].trigger()
+    page = window.app_settings
+    assert window.tabs.currentWidget() == page
+    for event in ("started", "completed"):
+        assert not page.notifications[event].isChecked()
+        assert page.sounds[event].isHidden()
+    page.notifications["completed"].click()
+    assert not page.sounds["completed"].isHidden()
+    assert page.sounds["started"].isHidden()
+    page.sounds["completed"].click()
+    page.close_button.click()
+    assert window.tabs.indexOf(page) == -1
+    window.close()
+    reopened = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+    qtbot.addWidget(reopened)
+    reopened.app_settings_action.trigger()
+    page = reopened.app_settings
+    assert page.notifications["completed"].isChecked()
+    assert page.sounds["completed"].isChecked()
+    assert not page.notifications["started"].isChecked()
+    page.notifications["completed"].click()
+    assert page.sounds["completed"].isHidden()
+
+
+def test_task_notifications(qtbot, settings, server, monkeypatch):
+    profiles.save_instance(settings, "local", server[0], "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.instance_settings.isEnabled)
+    message = Mock()
+    beep = Mock()
+    monkeypatch.setattr(window.tray, "show", Mock())
+    monkeypatch.setattr(window.tray, "showMessage", message)
+    monkeypatch.setattr(QApplication, "beep", beep)
+    window.app_settings_action.trigger()
+    page = window.app_settings
+    page.notifications["started"].click()
+    page.notifications["completed"].click()
+    page.sounds["completed"].click()
+    qtbot.waitUntil(window.poll.isActive)
+    message.assert_not_called()
+    jobs = [job("8", "RUNNING"), job("9", "RUNNING")]
+
+    def respond(url, key, query, variables, receive):
+        assert query == api.QUEUE
+        receive({"jobQueue": jobs})
+
+    monkeypatch.setattr(window.client, "send", respond)
+    window.tabs.setCurrentWidget(window.tasks)
+    message.assert_called_once_with("Task started", "Scan library")
+    beep.assert_not_called()
+    window.poll.timeout.emit()
+    assert message.call_count == 1
+    jobs[1]["status"] = "FINISHED"
+    window.poll.timeout.emit()
+    message.assert_called_with("Task completed", "Scan library")
+    beep.assert_called_once()
+    window.poll.timeout.emit()
+    assert message.call_count == 2
+    jobs.append(job("11", "FINISHED"))
+    window.poll.timeout.emit()
+    assert message.call_count == 4
+    assert beep.call_count == 2
+    window.app_settings_action.trigger()
+    page.notifications["completed"].click()
+    page.sounds["started"].click()
+    jobs.append(job("10", "RUNNING"))
+    jobs[0]["status"] = "FINISHED"
+    window.poll.timeout.emit()
+    assert message.call_count == 5
+    message.assert_called_with("Task started", "Scan library")
+    assert beep.call_count == 3
+    page.notifications["started"].click()
+    assert not window.poll.isActive()
+
+
 def test_tools_tabs(qtbot, settings, server):
     url, _ = server
     profiles.save_instance(settings, "local", url, "")
@@ -516,7 +603,7 @@ def test_layout_persists_on_close(qtbot, settings, server):
     window.show()
     qtbot.waitUntil(window.poll.isActive)
     window.resize(1150, 800)
-    window.settings_action.trigger()
+    window.settings_button.click()
     window.activity.close()
     window.tabs.tabBar().moveTab(1, 0)
     window.plugins_action.trigger()
@@ -853,7 +940,7 @@ def test_unsaved_settings(qtbot, settings, server, monkeypatch):
     profiles.save_instance(settings, "local", url, "")
     window = Window(settings)
     qtbot.addWidget(window)
-    window.settings_action.trigger()
+    window.settings_button.click()
     page = window.instance_settings
     qtbot.waitUntil(page.isEnabled)
     button = QMessageBox.StandardButton
@@ -869,7 +956,7 @@ def test_unsaved_settings(qtbot, settings, server, monkeypatch):
     assert parallel.value() == 3
     page.close_button.click()
     assert window.tabs.indexOf(page) == -1
-    window.settings_action.trigger()
+    window.settings_button.click()
     assert parallel.value() == 0
     assert not page.dirty
     parallel.setValue(3)
@@ -881,14 +968,16 @@ def test_unsaved_settings(qtbot, settings, server, monkeypatch):
     ]
     assert not any(r[2] == api.CONFIGURE_SCAN for r in requests)
     qtbot.waitUntil(page.isEnabled)
-    window.settings_action.trigger()
+    window.settings_button.click()
     page.scan_defaults.flags["rescan"].click()
     quit_app = Mock()
     monkeypatch.setattr(QApplication, "quit", quit_app)
     prompt.side_effect = [button.Cancel, button.Save]
-    window.quit_from_tray()
+    quit_action = window.menuBar().actions()[0].menu().actions()[-1]
+    assert quit_action.text() == "&Quit"
+    quit_action.trigger()
     quit_app.assert_not_called()
-    window.quit_from_tray()
+    quit_action.trigger()
     qtbot.waitUntil(lambda: quit_app.called)
     assert [r[3] for r in requests if r[2] == api.CONFIGURE_SCAN] == [
         {"scan": DEFAULTS | {"rescan": True}}
@@ -908,9 +997,10 @@ def test_management(qtbot, settings, server):
         "Tasks",
     ]
     tabs.tabBar().moveTab(1, 0)
-    window.settings_action.trigger()
-    window.settings_action.trigger()
+    window.settings_button.click()
+    window.settings_button.click()
     page = window.instance_settings
+    assert tabs.tabText(tabs.currentIndex()) == "Instance Settings"
     assert tabs.currentWidget() == page
     assert tabs.count() == 3
     qtbot.waitUntil(page.isEnabled)
@@ -987,7 +1077,7 @@ def test_activity_dock(qtbot, settings, server):
     assert window.logs.topLevelItem(0).text(2) == "Scan started"
     dock.close()
     assert not window.log_poll.isActive()
-    window.refresh_button.click()
+    window.refresh_logs()
     qtbot.waitUntil(window.poll.isActive)
     qtbot.waitUntil(window.instance_settings.isEnabled)
     assert [r[2] for r in requests].count(api.LOGS) == 1
@@ -1269,7 +1359,8 @@ def test_persistent_history(qtbot, settings, server, tmp_path):
     first = launch()
     first.show_logs([photo, video])
     first.show_logs([photo | {"time": later}, photo])
-    first.clear_cache_button.click()
+    first.instances_action.trigger()
+    first.instances_page.clear_cache.click()
     first.clear_output.click()
     assert len(first.history.rows) == 3
     first.close()
@@ -1456,6 +1547,103 @@ def test_queue_settings_filters(task_window):
     assert not window.select_all.isEnabled()
     combo.setCurrentText("All Tasks")
     assert visible() == {"8", "9"}
+
+
+def test_instances_tab(qtbot, server):
+    url, _ = server
+    settings = profiles.SessionSettings()
+    window = Window(settings)
+    qtbot.addWidget(window)
+    dock = window.instance_dock
+    assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.TopDockWidgetArea
+    assert dock.isAncestorOf(window.instances)
+    row = dock.widget().layout()
+    assert row.itemAt(1).widget() == window.launch_button
+    assert row.itemAt(2).widget() == window.settings_button
+    assert window.settings_button.text() == "Instance Settings"
+    assert all("Settings" not in action.text() for action in window.tools.actions())
+    page = window.instances_page
+    assert window.tabs.currentWidget() == page
+    assert not page.clear_cache.isEnabled()
+    assert not window.launch_button.isEnabled()
+    assert not window.settings_button.isEnabled()
+    page.close_button.click()
+    assert window.tabs.indexOf(page) == -1
+    assert not window.queue_page.isEnabled()
+    window.instances_action.trigger()
+    window.instances_action.trigger()
+    assert window.tabs.count() == 3
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    table = page.listing
+
+    def editor():
+        return next(item for item in table.findChildren(QLineEdit) if item.isVisible())
+
+    def edit(row, column):
+        pos = table.visualItemRect(table.item(row, column)).center()
+        qtbot.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+        qtbot.mouseDClick(table.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+        return editor()
+
+    page.add.click()
+    assert table.rowCount() == 1 and not window.instances.count()
+    qtbot.keyClicks(editor(), url + "/")
+    qtbot.keyClick(editor(), Qt.Key.Key_Tab)
+    assert editor().echoMode() == QLineEdit.EchoMode.Password
+    qtbot.keyClicks(editor(), "sample")
+    qtbot.keyClick(editor(), Qt.Key.Key_Tab)
+    qtbot.waitUntil(window.instance_settings.isEnabled)
+    first = window.instances.currentData()
+    assert table.item(0, 0).text() == url
+    assert table.item(0, 1).text() and "sample" not in table.item(0, 1).text()
+    assert profiles.credentials(settings, first) == "sample"
+    assert window.queue_page.isEnabled()
+    assert page.clear_cache.isEnabled()
+    field = edit(0, 0)
+    field.selectAll()
+    qtbot.keyClicks(field, url + "/second")
+    qtbot.keyClick(field, Qt.Key.Key_Return)
+    qtbot.waitUntil(lambda: window.instances.currentText() == url + "/second")
+    qtbot.waitUntil(window.instance_settings.isEnabled)
+    assert window.instances.currentData() == first
+    assert profiles.credentials(settings, first) == ""
+    page.add.click()
+    qtbot.keyClick(editor(), Qt.Key.Key_Escape)
+    assert table.rowCount() == 1
+    page.add.click()
+    qtbot.keyClicks(editor(), url)
+    qtbot.keyClick(editor(), Qt.Key.Key_Return)
+    qtbot.waitUntil(lambda: window.instances.count() == 2)
+    qtbot.waitUntil(window.instance_settings.isEnabled)
+    field = edit(0, 1)
+    qtbot.keyClicks(field, "newkey")
+    qtbot.keyClick(field, Qt.Key.Key_Return)
+    qtbot.waitUntil(lambda: profiles.credentials(settings, first) == "newkey")
+    assert window.instances.currentData() == first
+    window.instances.setCurrentIndex(1)
+    assert table.currentRow() == 1
+    page.remove.click()
+    page.cancel.click()
+    assert window.instances.count() == 2
+    page.remove.click()
+    page.confirm.click()
+    assert window.instances.currentData() == first
+    assert page.listing.currentIndex().data() == url + "/second"
+    page.remove.click()
+    page.confirm.click()
+    assert not window.instances.count()
+    assert not settings.contains("current")
+    assert table.rowCount() == 0
+    assert page.add.isEnabled()
+    window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+    window.close()
+    reopened = Window(settings)
+    qtbot.addWidget(reopened)
+    assert (
+        reopened.dockWidgetArea(reopened.instance_dock)
+        == Qt.DockWidgetArea.LeftDockWidgetArea
+    )
 
 
 def test_instances(qtbot, settings, server, monkeypatch):
@@ -2736,7 +2924,7 @@ def test_date_cache_across_launches(
     media.unlink()
     second = launch()
     assert second.paths.local_stats["/media"].times[0] == original
-    second.refresh_button.click()
+    second.refresh_current()
     qtbot.waitUntil(lambda: "/media" in second.paths.local_stats)
     assert read.call_count == 2
     assert sum(r[2] == api.FOLDER_TIMES for r in requests) == 1
@@ -2747,7 +2935,8 @@ def test_date_cache_across_launches(
     assert read.call_count == 4
     assert not third.paths.local_stats["/media"].times
     assert sum(r[2] == api.FOLDER_TIMES for r in requests) == 2
-    third.clear_cache_button.click()
+    third.instances_action.trigger()
+    third.instances_page.clear_cache.click()
     assert not third.paths.local_stats
     assert third.paths.mappings.table.topLevelItemCount() == 1
     assert read.call_count == 4

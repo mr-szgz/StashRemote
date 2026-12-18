@@ -41,7 +41,7 @@ from .date_store import DateStore
 from .dates import ModificationDates
 from .history import History
 from .instance import Instance
-from .management import InstanceSettings, Plugins
+from .management import ApplicationSettings, InstanceSettings, Plugins
 from .paths import (
     Paths,
     folder_path,
@@ -51,7 +51,7 @@ from .paths import (
     path_mappings,
 )
 from .performers import Performers, QuickTagScenes
-from .profiles import APP, SessionSettings, credentials, edit_instance, preferences
+from .profiles import APP, Instances, SessionSettings, credentials, preferences
 from .properties import PropertyList, list_rows, list_summary
 from .tasks import Tasks, task_properties
 from .updates import UpdateDialog
@@ -258,52 +258,42 @@ class Window(QMainWindow):
         self.tray.setToolTip(APP)
         tray_menu = QMenu(self)
         tray_menu.addAction(f"Show {APP}", self.restore_from_tray)
-        tray_menu.addAction("Quit", self.quit_from_tray)
+        tray_menu.addAction("Quit", self.quit_app)
         self.tray.setContextMenu(tray_menu)
         self.tray.activated.connect(self.tray_activated)
         self.resize(1320, 720)
         self.settings_serial = 0
         self.serial = 0
         self.poll = QTimer(self, singleShot=True, interval=3000)
-        self.poll.timeout.connect(self.refresh)
+        self.poll.timeout.connect(self.refresh_queue)
         self.log_serial = 0
         self.log_poll = QTimer(self, singleShot=True, interval=3000)
         self.log_poll.timeout.connect(self.refresh_logs)
 
-        menu = self.menuBar().addMenu("&Instance")
-        menu.addAction("&Add...", lambda: self.edit(None))
-        self.edit_action = menu.addAction(
-            "&Edit...", lambda: self.edit(self.instances.currentData())
-        )
-        self.remove_action = menu.addAction("&Remove...", self.remove)
-        self.settings_action = menu.addAction("&Settings", self.open_settings)
         self.add_themes()
 
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-        row = QHBoxLayout()
-        layout.addLayout(row)
+        self.instance_dock = QDockWidget("Instance", self)
+        self.instance_dock.setObjectName("instance")
+        selector = QWidget()
+        self.instance_dock.setWidget(selector)
+        row = QHBoxLayout(selector)
         self.instances = QComboBox()
         self.instances.setAccessibleName("Instance")
         self.instances.currentIndexChanged.connect(self.switch)
         row.addWidget(self.instances, 1)
-        self.refresh_button = QPushButton("Refresh")
-        self.refresh_button.clicked.connect(self.refresh_current)
-        self.refresh_button.clicked.connect(self.refresh_logs)
-        self.refresh_button.clicked.connect(self.refresh_settings)
-        row.addWidget(self.refresh_button)
-        self.clear_cache_button = QPushButton("Clear Cache")
-        self.clear_cache_button.clicked.connect(self.clear_cache)
-        row.addWidget(self.clear_cache_button)
         self.launch_button = QPushButton("Launch")
         self.launch_button.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(self.instances.currentText()))
         )
         row.addWidget(self.launch_button)
+        self.settings_button = QPushButton("Instance Settings")
+        self.settings_button.clicked.connect(self.open_settings)
+        row.addWidget(self.settings_button)
+        self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.instance_dock)
+        self.instances_page = Instances(self)
         self.tabs = QTabWidget()
         self.tabs.setMovable(True)
-        layout.addWidget(self.tabs)
+        self.setCentralWidget(self.tabs)
         self.queue_page = QWidget()
         self.tabs.addTab(self.queue_page, "Queue")
         self.plugins = Plugins(self.mutate)
@@ -414,6 +404,14 @@ class Window(QMainWindow):
         self.setCorner(
             Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea
         )
+        self.app_settings = ApplicationSettings(settings)
+        self.app_settings.notifications_changed.connect(self.notifications_changed)
+        file_menu = self.menuBar().addMenu("&File")
+        self.app_settings_action = self.add_tab_action(
+            file_menu, self.app_settings, "Application Settings"
+        )
+        file_menu.addSeparator()
+        file_menu.addAction("&Quit", self.quit_app)
         view = self.menuBar().addMenu("&View")
         view.addAction("&Theme…", self.show_theme)
         self.minimize_to_tray_action = view.addAction("&Minimize to Tray")
@@ -424,14 +422,20 @@ class Window(QMainWindow):
         self.minimize_to_tray_action.toggled.connect(
             lambda checked: settings.setValue("minimizeToTray", checked)
         )
+        view.addAction(self.instance_dock.toggleViewAction())
         view.addAction(self.activity.toggleViewAction())
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.details)
         view.addAction(self.details.toggleViewAction())
         self.resizeDocks([self.details], [340], Qt.Orientation.Horizontal)
         self.tools = self.menuBar().addMenu("&Tools")
-        self.plugins_action = self.add_tool(self.plugins, "Plugins")
-        self.paths_action = self.add_tool(self.paths, "Paths")
-        self.performers_action = self.add_tool(self.performers, "Performers")
+        self.instances_action = self.add_tab_action(
+            self.tools, self.instances_page, "Instances"
+        )
+        self.plugins_action = self.add_tab_action(self.tools, self.plugins, "Plugins")
+        self.paths_action = self.add_tab_action(self.tools, self.paths, "Paths")
+        self.performers_action = self.add_tab_action(
+            self.tools, self.performers, "Performers"
+        )
         self.quick_tag_action = self.tools.addAction(
             "Quick Tag Scenes", lambda: self.open_quick_tag()
         )
@@ -459,12 +463,16 @@ class Window(QMainWindow):
         self.tabs.currentChanged.connect(self.refresh)
         self.activity.visibilityChanged.connect(self.refresh_logs)
         self.load_instances()
+        if self.app_settings.notifications_enabled():
+            self.tray.show()
 
-    def add_tool(self, page, title):
+    def add_tab_action(self, menu, page, title):
         def close():
+            if page == self.instances_page:
+                page.reset()
             self.tabs.removeTab(self.tabs.indexOf(page))
 
-        return self.tools.addAction(title, lambda: self.open_tab(page, title, close))
+        return menu.addAction(title, lambda: self.open_tab(page, title, close))
 
     def open_tab(self, page, title, on_close):
         if self.tabs.indexOf(page) < 0:
@@ -483,7 +491,7 @@ class Window(QMainWindow):
         self.tabs.setCurrentWidget(page)
 
     def open_settings(self):
-        self.open_tab(self.instance_settings, "Settings", self.close_settings)
+        self.open_tab(self.instance_settings, "Instance Settings", self.close_settings)
 
     def close_settings(self):
         if self.confirm_settings(self.close_settings):
@@ -570,10 +578,11 @@ class Window(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
-        self.tray.hide()
+        if not self.app_settings.notifications_enabled():
+            self.tray.hide()
 
-    def quit_from_tray(self):
-        if self.confirm_settings(self.quit_from_tray) and self.close():
+    def quit_app(self):
+        if self.confirm_settings(self.quit_app) and self.close():
             QApplication.quit()
 
     def closeEvent(self, event):
@@ -657,42 +666,35 @@ class Window(QMainWindow):
         self.settings.sync()
 
     def load_instances(self):
-        self.instances.blockSignals(True)
-        self.instances.clear()
-        self.settings.beginGroup("instances")
-        for uid in self.settings.childGroups():
-            self.instances.addItem(self.settings.value(uid + "/url"), uid)
-        self.settings.endGroup()
-        if self.instances.count():
-            self.instances.setCurrentIndex(
-                self.instances.findData(self.settings.value("current"))
-            )
-        self.instances.blockSignals(False)
+        with QSignalBlocker(self.instances):
+            self.instances.clear()
+            self.settings.beginGroup("instances")
+            for uid in self.settings.childGroups():
+                self.instances.addItem(self.settings.value(uid + "/url"), uid)
+            self.settings.endGroup()
+            if self.instances.count():
+                self.instances.setCurrentIndex(
+                    self.instances.findData(self.settings.value("current"))
+                )
+        self.instances_page.load()
         self.switch()
 
-    def edit(self, uid):
-        if edit_instance(self, self.settings, uid):
-            self.load_instances()
-
-    def remove(self):
-        if (
-            QMessageBox.question(
-                self, "Remove instance", f"Remove {self.instances.currentText()}?"
-            )
-            == QMessageBox.StandardButton.Yes
-        ):
-            uid = self.instances.currentData()
-            path = f"instances/{uid}"
-            token = self.settings.value(path + "/credential")
-            if token:
-                keyring.delete_password(APP, token)
-            if self.dates.store:
-                self.dates.store.clear()
-            self.history.store.remove(uid)
-            self.settings.remove(path)
-            self.instances.removeItem(self.instances.currentIndex())
+    def remove_instance(self):
+        uid = self.instances.currentData()
+        path = f"instances/{uid}"
+        token = self.settings.value(path + "/credential")
+        if token:
+            keyring.delete_password(APP, token)
+        if self.dates.store:
+            self.dates.store.clear()
+        self.history.store.remove(uid)
+        self.settings.remove(path)
+        with QSignalBlocker(self.instances_page.listing):
+            self.instances_page.listing.removeRow(self.instances.currentIndex())
+        self.instances.removeItem(self.instances.currentIndex())
 
     def switch(self):
+        self.job_states = None
         self.serial += 1
         self.poll.stop()
         self.paths.reset()
@@ -713,17 +715,16 @@ class Window(QMainWindow):
         self.plugins.search.clear()
         self.plugins.enabled_filter.setCurrentIndex(-1)
         active = self.instances.currentIndex() >= 0
-        for widget in (
-            self.settings_action,
-            self.edit_action,
-            self.remove_action,
-            self.refresh_button,
-            self.clear_cache_button,
-            self.launch_button,
-            *self.tools.actions(),
-            self.tabs,
-        ):
-            widget.setEnabled(active)
+        self.launch_button.setEnabled(active)
+        self.settings_button.setEnabled(active)
+        for action in self.tools.actions():
+            if action != self.instances_action:
+                action.setEnabled(active)
+        if not active:
+            self.instances_action.trigger()
+        for index in range(self.tabs.count()):
+            if self.tabs.widget(index) not in (self.instances_page, self.app_settings):
+                self.tabs.setTabEnabled(index, active)
         if active:
             uid = self.instances.currentData()
             self.settings.setValue("current", uid)
@@ -735,6 +736,7 @@ class Window(QMainWindow):
             self.refresh()
         else:
             self.settings.remove("current")
+        self.instances_page.reset()
         self.refresh_logs()
         self.refresh_settings()
 
@@ -815,11 +817,63 @@ class Window(QMainWindow):
             self.paths.mappings.load(self.instances.currentData())
         self.refresh()
 
+    def notifications_changed(self):
+        if self.app_settings.notifications_enabled():
+            self.tray.show()
+        else:
+            self.job_states = None
+            if self.isVisible():
+                self.tray.hide()
+        self.refresh()
+
+    def notify_tasks(self, jobs):
+        states = {(job["id"], job["addTime"]): job["status"] for job in jobs}
+        if self.job_states is not None:
+            for job in jobs:
+                previous = self.job_states.get((job["id"], job["addTime"]))
+                status = job["status"]
+                if previous == status:
+                    continue
+                if previous in (None, "READY") and (
+                    status == "RUNNING" or job["startTime"]
+                ):
+                    self.notify_task("started", job)
+                if status == "FINISHED":
+                    self.notify_task("completed", job)
+        self.job_states = states
+
+    def notify_task(self, event, job):
+        prefs = self.app_settings
+        if prefs.notifications[event].isChecked():
+            self.tray.showMessage(f"Task {event}", job["description"])
+            if prefs.sounds[event].isChecked():
+                QApplication.beep()
+
+    def refresh_queue(self):
+        serial = self.serial
+
+        def receive(data):
+            if serial != self.serial:
+                return
+            jobs = data["jobQueue"]
+            if self.app_settings.notifications_enabled():
+                self.notify_tasks(jobs)
+            if self.tabs.currentWidget() == self.queue_page:
+                self.tasks.match_queue(jobs)
+                self.show_queue(jobs)
+            self.poll.start()
+
+        self.client.send(self.instances.currentText(), self.key, api.QUEUE, {}, receive)
+
     def refresh(self):
         self.poll.stop()
         self.serial += 1
         serial = self.serial
         page = self.tabs.currentWidget()
+        if self.instances.currentIndex() < 0:
+            return
+        if page == self.queue_page or self.app_settings.notifications_enabled():
+            self.refresh_queue()
         if page == self.performers and self.performers.query is None:
             self.performers.refresh()
             return
@@ -833,35 +887,17 @@ class Window(QMainWindow):
             else:
                 self.paths.refresh_expired()
             return
-        if page in (
-            self.tasks,
-            self.performers,
-            self.quick_tag,
-            self.instance_settings,
-        ):
-            return
-        query = api.QUEUE if page == self.queue_page else api.PLUGINS
-        if page != self.queue_page:
+        if page == self.plugins:
             page.setEnabled(False)
 
-        def receive(data):
-            if serial != self.serial:
-                return
-            if page == self.queue_page:
-                self.tasks.match_queue(data["jobQueue"])
-                self.show_queue(data["jobQueue"])
-                self.poll.start()
-            else:
-                page.setEnabled(True)
-                page.load(data)
+            def receive(data):
+                if serial == self.serial:
+                    page.setEnabled(True)
+                    page.load(data)
 
-        self.client.send(
-            self.instances.currentText(),
-            self.key,
-            query,
-            {},
-            receive,
-        )
+            self.client.send(
+                self.instances.currentText(), self.key, api.PLUGINS, {}, receive
+            )
 
     def show_queue(self, jobs):
         now = datetime.now(UTC)
@@ -1108,10 +1144,12 @@ class Window(QMainWindow):
     def mutate(self, query, variables, *, draft_path=None, on_saved=None):
         self.poll.stop()
         self.serial += 1
+        self.instance_dock.setEnabled(False)
         self.centralWidget().setEnabled(False)
         self.menuBar().setEnabled(False)
 
         def complete(data):
+            self.instance_dock.setEnabled(True)
             self.centralWidget().setEnabled(True)
             self.menuBar().setEnabled(True)
             if on_saved:
@@ -1141,6 +1179,4 @@ def main():
     window = Window(preferences(no_profile="--no-profile" in sys.argv[1:]))
     instance.activated.connect(window.restore_from_tray)
     window.show()
-    if not window.instances.count():
-        window.edit(None)
     return app.exec()

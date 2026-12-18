@@ -404,7 +404,7 @@ class QuickTagScenes(QWidget):
             self.host.performers.menu,
             self.host.instances,
             self.host.menuBar(),
-            self.host.refresh_button,
+            self.host.instances_page,
         )
         for control in controls:
             control.setEnabled(False)
