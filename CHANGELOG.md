@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-17
+
+### Changed
+
+- Shortened labels in **Clean generated files** and removed tooltips that repeated folder paths.
+- Linked to StashApp and its documentation in the README.
+
+### Fixed
+
+- Fixed excessive spacing between checkboxes in **Scan library**, **Clean library**, and **Clean generated files**. When selecting paths, resizing the dialog now gives extra space to the folder list.
+
 ## [0.4.0] - 2026-12-17
 
 ### Changed
