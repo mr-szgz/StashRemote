@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added a **Create a Start Menu shortcut** checkbox to the Windows installer. It’s selected by default.
+
 ## [0.5.0] - 2026-12-17
 
 ### Added

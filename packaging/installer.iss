@@ -34,10 +34,11 @@ Source: "https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nu
 Source: "..\dist\installer\StashRemote-Setup-{#Version}.pyz"; DestDir: "{app}"; DestName: "bootstrap.pyz"; Flags: ignoreversion; AfterInstall: InstallPackages
 
 [Tasks]
+Name: "startmenuicon"; Description: "Create a &Start Menu shortcut"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Icons]
-Name: "{autoprograms}\{#Product}"; Filename: "{app}\runtime\tools\pythonw.exe"; Parameters: "-I ""{app}\bootstrap.pyz"" --run{#LaunchOptions}"; WorkingDir: "{app}"; IconFilename: "{app}\stashremote.ico"; Check: Installed
+Name: "{autoprograms}\{#Product}"; Filename: "{app}\runtime\tools\pythonw.exe"; Parameters: "-I ""{app}\bootstrap.pyz"" --run{#LaunchOptions}"; WorkingDir: "{app}"; IconFilename: "{app}\stashremote.ico"; Tasks: startmenuicon; Check: Installed
 Name: "{autodesktop}\{#Product}"; Filename: "{app}\runtime\tools\pythonw.exe"; Parameters: "-I ""{app}\bootstrap.pyz"" --run{#LaunchOptions}"; WorkingDir: "{app}"; IconFilename: "{app}\stashremote.ico"; Tasks: desktopicon; Check: Installed
 
 [Run]
