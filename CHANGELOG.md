@@ -11,11 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added a Tasks tab to save, edit, and queue local drafts for each Stash instance.
 - Added Move to Drafts to cancel a ready or running database optimization or a generation job tracked by StashRemote and append it to the draft list.
+- Added indexed item counts and relative modification times beside folders in the scan and cleanup path pickers.
 
 ### Changed
 
 - Replaced the Queue Task menu with individual buttons on the Tasks tab.
 - Made each task dialog remember its size, position, and last settings per Stash instance across restarts.
+- Made Save always create or update a local draft and moved Queue to the Tasks list.
+- Changed generation and optimization buttons to create drafts directly.
 
 ## [0.1.0] - 2026-12-17
 

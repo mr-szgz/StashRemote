@@ -32,6 +32,24 @@ query ScanSettings {
 }
 """
 DIRECTORY = "query Folders($path: String!) { directory(path: $path) { directories } }"
+
+
+def folder_details(paths):
+    variables = {f"path{i}": path for i, path in enumerate(paths)}
+    arguments = ", ".join(f"${key}: String!" for key in variables)
+    fields = []
+    for i, key in enumerate(variables):
+        criterion = f"{{value: ${key}, modifier: EQUALS}}"
+        fields.append(
+            f"folder{i}: findFolders(folder_filter: {{path: {criterion}}}, "
+            "filter: {per_page: 1}) { folders { mod_time sub_folders { id } } }"
+        )
+        fields.append(
+            f"files{i}: findFiles(file_filter: {{dir: {criterion}}}) {{ count }}"
+        )
+    return f"query FolderDetails({arguments}) {{ {' '.join(fields)} }}", variables
+
+
 TASKS = {
     "Generate previews": "mutation Previews { metadataGenerate(input: {previews: true}) }",
     "Generate sprites": "mutation Sprites { metadataGenerate(input: {sprites: true}) }",

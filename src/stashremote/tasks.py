@@ -1,7 +1,10 @@
 import json
+from datetime import UTC, datetime
+from itertools import batched
 from time import time_ns
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, Qt
+from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer
+from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -11,6 +14,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -51,6 +55,24 @@ GENERATED_OPTIONS = {
 }
 
 
+def folder_summary(count, seconds):
+    items = "item" if count == 1 else "items"
+    for size, unit in (
+        (2592000, "month"),
+        (604800, "week"),
+        (86400, "day"),
+        (3600, "hour"),
+        (60, "minute"),
+    ):
+        if seconds >= size:
+            amount = int(seconds // size)
+            age = f"{amount} {unit}{'s' if amount != 1 else ''} ago"
+            break
+    else:
+        age = "just now"
+    return f"({count:,} {items}, modified {age})"
+
+
 class Tasks(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -61,10 +83,18 @@ class Tasks(QWidget):
         layout.addLayout(grid)
         self.buttons = {}
         for i, title in enumerate(TASKS):
-            button = QPushButton(title + "...")
-            button.clicked.connect(
-                lambda checked=False, name=title: self.open_task(name)
-            )
+            if title in api.TASKS:
+                button = QPushButton(title)
+                button.clicked.connect(
+                    lambda checked=False, name=title: self.save(
+                        {"title": name, "checks": {}}
+                    )
+                )
+            else:
+                button = QPushButton(title + "...")
+                button.clicked.connect(
+                    lambda checked=False, name=title: self.open_task(name)
+                )
             grid.addWidget(button, i // 4, i % 4)
             self.buttons[title] = button
         self.drafts = QTreeWidget()
@@ -74,13 +104,51 @@ class Tasks(QWidget):
         layout.addWidget(self.drafts)
         self.edit_button = QPushButton("Edit draft...")
         self.edit_button.clicked.connect(self.edit)
-        self.edit_button.setEnabled(False)
-        self.drafts.itemSelectionChanged.connect(
-            lambda: self.edit_button.setEnabled(bool(self.drafts.selectedItems()))
-        )
-        layout.addWidget(self.edit_button, alignment=Qt.AlignmentFlag.AlignRight)
+        self.queue_button = QPushButton("Queue")
+        self.queue_button.clicked.connect(self.queue_selected)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(self.edit_button)
+        actions.addWidget(self.queue_button)
+        layout.addLayout(actions)
+        self.drafts.itemSelectionChanged.connect(self.selection)
+        self.selection()
 
-    def load(self, uid):
+    def selection(self):
+        items = self.drafts.selectedItems()
+        self.edit_button.setEnabled(bool(items) and items[0].text(0) not in api.TASKS)
+        self.queue_button.setEnabled(bool(items))
+
+    def queue_selected(self):
+        item = self.drafts.currentItem()
+        path = f"{self.group}/{item.data(0, Qt.ItemDataRole.UserRole)}"
+        draft = json.loads(self.settings.value(path))
+        title = draft["title"]
+        operation = TASKS[title]
+        if (
+            operation in (api.CLEAN, api.CLEAN_GENERATED)
+            and not draft["checks"]["dryRun"]
+        ):
+            text = (
+                "Delete orphaned generated files?"
+                if operation == api.CLEAN_GENERATED
+                else "Remove library entries for missing files?"
+            )
+            if (
+                QMessageBox.question(
+                    self,
+                    title,
+                    text,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                != QMessageBox.StandardButton.Yes
+            ):
+                return
+        variables = {} if title in api.TASKS else {"input": task_options(draft)}
+        self.host.mutate(operation, variables, task_title=title, draft_path=path)
+
+    def load(self, uid, selected=None):
         self.group = f"instances/{uid}/drafts"
         self.drafts.clear()
         self.settings.beginGroup(self.group)
@@ -89,6 +157,8 @@ class Tasks(QWidget):
             paths = ", ".join(draft["paths"]) if "paths" in draft else ""
             item = QTreeWidgetItem(self.drafts, [draft["title"], draft["saved"], paths])
             item.setData(0, Qt.ItemDataRole.UserRole, key)
+            if key == selected:
+                self.drafts.setCurrentItem(item)
         self.settings.endGroup()
         self.drafts.sortItems(1, Qt.SortOrder.AscendingOrder)
         for column in (0, 1):
@@ -96,13 +166,16 @@ class Tasks(QWidget):
 
     def edit(self):
         item = self.drafts.currentItem()
-        self.open_task(item.text(0), item.data(0, Qt.ItemDataRole.UserRole))
+        if self.edit_button.isEnabled():
+            self.open_task(item.text(0), item.data(0, Qt.ItemDataRole.UserRole))
 
     def save(self, draft, key=None):
         draft["saved"] = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
-        self.settings.setValue(f"{self.group}/{key or time_ns()}", json.dumps(draft))
+        if key is None:
+            key = str(time_ns())
+        self.settings.setValue(f"{self.group}/{key}", json.dumps(draft))
         self.settings.sync()
-        self.load(self.host.instances.currentData())
+        self.load(self.host.instances.currentData(), key)
 
     def open_task(self, title, key=None):
         path = f"{self.group}/{key}"
@@ -113,7 +186,6 @@ class Tasks(QWidget):
         state = None
         if key:
             state = json.loads(self.settings.value(path))
-            state["saveDraft"] = True
             if "paths" in state:
                 state.update(scope=int(bool(state["paths"])), pathText="", expanded=[])
         elif self.settings.contains(state_key):
@@ -137,19 +209,7 @@ class Tasks(QWidget):
                 self.settings.setValue(state_key, json.dumps(dialog.form_state()))
             self.settings.sync()
 
-        def submit():
-            if dialog.save_draft.isChecked():
-                self.save(dialog.snapshot(), key)
-            else:
-                variables = {} if title in api.TASKS else {"input": dialog.options()}
-                window.mutate(
-                    operation,
-                    variables,
-                    task_title=title,
-                    draft_path=path if key else None,
-                )
-
-        dialog.accepted.connect(submit)
+        dialog.accepted.connect(lambda: self.save(dialog.snapshot(), key))
         dialog.finished.connect(remember)
         dialog.open()
 
@@ -170,9 +230,9 @@ class TaskDialog(QDialog):
         self.paths = {}
         self.body = QVBoxLayout(self)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.submit = buttons.addButton("Queue", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.submit = buttons.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.rejected.connect(self.reject)
-        buttons.accepted.connect(self.confirm)
+        buttons.accepted.connect(self.accept)
 
         if operation in (api.SCAN, api.CLEAN):
             self.add_scope()
@@ -192,11 +252,6 @@ class TaskDialog(QDialog):
             dry = self.checkbox("dryRun", "Dry run")
             dry.setChecked(True)
             self.body.addWidget(dry)
-        self.save_draft = QCheckBox("Save as draft")
-        self.save_draft.toggled.connect(
-            lambda checked: self.submit.setText("Save" if checked else "Queue")
-        )
-        self.body.addWidget(self.save_draft)
         self.body.addWidget(buttons)
         self.update_submit()
         if operation in (api.SCAN, api.CLEAN):
@@ -212,7 +267,6 @@ class TaskDialog(QDialog):
 
     def form_state(self):
         state = self.snapshot()
-        state["saveDraft"] = self.save_draft.isChecked()
         if self.operation in (api.SCAN, api.CLEAN):
             state["scope"] = self.scope.currentIndex()
             state["paths"] = self.selected_paths()
@@ -247,7 +301,6 @@ class TaskDialog(QDialog):
             self.restoreGeometry(self.saved_geometry)
 
     def restore_fields(self):
-        self.save_draft.setChecked(self.state["saveDraft"])
         for field, value in self.state["checks"].items():
             self.checks[field].setChecked(value)
         if self.operation in (api.SCAN, api.CLEAN):
@@ -311,7 +364,16 @@ class TaskDialog(QDialog):
         layout = QVBoxLayout(self.picker)
         layout.setContentsMargins(0, 0, 0, 0)
         self.tree = QTreeWidget()
+        self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.pending_paths = []
+        self.folder_stats = {}
+        self.details_timer = QTimer(self, singleShot=True)
+        self.details_timer.timeout.connect(self.load_details)
+        self.age_timer = QTimer(self, interval=60000)
+        self.age_timer.timeout.connect(self.update_ages)
         self.tree.setMinimumHeight(160)
         self.tree.setUniformRowHeights(True)
         self.tree.itemExpanded.connect(self.expand_path)
@@ -334,6 +396,12 @@ class TaskDialog(QDialog):
 
     def change_scope(self, index):
         self.picker.setVisible(index == 1)
+        if index == 1:
+            self.details_timer.start()
+            self.update_ages()
+            self.age_timer.start()
+        else:
+            self.age_timer.stop()
         self.update_submit()
         self.adjustSize()
 
@@ -358,8 +426,49 @@ class TaskDialog(QDialog):
         item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
         with QSignalBlocker(self.tree):
             item.setCheckState(0, Qt.CheckState.Unchecked)
+            item.setForeground(
+                1, self.tree.palette().brush(QPalette.ColorRole.PlaceholderText)
+            )
         self.paths[path] = item
+        self.pending_paths.append(path)
+        if self.scope.currentIndex() == 1:
+            self.details_timer.start()
         return item
+
+    def load_details(self):
+        for paths in batched(self.pending_paths, 25):
+            query, variables = api.folder_details(paths)
+            self.client.send(
+                self.url,
+                self.key,
+                query,
+                variables,
+                lambda data, batch=paths: self.show_details(batch, data),
+            )
+        self.pending_paths.clear()
+
+    def show_details(self, paths, data):
+        with QSignalBlocker(self.tree):
+            for i, path in enumerate(paths):
+                folders = data[f"folder{i}"]["folders"]
+                if folders:
+                    folder = folders[0]
+                    count = data[f"files{i}"]["count"] + len(folder["sub_folders"])
+                    self.folder_stats[path] = (
+                        count,
+                        datetime.fromisoformat(folder["mod_time"]),
+                    )
+                else:
+                    self.paths[path].setText(1, "(not indexed)")
+        self.update_ages()
+
+    def update_ages(self):
+        now = datetime.now(UTC)
+        with QSignalBlocker(self.tree):
+            for path, (count, modified) in self.folder_stats.items():
+                self.paths[path].setText(
+                    1, folder_summary(count, (now - modified).total_seconds())
+                )
 
     def expand_path(self, item):
         if (
@@ -418,44 +527,19 @@ class TaskDialog(QDialog):
             enabled = True
         self.submit.setEnabled(enabled)
 
-    def options(self):
-        values = {field: check.isChecked() for field, check in self.checks.items()}
-        if self.operation in (api.SCAN, api.CLEAN) and self.scope.currentIndex() == 1:
-            values["paths"] = self.selected_paths()
-        if self.operation == api.SCAN:
-            if self.time_mode.currentIndex() == 1:
-                values["filter"] = {
-                    "minModTime": self.since.dateTime()
-                    .toUTC()
-                    .toString(Qt.DateFormat.ISODate)
-                }
-            elif self.time_mode.currentIndex() == 2:
-                minutes = (
-                    self.duration.value() * (60, 1, 1440)[self.units.currentIndex()]
-                )
-                values["filter"] = {"minModTime": f"<{minutes}m"}
-        return values
 
-    def confirm(self):
-        if (
-            not self.save_draft.isChecked()
-            and "dryRun" in self.checks
-            and not self.checks["dryRun"].isChecked()
-        ):
-            text = (
-                "Delete orphaned generated files?"
-                if self.operation == api.CLEAN_GENERATED
-                else "Remove library entries for missing files?"
-            )
-            if (
-                QMessageBox.question(
-                    self,
-                    self.windowTitle(),
-                    text,
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
-                != QMessageBox.StandardButton.Yes
-            ):
-                return
-        self.accept()
+def task_options(draft):
+    values = draft["checks"].copy()
+    if draft.get("paths"):
+        values["paths"] = draft["paths"]
+    if "time" in draft:
+        time = draft["time"]
+        if time["mode"] == 1:
+            since = QDateTime.fromMSecsSinceEpoch(time["since"])
+            values["filter"] = {
+                "minModTime": since.toUTC().toString(Qt.DateFormat.ISODate)
+            }
+        elif time["mode"] == 2:
+            minutes = time["duration"] * (60, 1, 1440)[time["units"]]
+            values["filter"] = {"minModTime": f"<{minutes}m"}
+    return values

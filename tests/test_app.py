@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -12,7 +13,13 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from stashremote import api, profiles
 from stashremote.app import Window
-from stashremote.tasks import GENERATED_OPTIONS, SCAN_OPTIONS, TaskDialog
+from stashremote.tasks import (
+    GENERATED_OPTIONS,
+    SCAN_OPTIONS,
+    TaskDialog,
+    folder_summary,
+    task_options,
+)
 
 TIME = "2026-12-17T10:20:00Z"
 DEFAULTS = {
@@ -76,6 +83,18 @@ def server():
                 }
             elif query == api.DIRECTORY:
                 data = {"directory": {"directories": ["/media/subfolder"]}}
+            elif query.startswith("query FolderDetails("):
+                data = {}
+                modified = (
+                    datetime.now(UTC) - timedelta(hours=2, minutes=5)
+                ).isoformat()
+                for i, path in enumerate(body["variables"].values()):
+                    folder = {
+                        "mod_time": modified,
+                        "sub_folders": [{"id": "5"}] if path == "/media" else [],
+                    }
+                    data[f"folder{i}"] = {"folders": [] if path == "/new" else [folder]}
+                    data[f"files{i}"] = {"count": 3 if path == "/media" else 0}
             elif query == api.CLEAN:
                 data = {"metadataClean": "11"}
             elif query == api.CLEAN_GENERATED:
@@ -172,7 +191,7 @@ def test_tasks(qtbot, settings, server, monkeypatch):
     assert requests[-2][2:] == (api.STOP, {"id": "9"})
     window.tabs.setCurrentWidget(window.tasks)
     window.tasks.buttons["Generate previews"].click()
-    window.findChild(TaskDialog).submit.click()
+    window.tasks.queue_button.click()
     qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (api.TASKS["Generate previews"], {})
     window.remove()
@@ -592,12 +611,13 @@ def task_window(qtbot, settings, server, monkeypatch):
 
 
 def test_move_to_drafts(qtbot, task_window):
-    window, requests, open_dialog = task_window
+    window, requests, _ = task_window
     tasks = window.tasks
     tasks.save({"title": "Generate covers", "checks": {}})
     for index, title in enumerate(api.TASKS, start=3):
-        dialog = open_dialog(index)
-        dialog.submit.click()
+        window.tabs.setCurrentWidget(tasks)
+        tasks.buttons[title].click()
+        tasks.queue_button.click()
         qtbot.waitUntil(window.poll.isActive)
         window.switch()
         qtbot.waitUntil(window.poll.isActive)
@@ -623,20 +643,18 @@ def test_move_to_drafts(qtbot, task_window):
 
 
 def test_instance_task_drafts(qtbot, task_window):
-    window, requests, open_dialog = task_window
+    window, requests, _ = task_window
     drafts = window.tasks.drafts
-    for index, (title, query) in enumerate(api.TASKS.items(), start=3):
-        dialog = open_dialog(index)
-        assert dialog.windowTitle() == title
-        dialog.save_draft.click()
-        dialog.submit.click()
+    window.tabs.setCurrentWidget(window.tasks)
+    assert not window.tasks.queue_button.isEnabled()
+    for title, query in api.TASKS.items():
+        window.tabs.setCurrentWidget(window.tasks)
+        window.tasks.buttons[title].click()
         assert drafts.topLevelItemCount() == 1
-        assert drafts.topLevelItem(0).text(0) == title
-        drafts.setCurrentItem(drafts.topLevelItem(0))
-        dialog = open_dialog(None)
-        assert dialog.windowTitle() == title
-        dialog.save_draft.click()
-        dialog.submit.click()
+        assert drafts.currentItem().text(0) == title
+        assert not window.tasks.edit_button.isEnabled()
+        assert not any(r[2] == query for r in requests)
+        window.tasks.queue_button.click()
         qtbot.waitUntil(window.poll.isActive)
         assert drafts.topLevelItemCount() == 0
         assert [r[3] for r in requests if r[2] == query] == [{}]
@@ -653,8 +671,7 @@ def test_scan_draft(qtbot, task_window):
     dialog.duration.setValue(3)
     dialog.units.setCurrentIndex(2)
     dialog.checks["rescan"].click()
-    expected = dialog.options()
-    dialog.save_draft.click()
+    expected = task_options(dialog.snapshot())
     assert dialog.submit.text() == "Save"
     dialog.submit.click()
     assert tasks.drafts.topLevelItemCount() == 1
@@ -664,18 +681,17 @@ def test_scan_draft(qtbot, task_window):
     tasks.load("local")
     tasks.drafts.setCurrentItem(tasks.drafts.topLevelItem(0))
     dialog = open_dialog(None)
-    assert dialog.options() == expected
+    assert task_options(dialog.snapshot()) == expected
     assert dialog.units.currentText() == "Days"
     dialog.time_mode.setCurrentIndex(1)
-    updated = dialog.options()
+    updated = task_options(dialog.snapshot())
     dialog.submit.click()
     assert tasks.drafts.topLevelItemCount() == 1
     tasks.drafts.setCurrentItem(tasks.drafts.topLevelItem(0))
     dialog = open_dialog(None)
-    assert dialog.options() == updated
-    dialog.save_draft.click()
-    assert dialog.submit.text() == "Queue"
-    dialog.submit.click()
+    assert task_options(dialog.snapshot()) == updated
+    dialog.reject()
+    tasks.queue_button.click()
     qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (api.SCAN, {"input": updated})
     assert window.tabs.currentWidget() == window.queue_page
@@ -687,7 +703,6 @@ def test_cleanup_draft(task_window, monkeypatch):
     dialog = open_dialog(2)
     dialog.checks["sprites"].click()
     dialog.checks["dryRun"].click()
-    dialog.save_draft.click()
     confirmations = []
 
     def decline(*args):
@@ -701,22 +716,51 @@ def test_cleanup_draft(task_window, monkeypatch):
     drafts.setCurrentItem(drafts.topLevelItem(0))
     dialog = open_dialog(None)
     assert dialog.checks["sprites"].isChecked()
-    dialog.save_draft.click()
     dialog.submit.click()
+    window.tasks.queue_button.click()
     assert confirmations == ["Delete orphaned generated files?"]
-    dialog.reject()
     assert drafts.topLevelItemCount() == 1
     assert not any(query == api.CLEAN_GENERATED for _, _, query, _ in requests)
+
+
+def test_folder_summary():
+    assert folder_summary(0, 20) == "(0 items, modified just now)"
+    assert folder_summary(1, 60) == "(1 item, modified 1 minute ago)"
+    assert folder_summary(2, 120) == "(2 items, modified 2 minutes ago)"
+    assert folder_summary(3, 86400) == "(3 items, modified 1 day ago)"
+    assert folder_summary(4, 14 * 86400) == "(4 items, modified 2 weeks ago)"
+    assert folder_summary(5, 90 * 86400) == "(5 items, modified 3 months ago)"
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_folder_details(qtbot, task_window, index):
+    _, requests, open_dialog = task_window
+    dialog = open_dialog(index)
+    dialog.scope.setCurrentIndex(1)
+    root = dialog.paths["/media"]
+    qtbot.waitUntil(lambda: bool(root.text(1)))
+    assert root.text(1) == "(4 items, modified 2 hours ago)"
+    assert root.foreground(1) != root.foreground(0)
+    assert dialog.paths["/other"].text(1) == "(0 items, modified 2 hours ago)"
+    assert requests[-1][2:] == api.folder_details(["/media", "/other"])
+    root.setExpanded(True)
+    qtbot.waitUntil(lambda: root.childCount() == 1 and bool(root.child(0).text(1)))
+    assert root.child(0).text(1) == "(0 items, modified 2 hours ago)"
+    dialog.path.setText("/new")
+    dialog.add_path()
+    qtbot.waitUntil(lambda: dialog.paths["/new"].text(1) == "(not indexed)")
+    assert task_options(dialog.snapshot())["paths"] == ["/new"]
+    dialog.reject()
 
 
 def test_scan_options(qtbot, task_window):
     window, requests, open_dialog = task_window
     dialog = open_dialog(0)
     assert requests[-1][2] == api.SCAN_SETTINGS
-    assert dialog.options() == DEFAULTS
+    assert task_options(dialog.snapshot()) == DEFAULTS
     dialog.checks["rescan"].click()
     dialog.time_mode.setCurrentIndex(1)
-    assert dialog.options()["filter"]["minModTime"].endswith("Z")
+    assert task_options(dialog.snapshot())["filter"]["minModTime"].endswith("Z")
     dialog.time_mode.setCurrentIndex(2)
     dialog.duration.setValue(3)
     dialog.units.setCurrentIndex(2)
@@ -725,13 +769,14 @@ def test_scan_options(qtbot, task_window):
     root = dialog.tree.topLevelItem(0)
     root.setExpanded(True)
     qtbot.waitUntil(lambda: root.childCount() == 1)
-    assert requests[-1][2:] == (api.DIRECTORY, {"path": "/media"})
+    assert (api.DIRECTORY, {"path": "/media"}) in [r[2:] for r in requests]
     root.child(0).setCheckState(0, Qt.CheckState.Checked)
     dialog.path.setText("/other/manual")
     qtbot.keyClick(dialog.path, Qt.Key.Key_Return)
     assert dialog.isVisible()
     assert dialog.selected_paths() == ["/media/subfolder", "/other/manual"]
     dialog.submit.click()
+    window.tasks.queue_button.click()
     qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (
         api.SCAN,
@@ -749,12 +794,16 @@ def test_scan_options(qtbot, task_window):
 def test_clean_options(qtbot, task_window, monkeypatch):
     window, requests, open_dialog = task_window
     dialog = open_dialog(1)
-    assert dialog.options() == {"dryRun": True, "ignoreZipFileContents": False}
+    assert task_options(dialog.snapshot()) == {
+        "dryRun": True,
+        "ignoreZipFileContents": False,
+    }
     dialog.scope.setCurrentIndex(1)
     assert not dialog.submit.isEnabled()
     dialog.tree.topLevelItem(1).setCheckState(0, Qt.CheckState.Checked)
     dialog.checks["ignoreZipFileContents"].click()
     dialog.submit.click()
+    window.tasks.queue_button.click()
     qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (
         api.CLEAN,
@@ -762,7 +811,7 @@ def test_clean_options(qtbot, task_window, monkeypatch):
     )
     queued = requests[-2][3]["input"]
     dialog = open_dialog(1)
-    assert dialog.options() == queued
+    assert task_options(dialog.snapshot()) == queued
     dialog.reject()
     for index in (1, 2):
         dialog = open_dialog(index)
@@ -772,17 +821,18 @@ def test_clean_options(qtbot, task_window, monkeypatch):
                 dialog.checks[field].click()
         assert dialog.checks["dryRun"].isChecked()
         dialog.checks["dryRun"].click()
+        dialog.submit.click()
         before = len(requests)
         monkeypatch.setattr(
             QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
         )
-        dialog.submit.click()
-        assert dialog.isVisible()
+        window.tasks.queue_button.click()
+        assert window.tasks.queue_button.isEnabled()
         assert len(requests) == before
         monkeypatch.setattr(
             QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
         )
-        dialog.submit.click()
+        window.tasks.queue_button.click()
         qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (
         api.CLEAN_GENERATED,
@@ -802,7 +852,6 @@ def test_remember_task_form(qtbot, task_window, settings, server):
     dialog.time_mode.setCurrentIndex(2)
     dialog.duration.setValue(7)
     dialog.units.setCurrentIndex(2)
-    dialog.save_draft.click()
     dialog.resize(750, 650)
     expected = dialog.form_state()
     size = dialog.size()
@@ -837,12 +886,11 @@ def test_remember_task_form(qtbot, task_window, settings, server):
     reopened.tasks.buttons["Scan library"].click()
     dialog = next(d for d in reopened.findChildren(TaskDialog) if d.isVisible())
     qtbot.waitUntil(dialog.isEnabled)
-    assert dialog.options() == DEFAULTS
-    assert not dialog.save_draft.isChecked()
+    assert task_options(dialog.snapshot()) == DEFAULTS
     dialog.reject()
 
 
-def test_remember_cleanup_and_draft_mode(task_window):
+def test_remember_cleanup(task_window):
     _, _, open_dialog = task_window
     dialog = open_dialog(1)
     dialog.scope.setCurrentIndex(1)
@@ -854,21 +902,10 @@ def test_remember_cleanup_and_draft_mode(task_window):
     dialog = open_dialog(2)
     dialog.checks["dryRun"].click()
     dialog.checks["sprites"].click()
-    dialog.save_draft.click()
     dialog.submit.click()
     dialog = open_dialog(2)
     assert not dialog.checks["dryRun"].isChecked()
     assert dialog.checks["sprites"].isChecked()
-    assert dialog.save_draft.isChecked()
-    dialog.reject()
-    dialog = open_dialog(3)
-    dialog.save_draft.click()
-    dialog.reject()
-    dialog = open_dialog(3)
-    assert dialog.submit.text() == "Save"
-    dialog.reject()
-    dialog = open_dialog(4)
-    assert dialog.submit.text() == "Queue"
     dialog.reject()
 
 
