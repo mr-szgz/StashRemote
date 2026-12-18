@@ -43,6 +43,7 @@ def settings(tmp_path):
 @pytest.fixture
 def server():
     requests = []
+    jobs = [job("8", "RUNNING"), job("9", "READY")]
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -53,8 +54,17 @@ def server():
             )
             if query == api.QUEUE:
                 data = {
-                    "jobQueue": [job("8", "RUNNING"), job("9", "READY")],
+                    "jobQueue": jobs,
                 }
+            elif query == api.TASKS["Optimize database"]:
+                data = {"optimiseDatabase": "14"}
+                jobs.append(
+                    job("14", "READY") | {"description": "Optimising database..."}
+                )
+            elif query in api.TASKS.values():
+                data = {"metadataGenerate": "15"}
+                jobs[:] = [j for j in jobs if j["id"] != "15"]
+                jobs.append(job("15", "READY") | {"description": "Generating..."})
             elif query in (api.SCAN_SETTINGS, api.LIBRARIES):
                 data = {
                     "configuration": {
@@ -122,6 +132,7 @@ def server():
                 data = {"reloadPlugins": True}
             elif query == api.STOP:
                 data = {"stopJob": True}
+                jobs[:] = [j for j in jobs if j["id"] != body["variables"]["id"]]
             elif query.startswith("mutation StopSelected"):
                 data = dict.fromkeys(body["variables"], True)
             else:
@@ -159,7 +170,9 @@ def test_tasks(qtbot, settings, server, monkeypatch):
     window.stop.click()
     qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (api.STOP, {"id": "9"})
-    window.add_task.menu().actions()[4].trigger()
+    window.tabs.setCurrentWidget(window.tasks)
+    window.tasks.buttons["Generate previews"].click()
+    window.findChild(TaskDialog).submit.click()
     qtbot.waitUntil(window.poll.isActive)
     assert requests[-2][2:] == (api.TASKS["Generate previews"], {})
     window.remove()
@@ -306,7 +319,11 @@ def test_management(qtbot, settings, server):
     qtbot.waitUntil(window.poll.isActive)
     tabs = window.tabs
     assert tabs.isMovable()
-    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Queue", "Plugins"]
+    assert [tabs.tabText(i) for i in range(tabs.count())] == [
+        "Queue",
+        "Plugins",
+        "Tasks",
+    ]
     tabs.tabBar().moveTab(1, 0)
     general, defaults = window.settings_docks
     for dock in window.settings_docks:
@@ -562,12 +579,134 @@ def task_window(qtbot, settings, server, monkeypatch):
     window.poll.stop()
 
     def open_dialog(index):
-        window.add_task.menu().actions()[index].trigger()
+        window.tabs.setCurrentWidget(window.tasks)
+        if index is None:
+            window.tasks.edit_button.click()
+        else:
+            list(window.tasks.buttons.values())[index].click()
         dialog = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
         qtbot.waitUntil(dialog.isEnabled)
         return dialog
 
     return window, requests, open_dialog
+
+
+def test_move_to_drafts(qtbot, task_window):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    tasks.save({"title": "Generate covers", "checks": {}})
+    for index, title in enumerate(api.TASKS, start=3):
+        dialog = open_dialog(index)
+        dialog.submit.click()
+        qtbot.waitUntil(window.poll.isActive)
+        window.switch()
+        qtbot.waitUntil(window.poll.isActive)
+        uid = "14" if title == "Optimize database" else "15"
+        item = next(row for row in window.rows() if row.text(0) == uid)
+        window.queue.setCurrentItem(item)
+        assert window.move_to_drafts.isEnabled()
+        window.move_to_drafts.click()
+        qtbot.waitUntil(window.poll.isActive)
+        assert (api.STOP, {"id": uid}) in [r[2:] for r in requests]
+        assert all(row.text(0) != uid for row in window.rows())
+        drafts = tasks.drafts
+        assert drafts.topLevelItemCount() == index - 1
+        assert drafts.topLevelItem(index - 2).text(0) == title
+    for description, status in [
+        ("Generating...", "READY"),
+        ("Optimising database...", "FINISHED"),
+        ("Scanning...", "RUNNING"),
+    ]:
+        window.show_queue([job("15", status) | {"description": description}])
+        window.queue.setCurrentItem(window.queue.topLevelItem(0))
+        assert not window.move_to_drafts.isEnabled()
+
+
+def test_instance_task_drafts(qtbot, task_window):
+    window, requests, open_dialog = task_window
+    drafts = window.tasks.drafts
+    for index, (title, query) in enumerate(api.TASKS.items(), start=3):
+        dialog = open_dialog(index)
+        assert dialog.windowTitle() == title
+        dialog.save_draft.click()
+        dialog.submit.click()
+        assert drafts.topLevelItemCount() == 1
+        assert drafts.topLevelItem(0).text(0) == title
+        drafts.setCurrentItem(drafts.topLevelItem(0))
+        dialog = open_dialog(None)
+        assert dialog.windowTitle() == title
+        dialog.save_draft.click()
+        dialog.submit.click()
+        qtbot.waitUntil(window.poll.isActive)
+        assert drafts.topLevelItemCount() == 0
+        assert [r[3] for r in requests if r[2] == query] == [{}]
+
+
+def test_scan_draft(qtbot, task_window):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    dialog = open_dialog(0)
+    dialog.scope.setCurrentIndex(1)
+    dialog.path.setText("/media/subfolder")
+    dialog.add_path()
+    dialog.time_mode.setCurrentIndex(2)
+    dialog.duration.setValue(3)
+    dialog.units.setCurrentIndex(2)
+    dialog.checks["rescan"].click()
+    expected = dialog.options()
+    dialog.save_draft.click()
+    assert dialog.submit.text() == "Save"
+    dialog.submit.click()
+    assert tasks.drafts.topLevelItemCount() == 1
+    assert not any(query == api.SCAN for _, _, query, _ in requests)
+    tasks.load("other")
+    assert tasks.drafts.topLevelItemCount() == 0
+    tasks.load("local")
+    tasks.drafts.setCurrentItem(tasks.drafts.topLevelItem(0))
+    dialog = open_dialog(None)
+    assert dialog.options() == expected
+    assert dialog.units.currentText() == "Days"
+    dialog.time_mode.setCurrentIndex(1)
+    updated = dialog.options()
+    dialog.submit.click()
+    assert tasks.drafts.topLevelItemCount() == 1
+    tasks.drafts.setCurrentItem(tasks.drafts.topLevelItem(0))
+    dialog = open_dialog(None)
+    assert dialog.options() == updated
+    dialog.save_draft.click()
+    assert dialog.submit.text() == "Queue"
+    dialog.submit.click()
+    qtbot.waitUntil(window.poll.isActive)
+    assert requests[-2][2:] == (api.SCAN, {"input": updated})
+    assert window.tabs.currentWidget() == window.queue_page
+    assert tasks.drafts.topLevelItemCount() == 0
+
+
+def test_cleanup_draft(task_window, monkeypatch):
+    window, requests, open_dialog = task_window
+    dialog = open_dialog(2)
+    dialog.checks["sprites"].click()
+    dialog.checks["dryRun"].click()
+    dialog.save_draft.click()
+    confirmations = []
+
+    def decline(*args):
+        confirmations.append(args[2])
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", decline)
+    dialog.submit.click()
+    assert not confirmations
+    drafts = window.tasks.drafts
+    drafts.setCurrentItem(drafts.topLevelItem(0))
+    dialog = open_dialog(None)
+    assert dialog.checks["sprites"].isChecked()
+    dialog.save_draft.click()
+    dialog.submit.click()
+    assert confirmations == ["Delete orphaned generated files?"]
+    dialog.reject()
+    assert drafts.topLevelItemCount() == 1
+    assert not any(query == api.CLEAN_GENERATED for _, _, query, _ in requests)
 
 
 def test_scan_options(qtbot, task_window):

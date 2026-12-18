@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added a Tasks tab to save, edit, and queue local drafts for each Stash instance.
+- Added Move to Drafts to cancel a ready or running database optimization or a generation job tracked by StashRemote and append it to the draft list.
+
+### Changed
+
+- Replaced the Queue Task menu with individual buttons on the Tasks tab.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added

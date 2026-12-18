@@ -1,3 +1,6 @@
+import json
+from time import time_ns
+
 from PySide6.QtCore import QDateTime, QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -20,6 +23,13 @@ from PySide6.QtWidgets import (
 
 from . import api
 
+TASKS = {
+    "Scan library": api.SCAN,
+    "Clean library": api.CLEAN,
+    "Clean generated files": api.CLEAN_GENERATED,
+    **api.TASKS,
+}
+
 SCAN_OPTIONS = {
     "scanGenerateCovers": "Covers",
     "scanGeneratePreviews": "Video previews",
@@ -41,13 +51,92 @@ GENERATED_OPTIONS = {
 }
 
 
+class Tasks(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.host = window
+        self.settings = window.settings
+        layout = QVBoxLayout(self)
+        grid = QGridLayout()
+        layout.addLayout(grid)
+        self.buttons = {}
+        for i, title in enumerate(TASKS):
+            button = QPushButton(title + "...")
+            button.clicked.connect(
+                lambda checked=False, name=title: self.open_task(name)
+            )
+            grid.addWidget(button, i // 4, i % 4)
+            self.buttons[title] = button
+        self.drafts = QTreeWidget()
+        self.drafts.setRootIsDecorated(False)
+        self.drafts.setHeaderLabels(["Draft", "Saved", "Paths"])
+        self.drafts.itemDoubleClicked.connect(self.edit)
+        layout.addWidget(self.drafts)
+        self.edit_button = QPushButton("Edit draft...")
+        self.edit_button.clicked.connect(self.edit)
+        self.edit_button.setEnabled(False)
+        self.drafts.itemSelectionChanged.connect(
+            lambda: self.edit_button.setEnabled(bool(self.drafts.selectedItems()))
+        )
+        layout.addWidget(self.edit_button, alignment=Qt.AlignmentFlag.AlignRight)
+
+    def load(self, uid):
+        self.group = f"instances/{uid}/drafts"
+        self.drafts.clear()
+        self.settings.beginGroup(self.group)
+        for key in self.settings.childKeys():
+            draft = json.loads(self.settings.value(key))
+            paths = ", ".join(draft["paths"]) if "paths" in draft else ""
+            item = QTreeWidgetItem(self.drafts, [draft["title"], draft["saved"], paths])
+            item.setData(0, Qt.ItemDataRole.UserRole, key)
+        self.settings.endGroup()
+        self.drafts.sortItems(1, Qt.SortOrder.AscendingOrder)
+        for column in (0, 1):
+            self.drafts.resizeColumnToContents(column)
+
+    def edit(self):
+        item = self.drafts.currentItem()
+        self.open_task(item.text(0), item.data(0, Qt.ItemDataRole.UserRole))
+
+    def save(self, draft, key=None):
+        draft["saved"] = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
+        self.settings.setValue(f"{self.group}/{key or time_ns()}", json.dumps(draft))
+        self.settings.sync()
+        self.load(self.host.instances.currentData())
+
+    def open_task(self, title, key=None):
+        path = f"{self.group}/{key}"
+        draft = json.loads(self.settings.value(path)) if key else None
+        window = self.host
+        operation = TASKS[title]
+        dialog = TaskDialog(
+            window, title, operation, window.instances.currentText(), window.key, draft
+        )
+
+        def submit():
+            if dialog.save_draft.isChecked():
+                self.save(dialog.snapshot(), key)
+            else:
+                variables = {} if title in api.TASKS else {"input": dialog.options()}
+                window.mutate(
+                    operation,
+                    variables,
+                    task_title=title,
+                    draft_path=path if key else None,
+                )
+
+        dialog.accepted.connect(submit)
+        dialog.open()
+
+
 class TaskDialog(QDialog):
-    def __init__(self, parent, title, operation, url, key):
+    def __init__(self, parent, title, operation, url, key, draft):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(title)
         self.setMinimumWidth(480)
         self.operation = operation
+        self.draft = draft
         self.url = url
         self.key = key
         self.client = api.Stash(self)
@@ -59,13 +148,13 @@ class TaskDialog(QDialog):
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.confirm)
 
-        if operation != api.CLEAN_GENERATED:
+        if operation in (api.SCAN, api.CLEAN):
             self.add_scope()
         if operation == api.SCAN:
             self.add_time_filter()
             self.body.addWidget(self.checkbox("rescan", "Rescan unchanged files"))
             self.add_group("Generate", SCAN_OPTIONS)
-        else:
+        elif operation in (api.CLEAN, api.CLEAN_GENERATED):
             if operation == api.CLEAN:
                 self.body.addWidget(
                     self.checkbox("ignoreZipFileContents", "Ignore ZIP file contents")
@@ -77,12 +166,52 @@ class TaskDialog(QDialog):
             dry = self.checkbox("dryRun", "Dry run")
             dry.setChecked(True)
             self.body.addWidget(dry)
+        self.save_draft = QCheckBox("Save as draft")
+        self.save_draft.toggled.connect(
+            lambda checked: self.submit.setText("Save" if checked else "Queue")
+        )
+        self.save_draft.setChecked(draft is not None)
+        self.body.addWidget(self.save_draft)
         self.body.addWidget(buttons)
         self.update_submit()
-        if operation != api.CLEAN_GENERATED:
+        if operation in (api.SCAN, api.CLEAN):
             self.setEnabled(False)
             query = api.SCAN_SETTINGS if operation == api.SCAN else api.LIBRARIES
             self.client.send(url, key, query, {}, self.load_settings)
+        elif draft:
+            self.restore()
+
+    def snapshot(self):
+        draft = {
+            "title": self.windowTitle(),
+            "checks": {
+                field: check.isChecked() for field, check in self.checks.items()
+            },
+        }
+        if self.operation in (api.SCAN, api.CLEAN):
+            draft["paths"] = self.selected_paths() if self.scope.currentIndex() else []
+        if self.operation == api.SCAN:
+            draft["time"] = {
+                "mode": self.time_mode.currentIndex(),
+                "since": self.since.dateTime().toMSecsSinceEpoch(),
+                "duration": self.duration.value(),
+                "units": self.units.currentIndex(),
+            }
+        return draft
+
+    def restore(self):
+        for field, value in self.draft["checks"].items():
+            self.checks[field].setChecked(value)
+        if self.operation in (api.SCAN, api.CLEAN) and self.draft["paths"]:
+            self.scope.setCurrentIndex(1)
+            for path in self.draft["paths"]:
+                self.check_path(path)
+        if self.operation == api.SCAN:
+            time = self.draft["time"]
+            self.time_mode.setCurrentIndex(time["mode"])
+            self.since.setDateTime(QDateTime.fromMSecsSinceEpoch(time["since"]))
+            self.duration.setValue(time["duration"])
+            self.units.setCurrentIndex(time["units"])
 
     def checkbox(self, field, text):
         check = QCheckBox(text)
@@ -158,13 +287,15 @@ class TaskDialog(QDialog):
 
     def load_settings(self, data):
         config = data["configuration"]
-        if self.operation == api.SCAN:
+        if self.operation == api.SCAN and self.draft is None:
             defaults = config["defaults"]["scan"]
             if defaults is not None:
                 for field, check in self.checks.items():
                     check.setChecked(defaults[field] is True)
         for root in config["general"]["stashes"]:
             self.add_folder(self.tree, root["path"])
+        if self.draft:
+            self.restore()
         self.setEnabled(True)
 
     def add_folder(self, parent, path):
@@ -196,12 +327,15 @@ class TaskDialog(QDialog):
 
     def add_path(self):
         path = self.path.text().strip()
+        self.check_path(path)
+        self.tree.scrollToItem(self.paths[path])
+        self.path.clear()
+
+    def check_path(self, path):
         if path not in self.paths:
             self.add_folder(self.tree, path)
         item = self.paths[path]
         item.setCheckState(0, Qt.CheckState.Checked)
-        self.tree.scrollToItem(item)
-        self.path.clear()
 
     def selected_paths(self):
         return [
@@ -213,13 +347,15 @@ class TaskDialog(QDialog):
     def update_submit(self):
         if self.operation == api.CLEAN_GENERATED:
             enabled = any(self.checks[field].isChecked() for field in GENERATED_OPTIONS)
-        else:
+        elif self.operation in (api.SCAN, api.CLEAN):
             enabled = self.scope.currentIndex() == 0 or bool(self.selected_paths())
+        else:
+            enabled = True
         self.submit.setEnabled(enabled)
 
     def options(self):
         values = {field: check.isChecked() for field, check in self.checks.items()}
-        if self.operation != api.CLEAN_GENERATED and self.scope.currentIndex() == 1:
+        if self.operation in (api.SCAN, api.CLEAN) and self.scope.currentIndex() == 1:
             values["paths"] = self.selected_paths()
         if self.operation == api.SCAN:
             if self.time_mode.currentIndex() == 1:
@@ -236,7 +372,11 @@ class TaskDialog(QDialog):
         return values
 
     def confirm(self):
-        if self.operation != api.SCAN and not self.checks["dryRun"].isChecked():
+        if (
+            not self.save_draft.isChecked()
+            and "dryRun" in self.checks
+            and not self.checks["dryRun"].isChecked()
+        ):
             text = (
                 "Delete orphaned generated files?"
                 if self.operation == api.CLEAN_GENERATED

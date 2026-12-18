@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QPushButton,
     QTabWidget,
@@ -31,7 +30,7 @@ from PySide6.QtWidgets import (
 from . import api
 from .management import GenerationDock, Plugins, ScanDefaultsDock
 from .profiles import APP, credentials, edit_instance, preferences
-from .tasks import TaskDialog
+from .tasks import Tasks
 from .updates import UpdateDialog
 
 
@@ -172,6 +171,8 @@ class Window(QMainWindow):
         self.tabs.addTab(self.queue_page, "Queue")
         self.plugins = Plugins(self.mutate)
         self.tabs.addTab(self.plugins, "Plugins")
+        self.tasks = Tasks(self)
+        self.tabs.addTab(self.tasks, "Tasks")
         layout = QVBoxLayout(self.queue_page)
         self.task_type = QComboBox()
         self.task_type.setAccessibleName("Task type")
@@ -196,28 +197,11 @@ class Window(QMainWindow):
         self.queue.currentItemChanged.connect(self.update_details)
         actions = QHBoxLayout()
         layout.addLayout(actions)
-        self.add_task = QPushButton("Queue Task")
-        tasks = QMenu(self.add_task)
-        for title, operation in [
-            ("Scan library", api.SCAN),
-            ("Clean library", api.CLEAN),
-            ("Clean generated files", api.CLEAN_GENERATED),
-        ]:
-            tasks.addAction(
-                title + "...",
-                lambda checked=False, name=title, query=operation: self.open_task(
-                    name, query
-                ),
-            )
-        tasks.addSeparator()
-        for title, operation in api.TASKS.items():
-            tasks.addAction(
-                title, lambda checked=False, query=operation: self.mutate(query, {})
-            )
-        self.add_task.setMenu(tasks)
-        actions.addWidget(self.add_task)
         self.cancel_all = QPushButton("Cancel All")
         actions.addWidget(self.cancel_all)
+        self.move_to_drafts = QPushButton("Move to Drafts")
+        self.move_to_drafts.clicked.connect(self.move_job_to_drafts)
+        actions.addWidget(self.move_to_drafts)
         actions.addStretch()
         self.select_all = QPushButton("Select All")
         self.select_all.clicked.connect(self.queue.selectAll)
@@ -282,6 +266,8 @@ class Window(QMainWindow):
             self.restoreGeometry(settings.value("layout/geometry"))
             for name, widget in self.layout_widgets.items():
                 widget.restoreState(settings.value(f"layout/{name}"))
+            if settings.value("layout/tasksBeforePlugins", type=bool):
+                self.tabs.tabBar().moveTab(2, 1)
             self.tabs.tabBar().moveTab(0, settings.value("layout/queueIndex", type=int))
             self.tabs.setCurrentIndex(settings.value("layout/currentTab", type=int))
 
@@ -294,6 +280,10 @@ class Window(QMainWindow):
         for name, widget in self.layout_widgets.items():
             self.settings.setValue(f"layout/{name}", widget.saveState())
         self.settings.setValue("layout/queueIndex", self.tabs.indexOf(self.queue_page))
+        self.settings.setValue(
+            "layout/tasksBeforePlugins",
+            self.tabs.indexOf(self.tasks) < self.tabs.indexOf(self.plugins),
+        )
         self.settings.setValue("layout/currentTab", self.tabs.currentIndex())
         self.settings.sync()
         super().closeEvent(event)
@@ -394,6 +384,8 @@ class Window(QMainWindow):
     def switch(self):
         self.serial += 1
         self.poll.stop()
+        self.pending_generation = None
+        self.generations = {}
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
         self.log_entries = Counter()
@@ -402,6 +394,7 @@ class Window(QMainWindow):
         for dock in self.settings_docks:
             dock.revert()
         self.plugins.listing.clear()
+        self.tasks.drafts.clear()
         self.plugins.search.clear()
         self.plugins.enabled_filter.setCurrentIndex(-1)
         active = self.instances.currentIndex() >= 0
@@ -410,7 +403,6 @@ class Window(QMainWindow):
             self.remove_action,
             self.refresh_button,
             self.launch_button,
-            self.add_task,
             self.tabs,
         ):
             widget.setEnabled(active)
@@ -418,6 +410,10 @@ class Window(QMainWindow):
             uid = self.instances.currentData()
             self.settings.setValue("current", uid)
             self.key = credentials(self.settings, uid)
+            self.tasks.load(uid)
+            self.generation_key = f"instances/{uid}/generationJobs"
+            if self.settings.contains(self.generation_key):
+                self.generations = self.settings.value(self.generation_key)
             self.refresh()
         else:
             self.settings.remove("current")
@@ -467,6 +463,8 @@ class Window(QMainWindow):
         self.serial += 1
         serial = self.serial
         page = self.tabs.currentWidget()
+        if page == self.tasks:
+            return
         query = api.QUEUE if page == self.queue_page else api.PLUGINS
         if page != self.queue_page:
             page.setEnabled(False)
@@ -475,6 +473,7 @@ class Window(QMainWindow):
             if serial != self.serial:
                 return
             if page == self.queue_page:
+                self.track_generation_jobs(data["jobQueue"])
                 self.show_queue(data["jobQueue"])
                 self.poll.start()
             else:
@@ -488,6 +487,25 @@ class Window(QMainWindow):
             {},
             receive,
         )
+
+    def track_generation_jobs(self, jobs):
+        active = {}
+        for job in jobs:
+            if job["description"] != "Generating..." or job["status"] not in {
+                "READY",
+                "RUNNING",
+            }:
+                continue
+            identity = f"{job['id']}@{job['addTime']}"
+            if self.pending_generation and self.pending_generation[0] == job["id"]:
+                active[identity] = self.pending_generation[1]
+            elif identity in self.generations:
+                active[identity] = self.generations[identity]
+        self.pending_generation = None
+        if active != self.generations:
+            self.generations = active
+            self.settings.setValue(self.generation_key, active)
+            self.settings.sync()
 
     def show_queue(self, jobs):
         now = datetime.now(UTC)
@@ -618,6 +636,7 @@ class Window(QMainWindow):
 
     def selection(self):
         self.update_details()
+        self.move_to_drafts.setEnabled(self.movable_job() is not None)
         count = len(self.cancellable_ids())
         self.stop.setText(
             "Cancel Selected Task" if count == 1 else f"Cancel Selected Tasks ({count})"
@@ -635,6 +654,20 @@ class Window(QMainWindow):
             if self.is_cancellable(item)
         ]
 
+    def movable_job(self):
+        selected = self.queue.selectedItems()
+        if len(selected) == 1 and self.is_cancellable(selected[0]):
+            job = selected[0].job
+            if job["description"] == "Optimising database...":
+                return job["id"], "Optimize database"
+            identity = f"{job['id']}@{job['addTime']}"
+            if job["description"] == "Generating..." and identity in self.generations:
+                return job["id"], self.generations[identity]
+
+    def move_job_to_drafts(self):
+        uid, title = self.movable_job()
+        self.mutate(api.STOP, {"id": uid}, move_title=title)
+
     def stop_jobs(self):
         ids = self.cancellable_ids()
         question = (
@@ -648,16 +681,9 @@ class Window(QMainWindow):
         ):
             self.mutate(*api.cancel_jobs(ids))
 
-    def open_task(self, title, operation):
-        dialog = TaskDialog(
-            self, title, operation, self.instances.currentText(), self.key
-        )
-        dialog.accepted.connect(
-            lambda: self.mutate(operation, {"input": dialog.options()})
-        )
-        dialog.open()
-
-    def mutate(self, query, variables):
+    def mutate(
+        self, query, variables, *, task_title=None, draft_path=None, move_title=None
+    ):
         for dock in self.settings_docks:
             dock.setEnabled(False)
         self.poll.stop()
@@ -676,7 +702,19 @@ class Window(QMainWindow):
                 self.refresh_settings()
             self.centralWidget().setEnabled(True)
             self.menuBar().setEnabled(True)
-            self.refresh()
+            if move_title and data["stopJob"]:
+                self.tasks.save({"title": move_title, "checks": {}})
+            if task_title and any(data.values()):
+                if "metadataGenerate" in data:
+                    self.pending_generation = (data["metadataGenerate"], task_title)
+                if draft_path:
+                    self.settings.remove(draft_path)
+                    self.settings.sync()
+                    self.tasks.load(self.instances.currentData())
+                self.task_type.setCurrentIndex(0)
+                self.tabs.setCurrentWidget(self.queue_page)
+            else:
+                self.refresh()
 
         self.client.send(
             self.instances.currentText(), self.key, query, variables, complete
