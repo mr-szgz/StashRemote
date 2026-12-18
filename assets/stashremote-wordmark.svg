@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 160">
+<text x="7" y="113" font-size="114" font-family="DejaVu Sans,Arial,sans-serif" font-weight="bold" letter-spacing="-5" fill="#f5f8fa">Stash</text>
+<text x="355" y="113" font-size="114" font-family="DejaVu Sans,Arial,sans-serif" font-weight="bold" letter-spacing="-5" fill="#48aff0">Remote</text>
+<path d="M14 131H334" stroke="#a08069" stroke-width="6"/>
+<circle cx="351" cy="131" r="6" fill="#48aff0"/>
+</svg>

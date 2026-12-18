@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added a **Create a Start Menu shortcut** checkbox to the Windows installer. It’s selected by default.
+- Added **Duplicate** and **Delete** to the **Tasks** tab. Deleting a submitted task’s local settings leaves the server job intact.
+- Added a **Task Templates** dock for saving, editing, and deleting reusable settings per instance. **Create Task with Template** opens **Tasks** and selects the new draft.
+- Added **Save as Task Template** to the **Tasks** context menu. Templates keep relative time filters and omit paths, fixed dates, and job details.
 
 ## [0.5.0] - 2026-12-17
 

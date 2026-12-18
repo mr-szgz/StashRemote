@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 280">
+<rect width="1180" height="280" rx="22" fill="#202b33"/>
+<g transform="translate(26 12)"><rect width="256" height="256" rx="30" fill="#202b33"/>
+<path d="M128 45 53 67 42 84 94 103 123 86 128 89 133 86 162 103 214 84 203 67Z" fill="#a08069"/>
+<path d="M128 54 181 70 128 85 75 70Z" fill="#202b33"/>
+<path d="M45 96 95 114 119 98 119 178 45 148Z" fill="#8c6c56"/>
+<path d="M137 98 161 114 211 96 211 148 137 178Z" fill="#a08069"/>
+<path d="M128 101 128 188" stroke="#c5a48d" stroke-width="7" stroke-linecap="round"/>
+<path d="M85 179C105 151 151 151 171 179" fill="none" stroke="#48aff0" stroke-width="10" stroke-linecap="round"/>
+<path d="M103 196C115 184 141 184 153 196" fill="none" stroke="#48aff0" stroke-width="10" stroke-linecap="round"/>
+<circle cx="128" cy="214" r="8" fill="#48aff0"/></g>
+<g transform="translate(302 61) scale(.94)"><text x="7" y="113" font-size="114" font-family="DejaVu Sans,Arial,sans-serif" font-weight="bold" letter-spacing="-5" fill="#f5f8fa">Stash</text>
+<text x="355" y="113" font-size="114" font-family="DejaVu Sans,Arial,sans-serif" font-weight="bold" letter-spacing="-5" fill="#48aff0">Remote</text>
+<path d="M14 131H334" stroke="#a08069" stroke-width="6"/>
+<circle cx="351" cy="131" r="6" fill="#48aff0"/></g></svg>

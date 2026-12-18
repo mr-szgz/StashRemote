@@ -6,17 +6,23 @@ from time import time_ns
 from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
+    QDockWidget,
+    QFormLayout,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLayout,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -136,6 +142,141 @@ def task_properties(task):
     return rows
 
 
+class TaskTemplatesDock(QDockWidget):
+    def __init__(self, window):
+        super().__init__("Task Templates", window)
+        self.setObjectName("task_templates")
+        self.host = window
+        self.settings = window.settings
+        body = QWidget()
+        self.setWidget(body)
+        layout = QVBoxLayout(body)
+        self.listing = QListWidget()
+        self.listing.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.listing.customContextMenuRequested.connect(self.template_menu)
+        self.listing.itemDoubleClicked.connect(self.edit)
+        layout.addWidget(self.listing)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        self.menu = QMenu(self)
+        self.create_button = QPushButton("Create Task with Template")
+        self.edit_button = QPushButton("Edit")
+        self.delete_button = QPushButton("Delete")
+        self.create_button.clicked.connect(self.create_task)
+        self.edit_button.clicked.connect(
+            lambda: self.edit(self.listing.selectedItems()[0])
+        )
+        self.delete_button.clicked.connect(self.delete_selected)
+        self.buttons = (self.create_button, self.edit_button, self.delete_button)
+        for button in self.buttons:
+            row.addWidget(button)
+            self.menu.addAction(button.text(), button.click)
+        self.listing.itemSelectionChanged.connect(self.selection)
+        self.selection()
+
+    def selection(self):
+        count = len(self.listing.selectedItems())
+        self.create_button.setEnabled(count == 1)
+        self.edit_button.setEnabled(count == 1)
+        self.delete_button.setEnabled(count > 0)
+        for action, button in zip(self.menu.actions(), self.buttons):
+            action.setEnabled(button.isEnabled())
+
+    def template_menu(self, position):
+        item = self.listing.itemAt(position)
+        if item is None:
+            return
+        if not item.isSelected():
+            self.listing.setCurrentItem(item)
+        self.menu.popup(self.listing.viewport().mapToGlobal(position))
+
+    def load(self, uid):
+        self.group = f"instances/{uid}/templates"
+        self.listing.clear()
+        self.settings.beginGroup(self.group)
+        for key in sorted(self.settings.childKeys(), key=int):
+            self.add_item(key, json.loads(self.settings.value(key)))
+        self.settings.endGroup()
+
+    def add_item(self, key, template):
+        item = QListWidgetItem(template["name"], self.listing)
+        item.path = f"{self.group}/{key}"
+        item.template = template
+        return item
+
+    def save_template(self, task):
+        title = task["title"]
+        name = title
+        number = 1
+        while self.listing.findItems(name, Qt.MatchFlag.MatchExactly):
+            number += 1
+            name = f"{title} {number}"
+        template = {"name": name, "title": title, "checks": task["checks"]}
+        if "time" in task:
+            time = task["time"]
+            template["time"] = {
+                "mode": 2 if time["mode"] == 2 else 0,
+                "duration": time["duration"],
+                "units": time["units"],
+            }
+        item = self.add_item(str(time_ns()), template)
+        self.settings.setValue(item.path, json.dumps(template))
+        self.settings.sync()
+        self.show()
+        self.raise_()
+        self.listing.setCurrentItem(item)
+        self.listing.scrollToItem(item)
+
+    def edit(self, item):
+        title = item.template["title"]
+        dialog = TaskDialog(
+            self.host,
+            title,
+            TASKS[title],
+            self.host.instances.currentText(),
+            self.host.key,
+            item.template,
+            None,
+            template=True,
+        )
+
+        def save():
+            item.template = dialog.snapshot()
+            item.setText(item.template["name"])
+            self.settings.setValue(item.path, json.dumps(item.template))
+            self.settings.sync()
+
+        dialog.accepted.connect(save)
+        dialog.open()
+
+    def create_task(self):
+        template = self.listing.selectedItems()[0].template
+        title = template["title"]
+        draft = {"title": title, "checks": template["checks"]}
+        if TASKS[title] in (api.SCAN, api.CLEAN):
+            draft["paths"] = []
+        if TASKS[title] == api.SCAN:
+            draft["time"] = dict(
+                template["time"], since=QDateTime.currentMSecsSinceEpoch()
+            )
+        self.host.tasks.save(draft)
+        self.host.focus_task()
+
+    def delete_selected(self):
+        items = self.listing.selectedItems()
+        question = (
+            f"Delete {items[0].text()}?"
+            if len(items) == 1
+            else f"Delete {len(items)} selected templates?"
+        )
+        if self.host.tasks.confirm_delete("Delete task templates", question):
+            for item in items:
+                self.settings.remove(item.path)
+                self.listing.takeItem(self.listing.row(item))
+            self.settings.sync()
+
+
 class Tasks(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -171,14 +312,25 @@ class Tasks(QWidget):
         self.drafts.setRootIsDecorated(False)
         self.drafts.setHeaderLabels(["Task", "Paths"])
         self.drafts.itemDoubleClicked.connect(self.edit)
+        self.menu = QMenu(self.drafts)
+        self.drafts.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.drafts.customContextMenuRequested.connect(self.task_menu)
         layout.addWidget(self.drafts)
-        self.edit_button = QPushButton("Edit draft...")
+        self.edit_button = QPushButton()
         self.edit_button.clicked.connect(self.edit)
+        self.duplicate_button = QPushButton("Duplicate")
+        self.duplicate_button.clicked.connect(
+            lambda: self.duplicate_task(self.drafts.selectedItems()[0].task)
+        )
+        self.delete_button = QPushButton("Delete")
+        self.delete_button.clicked.connect(self.delete_selected)
         self.queue_button = QPushButton("Queue")
         self.queue_button.clicked.connect(self.queue_selected)
         actions = QHBoxLayout()
         actions.addStretch()
         actions.addWidget(self.edit_button)
+        actions.addWidget(self.duplicate_button)
+        actions.addWidget(self.delete_button)
         actions.addWidget(self.queue_button)
         layout.addLayout(actions)
         self.drafts.itemSelectionChanged.connect(self.selection)
@@ -187,13 +339,57 @@ class Tasks(QWidget):
     def selection(self):
         items = self.drafts.selectedItems()
         sent = bool(items and items[0].text(2))
-        self.edit_button.setText("View task settings..." if sent else "Edit draft...")
+        self.edit_button.setText("View task settings..." if sent else "Edit")
+        self.duplicate_button.setEnabled(len(items) == 1)
+        self.delete_button.setEnabled(len(items) == 1)
         self.edit_button.setEnabled(
             sent or bool(items and items[0].text(0) not in api.TASKS)
         )
         self.queue_button.setEnabled(
             bool(items) and not sent and items[0].data(1, Qt.ItemDataRole.UserRole)
         )
+
+    def task_menu(self, position):
+        item = self.drafts.itemAt(position)
+        if item is None:
+            return
+        self.drafts.setCurrentItem(item)
+        self.menu.clear()
+        for button in (self.edit_button, self.duplicate_button, self.delete_button):
+            action = self.menu.addAction(button.text(), button.click)
+            action.setEnabled(button.isEnabled())
+        self.menu.addAction(
+            "Save as Task Template",
+            lambda: self.host.task_templates.save_template(item.task),
+        )
+        self.menu.popup(self.drafts.viewport().mapToGlobal(position))
+
+    def confirm_delete(self, title, question):
+        return (
+            QMessageBox.question(
+                self,
+                title,
+                question,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            == QMessageBox.StandardButton.Yes
+        )
+
+    def delete_selected(self):
+        item = self.drafts.selectedItems()[0]
+        path = f"{self.group}/{item.data(0, Qt.ItemDataRole.UserRole)}"
+        question = (
+            f"Delete local settings for {item.text(0)} (job {item.text(2)})?"
+            if item.text(2)
+            else f"Delete the {item.text(0)} draft?"
+        )
+        if self.confirm_delete("Delete task", question):
+            if self.pending and self.pending[0] == path:
+                self.pending = None
+            self.settings.remove(path)
+            self.settings.sync()
+            self.load(self.host.instances.currentData())
 
     def queue_selected(self):
         item = self.drafts.currentItem()
@@ -204,14 +400,7 @@ class Tasks(QWidget):
         if (
             operation == api.CLEAN_GENERATED
             and not draft["checks"]["dryRun"]
-            and QMessageBox.question(
-                self,
-                title,
-                "Delete orphaned generated files?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            != QMessageBox.StandardButton.Yes
+            and not self.confirm_delete(title, "Delete orphaned generated files?")
         ):
             return
         variables = {} if title in api.TASKS else {"input": task_options(draft)}
@@ -249,10 +438,13 @@ class Tasks(QWidget):
             return self.host.scan_defaults.widget().isEnabled()
         return title is not None
 
+    def duplicate_task(self, task):
+        self.save({k: v for k, v in task.items() if k not in {"jobId", "addTime"}})
+
     def duplicate(self, job):
         task = self.config_for(job)
         if task is not None:
-            self.save({k: v for k, v in task.items() if k not in {"jobId", "addTime"}})
+            self.duplicate_task(task)
             return
         title = QUEUE_TITLES[job["description"]]
         draft = {"title": title, "checks": {}}
@@ -387,12 +579,16 @@ class Tasks(QWidget):
 
 
 class TaskDialog(QDialog):
-    def __init__(self, parent, title, operation, url, key, state, geometry):
+    def __init__(
+        self, parent, title, operation, url, key, state, geometry, *, template=False
+    ):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(title)
         self.setMinimumWidth(480)
         self.operation = operation
+        self.template = template
+        self.has_scope = not template and operation in (api.SCAN, api.CLEAN)
         self.state = state
         self.saved_geometry = geometry
         self.url = url
@@ -410,7 +606,12 @@ class TaskDialog(QDialog):
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.accept)
 
-        if operation in (api.SCAN, api.CLEAN):
+        if template:
+            form = QFormLayout()
+            self.template_name = QLineEdit(state["name"])
+            form.addRow("Template name", self.template_name)
+            self.body.addLayout(form)
+        if self.has_scope:
             self.add_scope()
         if operation == api.SCAN:
             self.add_time_filter()
@@ -431,7 +632,7 @@ class TaskDialog(QDialog):
                 self.body.addWidget(self.checkbox("dryRun", "Dry run"))
         self.body.addWidget(buttons)
         self.update_submit()
-        if operation in (api.SCAN, api.CLEAN):
+        if self.has_scope:
             self.setEnabled(False)
             query = (
                 api.SCAN_SETTINGS
@@ -458,7 +659,7 @@ class TaskDialog(QDialog):
 
     def form_state(self):
         state = self.snapshot()
-        if self.operation in (api.SCAN, api.CLEAN):
+        if self.has_scope:
             state["scope"] = self.scope.currentIndex()
             state["paths"] = self.selected_paths()
             state["pathText"] = self.path.text()
@@ -476,15 +677,18 @@ class TaskDialog(QDialog):
         }
         if self.operation == api.CLEAN:
             draft["checks"]["dryRun"] = not draft["checks"].pop("removeMissing")
-        if self.operation in (api.SCAN, api.CLEAN):
+        if self.template:
+            draft["name"] = self.template_name.text()
+        if self.has_scope:
             draft["paths"] = self.selected_paths() if self.scope.currentIndex() else []
         if self.operation == api.SCAN:
             draft["time"] = {
-                "mode": self.time_mode.currentIndex(),
-                "since": self.since.dateTime().toMSecsSinceEpoch(),
+                "mode": self.time_mode.currentData(),
                 "duration": self.duration.value(),
                 "units": self.units.currentIndex(),
             }
+            if not self.template:
+                draft["time"]["since"] = self.since.dateTime().toMSecsSinceEpoch()
         return draft
 
     def restore(self):
@@ -496,7 +700,7 @@ class TaskDialog(QDialog):
     def restore_fields(self):
         for field, value in form_checks(self.state).items():
             self.checks[field].setChecked(value)
-        if self.operation in (api.SCAN, api.CLEAN):
+        if self.has_scope:
             self.scope.setCurrentIndex(self.state["scope"])
             self.path.setText(self.state["pathText"])
             for path in self.state["paths"]:
@@ -506,8 +710,9 @@ class TaskDialog(QDialog):
                     self.paths[path].setExpanded(True)
         if self.operation == api.SCAN:
             time = self.state["time"]
-            self.time_mode.setCurrentIndex(time["mode"])
-            self.since.setDateTime(QDateTime.fromMSecsSinceEpoch(time["since"]))
+            self.time_mode.setCurrentIndex(self.time_mode.findData(time["mode"]))
+            if not self.template:
+                self.since.setDateTime(QDateTime.fromMSecsSinceEpoch(time["since"]))
             self.duration.setValue(time["duration"])
             self.units.setCurrentIndex(time["units"])
 
@@ -529,9 +734,10 @@ class TaskDialog(QDialog):
     def add_time_filter(self):
         row = QHBoxLayout()
         self.time_mode = QComboBox()
-        self.time_mode.addItems(
-            ["Any modification time", "Modified since", "Modified in the last"]
-        )
+        self.time_mode.addItem("Any modification time", 0)
+        if not self.template:
+            self.time_mode.addItem("Modified since", 1)
+        self.time_mode.addItem("Modified in the last", 2)
         self.since = QDateTimeEdit(QDateTime.currentDateTime())
         self.since.setCalendarPopup(True)
         self.since.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
@@ -547,7 +753,8 @@ class TaskDialog(QDialog):
         self.time_mode.currentIndexChanged.connect(self.change_time)
         self.body.addLayout(row)
 
-    def change_time(self, mode):
+    def change_time(self):
+        mode = self.time_mode.currentData()
         self.since.setVisible(mode == 1)
         self.duration.setVisible(mode == 2)
         self.units.setVisible(mode == 2)
@@ -752,7 +959,7 @@ class TaskDialog(QDialog):
     def update_submit(self):
         if self.operation == api.CLEAN_GENERATED:
             enabled = any(self.checks[field].isChecked() for field in GENERATED_OPTIONS)
-        elif self.operation in (api.SCAN, api.CLEAN):
+        elif self.has_scope:
             enabled = self.scope.currentIndex() == 0 or bool(self.selected_paths())
         else:
             enabled = True

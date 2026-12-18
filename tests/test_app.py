@@ -9,7 +9,12 @@ import pytest
 import qt_themes
 from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon, QTreeWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QMessageBox,
+    QSystemTrayIcon,
+    QTreeWidget,
+)
 
 from stashremote import api, profiles
 from stashremote.app import Window
@@ -662,6 +667,171 @@ def task_window(qtbot, settings, server, monkeypatch):
         return dialog
 
     return window, requests, open_dialog
+
+
+@pytest.mark.parametrize("submitted", [False, True])
+def test_duplicate_on_tasks(qtbot, task_window, submitted):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    assert not tasks.duplicate_button.isEnabled()
+    dialog = open_dialog(1)
+    dialog.checks["removeMissing"].click()
+    expected = dialog.snapshot()
+    dialog.submit.click()
+    if submitted:
+        tasks.queue_button.click()
+        qtbot.waitUntil(window.poll.isActive)
+        window.tabs.setCurrentWidget(tasks)
+        tasks.show_server.setChecked(True)
+        tasks.drafts.setCurrentItem(tasks.drafts.topLevelItem(0))
+    original = tasks.drafts.currentItem().task.copy()
+    before = requests.copy()
+    changed = Mock()
+    window.tabs.currentChanged.connect(changed)
+    tasks.duplicate_button.click()
+    changed.assert_not_called()
+    assert requests == before
+    assert tasks.drafts.topLevelItemCount() == 2
+    assert tasks.drafts.topLevelItem(0).task == original
+    copy = tasks.drafts.topLevelItem(1)
+    assert tasks.drafts.selectedItems() == [copy]
+    assert copy.task == expected
+    assert tasks.edit_button.text() == "Edit"
+    assert tasks.edit_button.isEnabled()
+    tasks.drafts.clearSelection()
+    assert not tasks.duplicate_button.isEnabled()
+
+
+def test_task_menu_and_delete(task_window, monkeypatch):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    assert not tasks.delete_button.isEnabled()
+    dialog = open_dialog(1)
+    dialog.submit.click()
+    tasks.buttons["Generate covers"].click()
+    drafts = tasks.drafts
+    before = requests.copy()
+    confirm = Mock(
+        side_effect=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    )
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+
+    monkeypatch.setattr(tasks.menu, "popup", Mock())
+    drafts.customContextMenuRequested.emit(
+        drafts.visualItemRect(drafts.topLevelItem(0)).center()
+    )
+    actions = tasks.menu.actions()
+    assert [action.text() for action in actions] == [
+        "Edit",
+        "Duplicate",
+        "Delete",
+        "Save as Task Template",
+    ]
+    assert actions[0].isEnabled()
+    actions[1].trigger()
+    assert drafts.topLevelItemCount() == 3
+    assert drafts.currentItem().text(0) == "Clean library"
+    tasks.delete_button.click()
+    assert drafts.topLevelItemCount() == 3
+    drafts.customContextMenuRequested.emit(
+        drafts.visualItemRect(drafts.currentItem()).center()
+    )
+    tasks.menu.actions()[2].trigger()
+    assert confirm.call_count == 2
+    assert drafts.topLevelItemCount() == 2
+    assert not tasks.delete_button.isEnabled()
+    assert not window.task_details.summary.text()
+    assert requests == before
+
+
+def test_task_templates(task_window, monkeypatch):
+    window, requests, open_dialog = task_window
+    dock = window.task_templates
+    assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
+    tasks = window.tasks
+    dialog = open_dialog(0)
+    dialog.scope.setCurrentIndex(1)
+    dialog.path.setText("/media/subfolder")
+    dialog.add_path()
+    dialog.time_mode.setCurrentIndex(1)
+    original = dialog.snapshot()
+    dialog.submit.click()
+    before = requests.copy()
+    monkeypatch.setattr(tasks.menu, "popup", Mock())
+    monkeypatch.setattr(dock.menu, "popup", Mock())
+    tasks.task_menu(tasks.drafts.visualItemRect(tasks.drafts.currentItem()).center())
+    tasks.menu.actions()[-1].trigger()
+    listing = dock.listing
+    item = listing.currentItem()
+    assert item.text() == "Scan library"
+    assert "paths" not in item.template
+    assert "since" not in item.template["time"]
+    assert item.template["time"]["mode"] == 0
+    listing.itemDoubleClicked.emit(item)
+    editor = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
+    assert not hasattr(editor, "scope")
+    editor.template_name.setText("Recent scans")
+    editor.time_mode.setCurrentIndex(editor.time_mode.findData(2))
+    editor.duration.setValue(5)
+    editor.checks["rescan"].click()
+    editor.submit.click()
+    assert requests == before
+    dock.load("other")
+    assert listing.count() == 0
+    dock.load("local")
+    assert listing.item(0).text() == "Recent scans"
+    window.tabs.setCurrentWidget(window.queue_page)
+    dock.template_menu(listing.visualItemRect(listing.item(0)).center())
+    create, edit, delete = dock.menu.actions()
+    edit.trigger()
+    editor = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
+    assert editor.duration.value() == 5
+    editor.reject()
+    create.trigger()
+    assert window.tabs.currentWidget() == tasks
+    assert tasks.drafts.selectedItems() == [tasks.drafts.topLevelItem(1)]
+    assert tasks.drafts.topLevelItem(0).task == original
+    draft = tasks.drafts.currentItem().task
+    assert draft["paths"] == []
+    assert task_options(draft)["filter"] == {"minModTime": "<300m"}
+    assert draft["checks"]["rescan"] != original["checks"]["rescan"]
+    assert "name" not in draft
+    dock.save_template(dict(original, jobId="123", addTime=TIME))
+    assert "jobId" not in listing.currentItem().template
+    assert "addTime" not in listing.currentItem().template
+    listing.selectAll()
+    dock.template_menu(listing.visualItemRect(listing.item(0)).center())
+    assert not create.isEnabled() and not edit.isEnabled()
+    confirm = Mock(
+        side_effect=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    )
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    dock.delete_button.click()
+    assert listing.count() == 2
+    delete.trigger()
+    assert listing.count() == 0
+    dock.load("local")
+    assert listing.count() == 0
+    assert tasks.drafts.topLevelItemCount() == 2
+
+
+def test_delete_saved_job(qtbot, task_window, monkeypatch):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    open_dialog(1).submit.click()
+    tasks.queue_button.click()
+    qtbot.waitUntil(window.poll.isActive)
+    window.tabs.setCurrentWidget(tasks)
+    tasks.show_server.click()
+    tasks.drafts.setCurrentItem(tasks.drafts.topLevelItem(0))
+    before = requests.copy()
+    confirm = Mock(return_value=QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    tasks.delete_button.click()
+    assert "local settings" in confirm.call_args.args[2]
+    assert not tasks.sent
+    assert tasks.drafts.topLevelItemCount() == 0
+    assert requests == before
 
 
 def test_duplicate_saved_job(qtbot, task_window):

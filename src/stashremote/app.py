@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from . import api
 from .management import GenerationDock, Plugins, ScanDefaultsDock
 from .profiles import APP, credentials, edit_instance, preferences
-from .tasks import Tasks, task_properties
+from .tasks import Tasks, TaskTemplatesDock, task_properties
 from .updates import UpdateDialog
 
 
@@ -212,6 +212,7 @@ class Window(QMainWindow):
         self.duration_timer = QTimer(self, interval=1000)
         self.duration_timer.timeout.connect(self.update_durations)
         self.task_details = TaskDetailsDock(self)
+        self.task_templates = TaskTemplatesDock(self)
         self.queue.currentItemChanged.connect(self.update_details)
         self.tasks.drafts.itemSelectionChanged.connect(self.update_details)
         self.tabs.currentChanged.connect(self.update_details)
@@ -268,7 +269,7 @@ class Window(QMainWindow):
         view = self.menuBar().addMenu("&View")
         view.addAction("&Theme…", self.show_theme)
         view.addAction(self.activity.toggleViewAction())
-        for dock in (self.task_details, *self.settings_docks):
+        for dock in (self.task_details, self.task_templates, *self.settings_docks):
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
             view.addAction(dock.toggleViewAction())
         self.resizeDocks([self.generation], [340], Qt.Orientation.Horizontal)
@@ -444,6 +445,7 @@ class Window(QMainWindow):
             dock.revert()
         self.plugins.listing.clear()
         self.tasks.drafts.clear()
+        self.task_templates.listing.clear()
         self.plugins.search.clear()
         self.plugins.enabled_filter.setCurrentIndex(-1)
         active = self.instances.currentIndex() >= 0
@@ -460,6 +462,7 @@ class Window(QMainWindow):
             self.settings.setValue("current", uid)
             self.key = credentials(self.settings, uid)
             self.tasks.load(uid)
+            self.task_templates.load(uid)
             self.refresh()
         else:
             self.settings.remove("current")
@@ -695,6 +698,9 @@ class Window(QMainWindow):
 
     def duplicate_job(self):
         self.tasks.duplicate(self.queue.selectedItems()[0].job)
+        self.focus_task()
+
+    def focus_task(self):
         self.tabs.setCurrentWidget(self.tasks)
         self.tasks.drafts.scrollToItem(self.tasks.drafts.currentItem())
         self.tasks.drafts.setFocus()
