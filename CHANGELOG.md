@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added **New** beside **Search performers** in the **Performers** tab. It uses the same duplicate check and aliases as **Quick Tag Scenes**, then refreshes the list and selects the new performer.
+
 ## [0.30.0] - 2026-12-19
 
 ### Added

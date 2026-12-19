@@ -68,7 +68,51 @@ def performer_label(performer):
     return name
 
 
-def search_field(layout, placeholder, submit):
+PERFORMER_EXISTS = "Performer already exists"
+
+
+def set_controls_enabled(page, enabled):
+    host = page.host
+    controls = (
+        host.performers,
+        host.quick_tag,
+        page.close_button,
+        host.instances,
+        host.instances_page,
+        host.menuBar(),
+        host.performers.menu,
+        host.history.quick_tag_menu,
+    )
+
+    for control in controls:
+        control.setEnabled(enabled)
+
+
+def create_performer(page, name, select):
+    host = page.host
+    set_controls_enabled(page, False)
+    send = partial(host.client.send, host.instances.currentText(), host.key)
+
+    def created(data):
+        set_controls_enabled(page, True)
+        select(data["performerCreate"])
+
+    def checked(data):
+        if data["findPerformers"]["count"]:
+            set_controls_enabled(page, True)
+            page.status.setText(PERFORMER_EXISTS)
+            return
+        aliases = [name.replace(" ", "_"), name.replace(" ", "")]
+        send(
+            api.CREATE_PERFORMER,
+            {"input": {"name": name, "alias_list": aliases}},
+            created,
+        )
+
+    send(api.PERFORMER_NAME, {"name": name}, checked)
+
+
+def search_field(layout, placeholder, submit, new=None):
     row = QHBoxLayout()
     layout.addLayout(row)
     field = QLineEdit()
@@ -76,6 +120,8 @@ def search_field(layout, placeholder, submit):
     field.setClearButtonEnabled(True)
     field.returnPressed.connect(submit)
     row.addWidget(field)
+    if new is not None:
+        row.addWidget(new)
     button = QPushButton("Search")
     button.clicked.connect(submit)
     row.addWidget(button)
@@ -92,7 +138,13 @@ class Performers(QWidget):
         self.query = None
         self.auto_load = False
         layout = QVBoxLayout(self)
-        self.search = search_field(layout, "Search performers", self.refresh)
+        self.new = QPushButton("New")
+        self.new.setEnabled(False)
+        self.new.clicked.connect(
+            lambda: create_performer(self, self.search.text(), self.show_created)
+        )
+        self.search = search_field(layout, "Search performers", self.refresh, self.new)
+        self.search.textChanged.connect(self.update_new)
         row = QHBoxLayout()
         layout.addLayout(row)
         self.sort = QComboBox()
@@ -146,7 +198,20 @@ class Performers(QWidget):
         self.status.clear()
         self.search.clear()
 
-    def refresh(self):
+    def update_new(self):
+        if self.status.text() == PERFORMER_EXISTS:
+            self.show_count()
+        self.new.setEnabled(
+            bool(self.search.text().strip()) and self.more.isEnabledTo(self)
+        )
+
+    def show_count(self):
+        self.status.setText(f"{self.grid.count()} of {self.total} performers")
+
+    def show_created(self, performer):
+        self.refresh(select_id=performer["id"])
+
+    def refresh(self, *, select_id=None):
         self.serial += 1
         self.auto_load = False
         self.more.hide()
@@ -160,7 +225,7 @@ class Performers(QWidget):
             "sort": sort,
             "direction": self.direction.currentData(),
         }
-        self.load_page()
+        self.load_page(select_id)
 
     def load_more(self):
         self.auto_load = True
@@ -175,9 +240,10 @@ class Performers(QWidget):
         ):
             self.more.click()
 
-    def load_page(self):
+    def load_page(self, select_id=None):
         serial = self.serial
         self.more.setEnabled(False)
+        self.new.setEnabled(False)
         self.status.setText("Searching…")
         url, key = self.host.instances.currentText(), self.host.key
 
@@ -185,9 +251,12 @@ class Performers(QWidget):
             if serial != self.serial:
                 return
             result = data["findPerformers"]
+            selected = None
             for performer in result["performers"]:
                 item = QListWidgetItem(performer_label(performer), self.grid)
                 item.setData(Qt.ItemDataRole.UserRole, performer)
+                if performer["id"] == select_id:
+                    selected = item
                 item.setToolTip(item.text())
                 if performer["image_path"]:
                     self.host.client.portrait(
@@ -197,9 +266,18 @@ class Performers(QWidget):
                         partial(self.show_image, serial, item),
                     )
             self.page += 1
-            self.more.setVisible(self.grid.count() < result["count"])
+            self.total = result["count"]
+            more = self.grid.count() < self.total
+            if select_id is not None and selected is None and more:
+                self.load_page(select_id)
+                return
+            if selected is not None:
+                self.grid.setCurrentItem(selected)
+                self.grid.scrollToItem(selected)
+            self.more.setVisible(more)
             self.more.setEnabled(True)
-            self.status.setText(f"{self.grid.count()} of {result['count']} performers")
+            self.update_new()
+            self.show_count()
 
         self.host.client.send(
             url, key, api.PERFORMERS, {**self.query, "page": self.page}, receive
@@ -368,30 +446,8 @@ class QuickTagScenes(QWidget):
         self.select_performer(self.matches[index.row()])
 
     def create_performer(self):
-        name = self.picker.text()
         self.clear_performer()
-        self.set_controls_enabled(False)
-        send = partial(
-            self.host.client.send, self.host.instances.currentText(), self.host.key
-        )
-
-        def created(data):
-            self.set_controls_enabled(True)
-            self.select_performer(data["performerCreate"])
-
-        def checked(data):
-            if data["findPerformers"]["count"]:
-                self.set_controls_enabled(True)
-                self.status.setText("Performer already exists")
-                return
-            aliases = [name.replace(" ", "_"), name.replace(" ", "")]
-            send(
-                api.CREATE_PERFORMER,
-                {"input": {"name": name, "alias_list": aliases}},
-                created,
-            )
-
-        send(api.PERFORMER_NAME, {"name": name}, checked)
+        create_performer(self, self.picker.text(), self.select_performer)
 
     def select_performer(self, performer):
         self.new.setEnabled(False)
@@ -481,19 +537,6 @@ class QuickTagScenes(QWidget):
             receive,
         )
 
-    def set_controls_enabled(self, enabled):
-        controls = (
-            self,
-            self.close_button,
-            self.host.performers.menu,
-            self.host.history.quick_tag_menu,
-            self.host.instances,
-            self.host.menuBar(),
-            self.host.instances_page,
-        )
-        for control in controls:
-            control.setEnabled(enabled)
-
     def apply(self):
         ids = [
             item.data(0, Qt.ItemDataRole.UserRole)
@@ -504,7 +547,7 @@ class QuickTagScenes(QWidget):
         progress.setFormat("Adding performer %v / %m")
         progress.setValue(0)
         progress.show()
-        self.set_controls_enabled(False)
+        set_controls_enabled(self, False)
         batches = iter(batched(ids, 100))
 
         def send_batch():
@@ -515,7 +558,7 @@ class QuickTagScenes(QWidget):
                 if progress.value() < len(ids):
                     send_batch()
                     return
-                self.set_controls_enabled(True)
+                set_controls_enabled(self, True)
                 self.refresh()
 
             self.host.client.send(

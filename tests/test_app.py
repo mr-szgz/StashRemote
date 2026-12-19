@@ -125,6 +125,7 @@ def server(request, directories, server_logs):
     jobs = [job("8", "RUNNING"), job("9", "READY")]
     cast = {"21": {"5"}, "22": set(), "23": {"7"}}
     performer_names = ["Jane Doe Smith", "Alex"]
+    created_performers = {}
     if hasattr(request, "param"):
         cast = {str(i): set() for i in range(request.param)}
 
@@ -167,6 +168,20 @@ def server(request, directories, server_logs):
                         for i in range(start, min(start + 40, 121))
                     ]
                     data = {"findPerformers": {"count": 121, "performers": matches}}
+                elif body["variables"]["q"] in created_performers:
+                    name = body["variables"]["q"]
+                    matches = [
+                        dict(performer, id=str(i), name=f"{name} {i}", image_path=None)
+                        for i in range(40)
+                    ]
+                    matches.append(dict(created_performers[name], image_path=None))
+                    start = (body["variables"]["page"] - 1) * 40
+                    data = {
+                        "findPerformers": {
+                            "count": len(matches),
+                            "performers": matches[start : start + 40],
+                        }
+                    }
                 else:
                     data = {"findPerformers": {"count": 1, "performers": [performer]}}
             elif query == api.PERFORMER_NAME:
@@ -178,6 +193,7 @@ def server(request, directories, server_logs):
                 data = {
                     "performerCreate": dict(performer, id="42", disambiguation=None)
                 }
+                created_performers[performer["name"]] = data["performerCreate"]
             elif query == api.UNTAGGED_SCENES:
                 scenes = [
                     {
@@ -943,6 +959,37 @@ def test_performer_pages(qtbot, settings, server):
     page.grid.scrollToBottom()
     assert page.more.isEnabled()
     assert searches()[-1] == {"q": "", "sort": "name", "direction": "ASC", "page": 1}
+
+
+def test_new_performer(qtbot, task_window):
+    window, requests, _ = task_window
+    window.performers_action.trigger()
+    page = window.performers
+    qtbot.waitUntil(lambda: page.grid.count() == 40)
+    row = page.layout().itemAt(0).layout()
+    assert row.itemAt(0).widget() == page.search
+    assert row.itemAt(1).widget() == page.new
+    assert not page.new.isEnabled()
+    page.search.setText("Jane Doe")
+    page.new.click()
+    assert not page.new.isEnabled()
+    page.new.click()
+    qtbot.waitUntil(lambda: bool(page.grid.selectedItems()))
+    assert window.tabs.currentWidget() == page
+    assert page.grid.count() == 41
+    assert page.grid.currentItem().data(Qt.ItemDataRole.UserRole)["id"] == "42"
+    assert page.grid.currentItem().text() == page.search.text() == "Jane Doe"
+    assert page.more.isHidden()
+    page.new.click()
+    qtbot.waitUntil(lambda: page.status.text() == "Performer already exists")
+    assert page.grid.currentRow() == 40
+    assert page.new.isEnabled()
+    assert [
+        args for _, _, query, args in requests if query == api.CREATE_PERFORMER
+    ] == [{"input": {"name": "Jane Doe", "alias_list": ["Jane_Doe", "JaneDoe"]}}]
+    page.search.clear()
+    assert not page.new.isEnabled()
+    assert page.status.text() == "41 of 41 performers"
 
 
 def test_recent_performers_follow_server(settings):
