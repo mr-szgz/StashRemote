@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QProgressBar,
     QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -108,7 +109,7 @@ def set_controls_enabled(page, enabled):
     host = page.host
     controls = (
         host.performers,
-        host.quick_tag,
+        *host.quick_tags,
         page.close_button,
         host.instances,
         host.instances_page,
@@ -382,6 +383,8 @@ class QuickTagScenes(QWidget):
         self.search = search_field(query_layout, "Search scenes", self.refresh)
         self.search.textChanged.connect(self.clear_results)
         layout.addWidget(self.query_panel)
+        self.progress = QProgressBar()
+        layout.addWidget(self.progress)
         self.scenes = QTreeWidget()
         self.scenes.setUniformRowHeights(True)
         self.scenes.setRootIsDecorated(False)
@@ -407,6 +410,7 @@ class QuickTagScenes(QWidget):
         self.add.clicked.connect(self.apply)
         self.scenes.itemSelectionChanged.connect(self.update_selection)
         row.addWidget(self.add)
+        self.reset()
 
     def open_performers(self):
         page = self.host.performers
@@ -531,7 +535,7 @@ class QuickTagScenes(QWidget):
 
     def clear_results(self):
         self.serial += 1
-        self.host.progress.hide()
+        self.progress.hide()
         self.scenes.clear()
         self.status.clear()
         self.select_all.setEnabled(False)
@@ -551,7 +555,7 @@ class QuickTagScenes(QWidget):
             return
         self.scenes.setEnabled(False)
         self.status.setText("Searching…")
-        progress = self.host.progress
+        progress = self.progress
         progress.setRange(0, 0)
         progress.setFormat("Searching scenes %v / %m")
         progress.show()
@@ -578,12 +582,12 @@ class QuickTagScenes(QWidget):
                 items.append(item)
             self.scenes.addTopLevelItems(items)
             loaded = self.scenes.topLevelItemCount()
-            self.host.progress.setMaximum(result["count"])
-            self.host.progress.setValue(loaded)
+            self.progress.setMaximum(result["count"])
+            self.progress.setValue(loaded)
             if loaded < result["count"]:
                 self.load_page(serial, page + 1)
                 return
-            self.host.progress.hide()
+            self.progress.hide()
             self.scenes.setEnabled(True)
             self.select_all.setEnabled(bool(loaded))
             self.update_selection()
@@ -601,7 +605,7 @@ class QuickTagScenes(QWidget):
             item.data(0, Qt.ItemDataRole.UserRole)
             for item in self.scenes.selectedItems()
         ]
-        progress = self.host.progress
+        progress = self.progress
         progress.setRange(0, len(ids))
         progress.setFormat("Adding performer %v / %m")
         progress.setValue(0)

@@ -1051,19 +1051,125 @@ def test_history_quick_tag(qtbot, settings, server, monkeypatch):
     assert menu.title() == "Quick Tag"
     assert [a.text() for a in menu.actions()] == ["Sam", "Alex (UK)"]
     menu.actions()[1].trigger()
-    tag = window.quick_tag
+    tag = window.tabs.currentWidget()
     assert window.tabs.currentWidget() == tag
     assert tag.performer == alex
     assert tag.search.text() == '"Alex" OR "A Smith"'
     qtbot.waitUntil(tag.select_all.isEnabled)
 
 
+def test_independent_quick_tag_tabs(qtbot, task_window, monkeypatch):
+    window, _, _ = task_window
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    tabs = window.tabs
+    window.quick_tag_action.trigger()
+    first = tabs.currentWidget()
+    first.select_performer(
+        {"id": "8", "name": "Sam", "alias_list": [], "disambiguation": None}
+    )
+    first.search.setText("first search")
+    first.search.returnPressed.emit()
+    qtbot.waitUntil(first.select_all.isEnabled)
+    first.scenes.setCurrentItem(first.scenes.topLevelItem(0))
+    selected = first.scenes.currentItem()
+
+    window.performers_action.trigger()
+    page = window.performers
+    page.search.setText("Alex")
+    page.search.returnPressed.emit()
+    qtbot.waitUntil(lambda: page.grid.count() == 1)
+    monkeypatch.setattr(page.menu, "popup", Mock())
+    page.context_menu(page.grid.visualItemRect(page.grid.item(0)).center())
+    page.menu.actions()[0].trigger()
+    middle = tabs.currentWidget()
+    qtbot.waitUntil(middle.select_all.isEnabled)
+    middle.scenes.setCurrentItem(middle.scenes.topLevelItem(0))
+    middle.select_all.click()
+
+    history = window.history
+    window.activity_tabs.setCurrentWidget(history)
+    history.observe(TIME, "Scanning folder /media/Alex")
+    item = history.rows[folder_path("/media/Alex")]
+    history.table.scrollToItem(item)
+    monkeypatch.setattr(history.menu, "popup", Mock())
+    history.context_menu(history.table.visualItemRect(item).center())
+    history.quick_tag_menu.actions()[0].trigger()
+    last = tabs.currentWidget()
+    assert window.quick_tags == [first, middle, last]
+    qtbot.waitUntil(last.select_all.isEnabled)
+    assert last.performer["id"] == middle.performer["id"] == "7"
+    assert not last.scenes.selectedItems()
+    last.scenes.setCurrentItem(last.scenes.topLevelItem(1))
+    last_selected = last.scenes.currentItem()
+    for tab in (first, middle, last):
+        tabs.setCurrentWidget(tab)
+        assert window.details.properties.topLevelItem(0).text(0) == "Scene ID"
+    assert len(middle.scenes.selectedItems()) == 2
+    middle.close_button.click()
+    assert tabs.currentWidget() == last
+    assert window.quick_tags == [first, last]
+    assert last.scenes.selectedItems() == [last_selected]
+    assert last.search.text() == '"Alex" OR "A Smith" OR "Lex"'
+    tabs.setCurrentWidget(first)
+    assert first.picker.text() == "Sam"
+    assert first.search.text() == "first search"
+    assert first.scenes.selectedItems() == [selected]
+    assert first.scenes.topLevelItemCount() == 3
+    window.quick_tag_action.trigger()
+    fresh = tabs.currentWidget()
+    assert fresh not in (first, last)
+    assert not fresh.picker.text() and not fresh.search.isEnabled()
+    assert not fresh.scenes.topLevelItemCount()
+    qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
+    window.instances.setCurrentIndex(-1)
+    assert not window.quick_tags
+
+
+def test_quick_tag_pending_search_on_close(qtbot, task_window, monkeypatch):
+    window, _, _ = task_window
+    performer = {
+        "id": "8",
+        "name": "Sam",
+        "alias_list": [],
+        "disambiguation": None,
+        "image_path": None,
+    }
+    pending = []
+    send = window.client.send
+
+    def capture(url, key, query, variables, receive):
+        if query == api.UNTAGGED_SCENES:
+            pending.append(receive)
+        else:
+            return send(url, key, query, variables, receive)
+
+    monkeypatch.setattr(window.client, "send", capture)
+    window.open_quick_tag(performer)
+    first = window.tabs.currentWidget()
+    window.open_quick_tag(performer)
+    second = window.tabs.currentWidget()
+    assert first is not second
+    assert not first.progress.isHidden() and not second.progress.isHidden()
+    destroyed = Event()
+    first.destroyed.connect(destroyed.set)
+    first.close_button.click()
+    qtbot.waitUntil(destroyed.is_set)
+    empty = {"findScenes": {"count": 0, "scenes": []}}
+    pending[0](empty)
+    assert not second.progress.isHidden()
+    assert second.status.text() == "Searching…"
+    pending[1](empty)
+    assert second.progress.isHidden()
+    assert second.status.text() == "No matching scenes"
+
+
 def test_search_in_performers(qtbot, task_window):
     window, requests, _ = task_window
-    tag = window.quick_tag
     page = window.performers
     for name in ("Jane Doe", "Sam"):
         window.open_quick_tag()
+        tag = window.tabs.currentWidget()
         tag.picker.setText(name)
         tag.search.setText('"different" OR "terms"')
         tag.search_performers.click()
@@ -1087,9 +1193,9 @@ def test_recent_performers(qtbot, settings, server, monkeypatch):
     assert prefs.recent_limit.value() == prefs.recent_limit.maximum() == 100
     alex = {"id": "7", "name": "Alex", "alias_list": ["Smith"], "disambiguation": "UK"}
     sam = {"id": "8", "name": "Sam", "alias_list": [], "disambiguation": None}
-    tag = window.quick_tag
     for performer in (sam, alex, sam):
         window.open_quick_tag(performer)
+        tag = window.tabs.currentWidget()
         qtbot.waitUntil(tag.select_all.isEnabled)
     qtbot.mouseClick(tag.picker, Qt.MouseButton.LeftButton)
     popup = tag.completer.popup()
@@ -1154,7 +1260,7 @@ def test_recent_performers(qtbot, settings, server, monkeypatch):
     assert reopened.app_settings.recent_limit.value() == 1
     qtbot.waitUntil(reopened.poll.isActive)
     reopened.open_quick_tag()
-    tag = reopened.quick_tag
+    tag = reopened.tabs.currentWidget()
     qtbot.waitUntil(tag.picker.hasFocus)
     qtbot.mouseClick(tag.picker, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(tag.completer.popup().isVisible)
@@ -1177,7 +1283,7 @@ def test_recent_performers(qtbot, settings, server, monkeypatch):
 def test_new_quick_tag_performer(qtbot, task_window, name, aliases):
     window, requests, _ = task_window
     window.open_quick_tag()
-    tag = window.quick_tag
+    tag = window.tabs.currentWidget()
     assert not tag.new.isEnabled()
     qtbot.keyClicks(tag.picker, name)
     tag.new.click()
@@ -1243,7 +1349,7 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
     clipboard.setText.assert_called_once_with('"Alex" OR "A Smith" OR "Lex"')
     assert action.text() == "Quick Tag Performer"
     action.trigger()
-    tag = window.quick_tag
+    tag = window.tabs.currentWidget()
     assert tabs.currentWidget() == tag
     assert tabs.tabText(tabs.indexOf(tag)) == "Quick Tag Scenes"
     assert tag.search.text() == '"Alex" OR "A Smith" OR "Lex"'
@@ -1312,7 +1418,8 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
     tabs.tabBar().tabButton(tabs.indexOf(tag), QTabBar.ButtonPosition.RightSide).click()
     assert tabs.count() == 3
     window.quick_tag_action.trigger()
-    assert tabs.currentWidget() == tag
+    assert tabs.currentWidget() is not tag
+    tag = tabs.currentWidget()
     assert not tag.search.isEnabled()
     qtbot.keyClicks(tag.picker, "Lex")
     qtbot.waitUntil(lambda: tag.names.rowCount() == 1)
@@ -1338,17 +1445,17 @@ def test_paginated_tagging(qtbot, settings, server):
     window.open_quick_tag(
         {"id": "7", "name": "Alex", "alias_list": [], "disambiguation": None}
     )
-    tag = window.quick_tag
+    tag = window.tabs.currentWidget()
     qtbot.waitUntil(tag.select_all.isEnabled)
     assert [r[3]["page"] for r in requests if r[2] == api.UNTAGGED_SCENES] == [1, 2, 3]
     tag.select_all.click()
     tag.add.click()
-    assert window.progress.maximum() == 501
-    assert not window.progress.isHidden()
+    assert tag.progress.maximum() == 501
+    assert not tag.progress.isHidden()
     qtbot.waitUntil(lambda: tag.status.text() == "No matching scenes")
     batches = [r[3]["ids"] for r in requests if r[2] == api.ADD_PERFORMER]
     assert [len(batch) for batch in batches] == [100] * 5 + [1]
-    assert window.progress.isHidden()
+    assert tag.progress.isHidden()
 
 
 def test_unsaved_settings(qtbot, settings, server, monkeypatch):
@@ -1574,7 +1681,7 @@ def test_performer_preview_changes(qtbot, task_window):
     qtbot.waitUntil(lambda: not dock.preview.isHidden())
     assert dock.properties.topLevelItem(1).text(1) == "Alex"
     assert dock.preview.source.width() == 1
-    tag = window.quick_tag
+    tag = window.tabs.currentWidget()
     qtbot.waitUntil(tag.select_all.isEnabled)
     tag.scenes.setCurrentItem(tag.scenes.topLevelItem(0))
     assert dock.preview.isHidden()
@@ -1584,7 +1691,7 @@ def test_performer_preview_changes(qtbot, task_window):
     qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
     assert dock.preview.isHidden()
     assert dock.properties.topLevelItem(1).text(1) == "Sam"
-    tag.reset()
+    window.tabs.currentWidget().reset()
     assert dock.properties.topLevelItemCount() == 0
     assert dock.preview.isHidden()
 

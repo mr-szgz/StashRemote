@@ -719,7 +719,7 @@ class Window(QMainWindow):
         self.tabs.addTab(self.tasks, "Tasks")
         self.paths = Paths(self)
         self.performers = Performers(self)
-        self.quick_tag = QuickTagScenes(self)
+        self.quick_tags = []
         self.performers.chosen.connect(self.open_quick_tag)
         layout = QVBoxLayout(self.queue_page)
         self.task_type = QComboBox()
@@ -775,9 +775,6 @@ class Window(QMainWindow):
         self.activity.setWidget(activity_panel)
         activity_layout = QVBoxLayout(activity_panel)
         activity_layout.setContentsMargins(0, 0, 0, 0)
-        self.progress = QProgressBar()
-        self.progress.hide()
-        activity_layout.addWidget(self.progress)
         activity_layout.addWidget(self.activity_tabs)
         self.history = History(settings)
         self.stash_output = LogPanel(
@@ -811,7 +808,6 @@ class Window(QMainWindow):
             self.tasks.drafts,
             self.paths.tree,
             self.performers.grid,
-            self.quick_tag.scenes,
         ):
             tree.itemSelectionChanged.connect(self.select_main_details)
             tree.itemClicked.connect(self.select_main_details)
@@ -831,8 +827,6 @@ class Window(QMainWindow):
             Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea
         )
         self.app_settings = ApplicationSettings(settings)
-        self.quick_tag.recents_changed.connect(self.history.refresh_performers)
-        self.quick_tag.performer_changed.connect(self.select_main_details)
         self.app_settings.recent_limit.valueChanged.connect(
             self.history.refresh_performers
         )
@@ -986,16 +980,30 @@ class Window(QMainWindow):
         advance()
 
     def open_quick_tag(self, performer=None):
-        self.open_tab(self.quick_tag, "Quick Tag Scenes", self.close_quick_tag)
-        if performer is None:
-            self.quick_tag.reset()
-            self.quick_tag.picker.setFocus()
-        else:
-            self.quick_tag.select_performer(performer)
+        page = QuickTagScenes(self)
+        self.quick_tags.append(page)
 
-    def close_quick_tag(self):
-        self.quick_tag.reset()
-        self.tabs.removeTab(self.tabs.indexOf(self.quick_tag))
+        def select_details():
+            if self.tabs.currentWidget() == page:
+                self.select_main_details()
+
+        page.recents_changed.connect(self.history.refresh_performers)
+        page.performer_changed.connect(select_details)
+        page.scenes.itemSelectionChanged.connect(select_details)
+        page.scenes.itemClicked.connect(select_details)
+        self.open_tab(page, "Quick Tag Scenes", lambda: self.close_quick_tag(page))
+        if performer is None:
+            page.picker.setFocus()
+        else:
+            page.select_performer(performer)
+
+    def close_quick_tag(self, page):
+        page.delay.stop()
+        page.lookup_serial += 1
+        page.serial += 1
+        self.quick_tags.remove(page)
+        self.tabs.removeTab(self.tabs.indexOf(page))
+        page.deleteLater()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -1154,7 +1162,8 @@ class Window(QMainWindow):
         self.paths.reset()
         self.performers.reset()
         with QSignalBlocker(self.tabs):
-            self.close_quick_tag()
+            for page in self.quick_tags.copy():
+                self.close_quick_tag(page)
         self.tasks.pending = None
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
@@ -1280,7 +1289,7 @@ class Window(QMainWindow):
 
     def refresh_current(self):
         page = self.tabs.currentWidget()
-        if page in (self.performers, self.quick_tag):
+        if page == self.performers or isinstance(page, QuickTagScenes):
             page.refresh()
             return
         if page == self.paths:
@@ -1536,8 +1545,8 @@ class Window(QMainWindow):
             performer = item.data(Qt.ItemDataRole.UserRole)
             self.details.show_performer(performer)
             return
-        if page == self.quick_tag:
-            item = self.quick_tag.scenes.currentItem()
+        if isinstance(page, QuickTagScenes):
+            item = page.scenes.currentItem()
             if item and item.isSelected():
                 self.details.show_details(
                     [
@@ -1554,8 +1563,8 @@ class Window(QMainWindow):
                     ]
                 )
                 return
-            if self.quick_tag.performer is not None:
-                self.details.show_performer(self.quick_tag.performer)
+            if page.performer is not None:
+                self.details.show_performer(page.performer)
                 return
         if page == self.paths:
             selected = self.paths.selected_paths()
