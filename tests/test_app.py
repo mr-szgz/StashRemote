@@ -651,6 +651,8 @@ def test_layout_persists_on_close(qtbot, settings, server):
     qtbot.waitUntil(window.poll.isActive)
     window.resize(1150, 800)
     window.settings_button.click()
+    window.activity_tabs.tabBar().moveTab(2, 0)
+    window.activity_tabs.tabBar().moveTab(2, 1)
     window.activity.close()
     window.tabs.tabBar().moveTab(1, 0)
     window.plugins_action.trigger()
@@ -679,6 +681,11 @@ def test_layout_persists_on_close(qtbot, settings, server):
     assert reopened.size() == size
     assert reopened.tabs.indexOf(reopened.instance_settings) == -1
     assert reopened.activity.isHidden()
+    assert [reopened.activity_tabs.widget(i) for i in range(3)] == [
+        reopened.history,
+        reopened.task_output,
+        reopened.stash_output,
+    ]
     assert reopened.tabs.widget(0) == reopened.tasks
     assert reopened.tabs.currentWidget() == reopened.queue_page
     assert reopened.tabs.count() == 2
@@ -1519,6 +1526,9 @@ def test_activity_history(qtbot, settings, server, monkeypatch, tmp_path, direct
         "Task Logs",
         "History",
     ]
+    assert tabs.isMovable()
+    tabs.tabBar().moveTab(2, 0)
+    assert tabs.widget(0) == window.history
     history = window.history
     tabs.setCurrentWidget(history)
     table = history.table
@@ -1848,6 +1858,11 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
     panel = getattr(window, source)
     window.activity_tabs.setCurrentWidget(panel)
     logs = panel.logs
+    combo = panel.performer_filter
+    assert combo.currentText() == "All Performers"
+    assert combo.itemData(1) == alex
+    combo.setCurrentIndex(1)
+    assert history.performer_filter.currentIndex() == 0
     messages = [
         "Reading /media/A Smith.mp4",
         "Moved /media/a.jpg to /media/b.jpg",
@@ -1877,6 +1892,17 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
     assert logs.headerItem().text(server_column) == "Server Path"
     assert logs.headerItem().text(local_column) == "Mapped Path"
     first = logs.topLevelItem(0)
+    assert not first.isHidden()
+    assert logs.topLevelItem(1).isHidden()
+    assert logs.topLevelItem(2).isHidden()
+    clipboard = Mock()
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
+    panel.copy_output.click()
+    assert clipboard.setText.call_args.args[0].splitlines() == [
+        "\t".join(first.text(i) for i in range(logs.columnCount()))
+    ]
+    combo.setCurrentIndex(0)
+    assert not logs.topLevelItem(2).isHidden()
     assert first.text(server_column) == "/media/A Smith.mp4"
     assert first.text(local_column) == r"C:\Media\A Smith.mp4"
     assert logs.topLevelItem(1).text(server_column) == "/media/a.jpg, /media/b.jpg"
@@ -1908,10 +1934,16 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
     launch.assert_called_with(["explorer.exe", "/select,", r"C:\Media\b.jpg"])
     actions = right_click(2)
     assert not actions["Reveal in File Explorer"].isEnabled()
+    combo.setCurrentIndex(1)
     history.set_mappings({"/media": "D:/Alex"})
+    assert not logs.topLevelItem(1).isHidden()
     assert first.text(local_column) == r"D:\Alex\A Smith.mp4"
     assert right_click(1)["Quick Tag"].menu().actions()[0].data() == alex
     history.set_mappings({})
+    assert logs.topLevelItem(1).isHidden()
+    window.app_settings.clear_recent.click()
+    assert combo.count() == 1
+    assert not logs.topLevelItem(1).isHidden()
     assert first.text(server_column) == "/media/A Smith.mp4"
     assert first.text(local_column) == first.toolTip(local_column) == ""
     assert not right_click(0)["Reveal in File Explorer"].isEnabled()

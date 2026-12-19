@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 from . import api, windows_files
 from .date_store import DateStore
 from .dates import ModificationDates
-from .history import TASK_LOG_LIMIT, History, log_paths
+from .history import TASK_LOG_LIMIT, History, PerformerFilter, log_paths
 from .instance import Instance
 from .management import ApplicationSettings, InstanceSettings, Plugins
 from .paths import (
@@ -99,7 +99,10 @@ class LogPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         actions = QHBoxLayout()
         layout.addLayout(actions)
-        actions.addStretch()
+        self.performer_filter = PerformerFilter()
+        history.performers_changed.connect(self.performer_filter.refresh)
+        self.performer_filter.changed.connect(self.apply_filter)
+        actions.addWidget(self.performer_filter, 1)
         self.logs = table([*labels, "Server Path", "Mapped Path"])
         history.mappings_changed.connect(self.update_mappings)
         layout.addWidget(self.logs)
@@ -137,9 +140,26 @@ class LogPanel(QWidget):
         for column in range(self.logs.columnCount() - 3, self.logs.columnCount()):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
 
+    def insert_log(self, index, time, *values):
+        item = LogItem([timestamp(time), *values], self.history.mappings)
+        self.logs.insertTopLevelItem(index, item)
+        self.filter_item(item)
+
+    def filter_item(self, item):
+        hidden = not self.performer_filter.matches(item, item.server_column)
+        if hidden and item.isSelected():
+            item.setSelected(False)
+        item.setHidden(hidden)
+
+    def apply_filter(self):
+        for index in range(self.logs.topLevelItemCount()):
+            self.filter_item(self.logs.topLevelItem(index))
+
     def update_mappings(self):
         for index in range(self.logs.topLevelItemCount()):
-            self.logs.topLevelItem(index).update_mapping(self.history.mappings)
+            item = self.logs.topLevelItem(index)
+            item.update_mapping(self.history.mappings)
+            self.filter_item(item)
 
     def context_menu(self, point):
         item = self.logs.itemAt(point)
@@ -155,6 +175,8 @@ class LogPanel(QWidget):
         rows = []
         for index in range(self.logs.topLevelItemCount()):
             item = self.logs.topLevelItem(index)
+            if item.isHidden():
+                continue
             rows.append("\t".join(item.text(i) for i in range(self.logs.columnCount())))
         QApplication.clipboard().setText("\n".join(rows))
 
@@ -601,6 +623,7 @@ class Window(QMainWindow):
         self.activity = QDockWidget("Activity", self)
         self.activity.setObjectName("activity")
         self.activity_tabs = QTabWidget()
+        self.activity_tabs.setMovable(True)
         activity_panel = QWidget()
         self.activity.setWidget(activity_panel)
         activity_layout = QVBoxLayout(activity_panel)
@@ -622,10 +645,19 @@ class Window(QMainWindow):
             self.reload_task_logs,
             lambda: self.task_output.logs.clear(),
         )
-        self.activity_tabs.addTab(self.stash_output, "Stash Logs")
-        self.activity_tabs.addTab(self.task_output, "Task Logs")
+        activity_pages = {
+            "Stash Logs": self.stash_output,
+            "Task Logs": self.task_output,
+            "History": self.history,
+        }
+        for title, page in activity_pages.items():
+            self.activity_tabs.addTab(page, title)
+        if settings.contains("layout/activityTabOrder"):
+            order = settings.value("layout/activityTabOrder", type=list)
+            for index, title in enumerate(order):
+                source = self.activity_tabs.indexOf(activity_pages[title])
+                self.activity_tabs.tabBar().moveTab(source, index)
         self.history.quick_tag_requested.connect(self.open_quick_tag)
-        self.activity_tabs.addTab(self.history, "History")
         self.history_selected = False
         for tree in (
             self.queue,
@@ -859,6 +891,10 @@ class Window(QMainWindow):
             [self.tabs.tabText(self.tabs.indexOf(page)) for page in pages],
         )
         self.settings.setValue("layout/currentTab", pages.index(current))
+        self.settings.setValue(
+            "layout/activityTabOrder",
+            [self.activity_tabs.tabText(i) for i in range(self.activity_tabs.count())],
+        )
         self.settings.sync()
         super().closeEvent(event)
 
@@ -1129,16 +1165,13 @@ class Window(QMainWindow):
             if prefs.sounds[event].isChecked():
                 QApplication.beep()
 
-    def task_log_item(self, time, job, task, message):
-        return LogItem([timestamp(time), job, task, message], self.history.mappings)
-
     def load_task_logs(self):
         logs = self.task_output.logs
         scroll = logs.verticalScrollBar()
         position = scroll.value()
         logs.clear()
         for row in self.history.store.task_logs():
-            logs.addTopLevelItem(self.task_log_item(*row))
+            self.task_output.insert_log(logs.topLevelItemCount(), *row)
         scroll.setValue(position)
 
     def reload_task_logs(self):
@@ -1169,7 +1202,7 @@ class Window(QMainWindow):
         scroll = logs.verticalScrollBar()
         position = scroll.value()
         for entry in entries:
-            logs.insertTopLevelItem(0, self.task_log_item(*entry))
+            self.task_output.insert_log(0, *entry)
             if logs.topLevelItemCount() > TASK_LOG_LIMIT:
                 logs.takeTopLevelItem(TASK_LOG_LIMIT)
         scroll.setValue(position)
@@ -1419,14 +1452,14 @@ class Window(QMainWindow):
         previous = self.log_entries
         self.log_entries = Counter()
         for key in snapshot:
-            time, level, message = key
+            time, _, message = key
             self.log_entries[key] += 1
             if key not in previous and self.log_entries[key] == 1:
                 self.history.observe(time, message)
             if self.log_entries[key] <= self.cleared_logs[key]:
                 continue
-            self.stash_output.logs.addTopLevelItem(
-                LogItem([timestamp(time), level, message], self.history.mappings)
+            self.stash_output.insert_log(
+                self.stash_output.logs.topLevelItemCount(), *key
             )
         self.history.flush()
         scroll.setValue(position)

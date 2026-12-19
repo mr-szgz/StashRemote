@@ -272,7 +272,41 @@ class HistoryStore:
         self.db.commit()
 
 
+class PerformerFilter(QComboBox):
+    changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("Recent Performers")
+        self.names = []
+        self.refresh([])
+        self.currentIndexChanged.connect(self.update_names)
+
+    def refresh(self, performers):
+        selected = self.currentData()
+        with QSignalBlocker(self):
+            self.clear()
+            self.addItem("All Performers")
+            for performer in performers:
+                self.addItem(performer_label(performer), performer)
+                if selected and selected["id"] == performer["id"]:
+                    self.setCurrentIndex(self.count() - 1)
+        if selected != self.currentData():
+            self.update_names()
+
+    def update_names(self):
+        performer = self.currentData()
+        self.names = performer_names(performer) if performer else []
+        self.changed.emit()
+
+    def matches(self, item, column):
+        return not self.names or matches_performer(
+            (item.text(column), item.text(column + 1)), self.names
+        )
+
+
 class History(QWidget):
+    performers_changed = Signal(list)
     mappings_changed = Signal()
     quick_tag_requested = Signal(dict)
 
@@ -281,7 +315,6 @@ class History(QWidget):
         self.store = HistoryStore(settings)
         self.settings = settings
         self.uid = None
-        self.names = []
         self.destroyed.connect(self.store.db.close)
         self.pending = {}
         self.cleared_through = {}
@@ -294,9 +327,8 @@ class History(QWidget):
             self.filter.addItem(kind + "s", kind)
         controls = QHBoxLayout()
         controls.addWidget(self.filter, 1)
-        self.performer_filter = QComboBox()
-        self.performer_filter.setAccessibleName("Recent Performers")
-        self.performer_filter.addItem("All Performers")
+        self.performer_filter = PerformerFilter()
+        self.performers_changed.connect(self.performer_filter.refresh)
         controls.addWidget(self.performer_filter, 1)
         self.clear_button = QPushButton("Clear History")
         self.clear_button.setEnabled(False)
@@ -318,7 +350,7 @@ class History(QWidget):
         self.rows = {}
         self.mappings = {}
         self.filter.currentIndexChanged.connect(self.apply_filter)
-        self.performer_filter.currentIndexChanged.connect(self.apply_filter)
+        self.performer_filter.changed.connect(self.apply_filter)
         self.menu = QMenu(self)
         self.reveal = self.menu.addAction(
             "Reveal in File Explorer", lambda: self.reveal_path(self.reveal.data())
@@ -355,24 +387,15 @@ class History(QWidget):
         self.table.setSortingEnabled(True)
 
     def refresh_performers(self):
-        combo = self.performer_filter
-        selected = combo.currentData()
-        with QSignalBlocker(combo):
-            combo.clear()
-            combo.addItem("All Performers")
-            if self.uid is not None:
-                for performer in recent_performers(self.settings, self.uid):
-                    combo.addItem(performer_label(performer), performer)
-                    if selected and selected["id"] == performer["id"]:
-                        combo.setCurrentIndex(combo.count() - 1)
-        if selected != combo.currentData():
-            self.apply_filter()
+        self.performers_changed.emit(
+            recent_performers(self.settings, self.uid) if self.uid is not None else []
+        )
 
     def clear_history(self):
         # Stash replays recent log entries on each poll, including after a restart.
         kind = self.filter.currentData()
         visible = [path for path, item in self.rows.items() if not item.isHidden()]
-        if self.names:
+        if self.performer_filter.names:
             cutoffs = {path_digest(path): self.rows[path].seen for path in visible}
             self.store.clear_paths(visible, cutoffs)
             self.cleared_through.update(cutoffs)
@@ -380,7 +403,7 @@ class History(QWidget):
             through = max(self.rows[path].seen for path in visible)
             self.store.clear(kind, through)
             self.cleared_through[kind] = through
-        if kind is None and not self.names:
+        if kind is None and not self.performer_filter.names:
             self.pending.clear()
             self.table.clear()
             self.rows.clear()
@@ -396,7 +419,7 @@ class History(QWidget):
         for path, item in self.rows.items():
             self.update_mapping(path, item)
         self.mappings_changed.emit()
-        if self.names:
+        if self.performer_filter.names:
             self.apply_filter()
 
     def update_mapping(self, path, item):
@@ -446,13 +469,9 @@ class History(QWidget):
     def matches(self, item):
         if self.filter.currentData() not in (None, item.text(0)):
             return False
-        return not self.names or matches_performer(
-            (item.text(1), item.text(2)), self.names
-        )
+        return self.performer_filter.matches(item, 1)
 
     def apply_filter(self):
-        performer = self.performer_filter.currentData()
-        self.names = performer_names(performer) if performer else []
         for item in self.rows.values():
             hidden = not self.matches(item)
             if hidden and item.isSelected():
