@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-18
+
+### Changed
+
+- Updated **Details** to request mapped image previews directly from File Explorer's shared thumbnail cache at a size based on the dock width and display scaling.
+
 ## [0.21.0] - 2026-12-18
 
 ### Added
