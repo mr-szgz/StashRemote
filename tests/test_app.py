@@ -971,7 +971,7 @@ def test_performer_pages(qtbot, settings, server):
     qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
     page.grid.scrollToBottom()
     assert page.more.isEnabled()
-    assert page.grid.item(0).text() == "Person 0"
+    assert page.grid.item(0).data(Qt.ItemDataRole.UserRole)["id"] == "0"
     assert {"q": "", "sort": "name", "direction": "ASC", "page": 1} in searches()
 
 
