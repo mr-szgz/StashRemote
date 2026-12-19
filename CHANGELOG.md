@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-18
+
+### Added
+
+- Added **Task Logs** to **Activity**. StashRemote saves the latest 1,000 task messages per instance and server, even while you use other tabs. Paths in these messages also appear in **History**.
+- Added **Help > About** with the app version, project link, and dependency credits.
+
+### Changed
+
+- Renamed **Logs** to **Stash Logs** and **Subtask** to **Recent Log** in the queue and task details.
+
 ## [0.21.1] - 2026-12-18
 
 ### Changed
