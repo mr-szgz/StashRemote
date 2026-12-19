@@ -625,6 +625,14 @@ def test_layout_persists_on_close(qtbot, settings, server):
     header.moveSection(0, 2)
     header.resizeSection(4, 308)
     window.queue.sortItems(3, Qt.SortOrder.DescendingOrder)
+    image = QImage(100, 100, QImage.Format.Format_RGB32)
+    image.fill(Qt.GlobalColor.white)
+    window.details.show_preview(window.details.serial, image)
+    splitter = window.details.widget()
+    qtbot.waitUntil(splitter.handle(1).isVisible)
+    splitter.setSizes([500, 200])
+    preview_sizes = splitter.sizes()
+    window.details.media.hide()
     size = window.size()
     window.close()
 
@@ -648,6 +656,9 @@ def test_layout_persists_on_close(qtbot, settings, server):
     assert header.sectionSize(4) == 308
     assert header.sortIndicatorSection() == 3
     assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+    reopened.details.show_preview(reopened.details.serial, image)
+    qtbot.waitUntil(reopened.details.widget().handle(1).isVisible)
+    assert reopened.details.widget().sizes() == preview_sizes
 
 
 def test_queue_columns(qtbot, settings, server):
@@ -1318,6 +1329,20 @@ def test_shared_details(qtbot, settings, server, directories):
     window.show_queue([job("8", "RUNNING")])
     qtbot.waitUntil(dock.preview.isVisible)
     assert not dock.preview.pixmap().isNull()
+    splitter = dock.widget()
+    assert splitter.orientation() == Qt.Orientation.Vertical
+    assert splitter.handle(1).isVisible()
+    portrait = QImage(100, 200, QImage.Format.Format_RGB32)
+    portrait.fill(Qt.GlobalColor.white)
+    dock.show_preview(dock.serial, portrait)
+    splitter.setSizes([80, 500])
+    small = dock.preview.pixmap().height()
+    splitter.setSizes([240, 340])
+    size = dock.preview.pixmap().size()
+    assert size.height() > small
+    assert size == portrait.size().scaled(
+        dock.preview.size(), Qt.AspectRatioMode.KeepAspectRatio
+    )
     qtbot.waitUntil(lambda: "Server size" in properties())
     assert {
         "Type": "Image",
@@ -1345,6 +1370,7 @@ def test_shared_details(qtbot, settings, server, directories):
     assert "Latest file change" in properties()
     dock.show_preview(dock.serial - 1, QImage(12, 12, QImage.Format.Format_RGB32))
     assert dock.preview.isHidden()
+    assert dock.properties.height() == splitter.height()
     window.activity_tabs.setCurrentIndex(0)
     assert properties()["ID"] == "8"
     window.paths_action.trigger()
@@ -1386,6 +1412,12 @@ def test_history_video_preview(qtbot, settings, server, directories):
     player = video.player
     qtbot.waitUntil(lambda: player.videoSink().videoFrame().isValid())
     assert video.isVisible() and not player.isPlaying()
+    splitter = dock.widget()
+    splitter.setSizes([120, 480])
+    small = player.videoOutput().height()
+    splitter.setSizes([300, 300])
+    assert player.videoOutput().height() > small
+    assert video.slider.isVisible()
     assert video.slider.maximum() == player.duration() == 4000
     video.toggle.click()
     qtbot.waitUntil(lambda: video.slider.value() > 0)

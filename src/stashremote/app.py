@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
+    QSplitter,
     QStyle,
     QSystemTrayIcon,
     QTabBar,
@@ -117,15 +118,38 @@ def local_properties(record, dates):
     return rows
 
 
+class ImagePreview(QLabel):
+    def __init__(self):
+        super().__init__()
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+
+    def set_image(self, image):
+        self.source = QPixmap.fromImage(image)
+        self.scale_image()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.scale_image()
+
+    def scale_image(self):
+        self.setPixmap(
+            self.source.scaled(
+                self.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+
 class VideoPreview(QWidget):
     def __init__(self):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         video = QVideoWidget()
-        video.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        video.setFixedHeight(180)
-        layout.addWidget(video)
+        video.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        layout.addWidget(video, 1)
         controls = QHBoxLayout()
         layout.addLayout(controls)
         self.toggle = QToolButton(text="Play")
@@ -174,11 +198,13 @@ class DetailsDock(QDockWidget):
     def __init__(self, parent):
         super().__init__("Details", parent)
         self.setObjectName("details")
-        panel = QWidget()
-        self.setWidget(panel)
-        layout = QVBoxLayout(panel)
-        self.preview = QLabel()
-        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        self.setWidget(splitter)
+        splitter.setChildrenCollapsible(False)
+        self.media = QWidget()
+        layout = QVBoxLayout(self.media)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.preview = ImagePreview()
         self.preview.hide()
         layout.addWidget(self.preview)
         self.video = None
@@ -191,12 +217,16 @@ class DetailsDock(QDockWidget):
         self.worker.setMaxThreadCount(1)
         self.preview_ready.connect(self.show_preview)
         self.properties = PropertyList()
-        layout.addWidget(self.properties)
+        splitter.addWidget(self.media)
+        splitter.addWidget(self.properties)
+        splitter.setSizes([200, 300])
+        self.media.hide()
 
     def show_preview(self, serial, image):
         if self.serial == serial:
-            self.preview.setPixmap(QPixmap.fromImage(image))
+            self.preview.set_image(image)
             self.preview.show()
+            self.media.show()
 
     def show_details(self, rows, local="", history=None):
         self.rows = rows
@@ -214,6 +244,8 @@ class DetailsDock(QDockWidget):
             if self.video is not None and self.video.player.source() != source:
                 self.video.player.setSource(QUrl())
                 self.video.hide()
+            if self.video is None or self.video.isHidden():
+                self.media.hide()
             self.worker.clear()
             if history:
                 kind, path, _ = history
@@ -229,7 +261,7 @@ class DetailsDock(QDockWidget):
             record = windows_files.inspect_path(local)
             self.local_ready.emit(serial, local_properties(record, dates), video)
             if not record.is_directory and not video:
-                image = windows_files.thumbnail(local, 256, 180)
+                image = windows_files.thumbnail(local, 1024, 1024)
                 self.preview_ready.emit(serial, image)
 
     def show_local(self, serial, rows, video):
@@ -238,9 +270,10 @@ class DetailsDock(QDockWidget):
             if video:
                 if self.video is None:
                     self.video = VideoPreview()
-                    self.widget().layout().insertWidget(0, self.video)
+                    self.media.layout().addWidget(self.video)
                 if self.video.player.source().isEmpty():
                     self.video.show()
+                    self.media.show()
                     self.video.player.setSource(QUrl.fromLocalFile(self.local_path))
                     self.video.player.pause()
             self.render_properties()
@@ -530,6 +563,8 @@ class Window(QMainWindow):
             self.restoreGeometry(settings.value("layout/geometry"))
             for name, widget in self.layout_widgets.items():
                 widget.restoreState(settings.value(f"layout/{name}"))
+            if settings.contains("layout/preview"):
+                self.details.widget().restoreState(settings.value("layout/preview"))
             order = settings.value("layout/tabOrder", type=list)
             current = order[settings.value("layout/currentTab", type=int)]
             if order.index("Tasks") < order.index("Queue"):
@@ -667,6 +702,7 @@ class Window(QMainWindow):
             return
         self.tray.hide()
         self.settings.setValue("layout/geometry", self.saveGeometry())
+        self.settings.setValue("layout/preview", self.details.widget().saveState())
         for name, widget in self.layout_widgets.items():
             self.settings.setValue(f"layout/{name}", widget.saveState())
         pages = sorted((self.queue_page, self.tasks), key=self.tabs.indexOf)
