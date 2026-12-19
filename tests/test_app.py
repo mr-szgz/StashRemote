@@ -1045,7 +1045,26 @@ def test_history_quick_tag(qtbot, settings, server, monkeypatch):
     qtbot.waitUntil(tag.select_all.isEnabled)
 
 
-def test_recent_performers(qtbot, settings, server):
+def test_search_in_performers(qtbot, task_window):
+    window, requests, _ = task_window
+    tag = window.quick_tag
+    page = window.performers
+    for name in ("Jane Doe", "Sam"):
+        window.open_quick_tag()
+        tag.picker.setText(name)
+        tag.search.setText('"different" OR "terms"')
+        tag.search_performers.click()
+        assert window.tabs.currentWidget() == page
+        assert page.search.text() == name
+        qtbot.waitUntil(lambda: page.grid.count() == 1)
+    assert [args["q"] for _, _, query, args in requests if query == api.PERFORMERS] == [
+        "Jane Doe",
+        "Sam",
+    ]
+    assert not any(r[2] == api.CREATE_PERFORMER for r in requests)
+
+
+def test_recent_performers(qtbot, settings, server, monkeypatch):
     url, _ = server
     profiles.save_instance(settings, "local", url, "")
     window = Window(settings)
@@ -1063,6 +1082,21 @@ def test_recent_performers(qtbot, settings, server):
     popup = tag.completer.popup()
     qtbot.waitUntil(popup.isVisible)
     assert tag.names.stringList() == ["Sam", "Alex (UK)"]
+    clipboard, browser = Mock(), Mock()
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
+    monkeypatch.setattr(QDesktopServices, "openUrl", browser)
+    pos = popup.visualRect(popup.model().index(1, 0)).center()
+    qtbot.mouseClick(popup.viewport(), Qt.MouseButton.RightButton, pos=pos)
+    assert tag.recent_menu.isVisible()
+    open_browser, copy_name, copy_search = tag.recent_menu.actions()
+    open_browser.trigger()
+    browser.assert_called_once_with(QUrl(f"{url}/performers/7"))
+    copy_name.trigger()
+    clipboard.setText.assert_called_with("Alex")
+    copy_search.trigger()
+    clipboard.setText.assert_called_with('"Alex" OR "Smith"')
+    assert tag.performer == sam
+    tag.recent_menu.hide()
     qtbot.keyClicks(tag.picker, "sMi")
     assert tag.names.stringList() == ["Alex (UK)"]
     qtbot.waitUntil(lambda: "A Smith" in tag.matches[0]["alias_list"])
@@ -1182,7 +1216,16 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
         "A Smith",
         "Lex",
     ]
-    (action,) = page.menu.actions()
+    action, open_browser, copy_name, copy_search = page.menu.actions()
+    assert [a.text() for a in (open_browser, copy_name, copy_search)] == [
+        "Open in Browser",
+        "Copy Name",
+        "Copy Search",
+    ]
+    clipboard = Mock()
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
+    copy_search.trigger()
+    clipboard.setText.assert_called_once_with('"Alex" OR "A Smith" OR "Lex"')
     assert action.text() == "Quick Tag Performer"
     action.trigger()
     tag = window.quick_tag

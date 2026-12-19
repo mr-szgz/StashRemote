@@ -4,16 +4,19 @@ from secrets import randbelow
 
 from PySide6.QtCore import (
     QDateTime,
+    QEvent,
     QModelIndex,
     QSize,
     QStringListModel,
     Qt,
     QTimer,
+    QUrl,
     Signal,
 )
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QCompleter,
     QHBoxLayout,
@@ -66,6 +69,36 @@ def performer_label(performer):
     if performer["disambiguation"]:
         name += f" ({performer['disambiguation']})"
     return name
+
+
+def scene_search(performer):
+    names = [performer["name"], *performer["alias_list"]]
+    return " OR ".join(f'"{name}"' for name in names)
+
+
+class PerformerMenu(QMenu):
+    def __init__(self, parent, host, chosen=None):
+        super().__init__(parent)
+        self.host = host
+        if chosen is not None:
+            self.addAction("Quick Tag Performer", lambda: chosen.emit(self.performer))
+        self.addAction("Open in Browser", self.open_browser)
+        self.addAction(
+            "Copy Name",
+            lambda: QApplication.clipboard().setText(self.performer["name"]),
+        )
+        self.addAction(
+            "Copy Search",
+            lambda: QApplication.clipboard().setText(scene_search(self.performer)),
+        )
+
+    def open_browser(self):
+        base = self.host.instances.currentText().rstrip("/")
+        QDesktopServices.openUrl(QUrl(f"{base}/performers/{self.performer['id']}"))
+
+    def show_for(self, performer, position):
+        self.performer = performer
+        self.popup(position)
 
 
 PERFORMER_EXISTS = "Performer already exists"
@@ -177,17 +210,16 @@ class Performers(QWidget):
         self.grid.verticalScrollBar().valueChanged.connect(self.scrolled)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self.context_menu)
-        self.menu = QMenu(self.grid)
-        self.menu.addAction("Quick Tag Performer", self.choose)
-
-    def choose(self):
-        self.chosen.emit(self.grid.currentItem().data(Qt.ItemDataRole.UserRole))
+        self.menu = PerformerMenu(self.grid, host, self.chosen)
 
     def context_menu(self, pos):
         item = self.grid.itemAt(pos)
         if item:
             self.grid.setCurrentItem(item)
-            self.menu.popup(self.grid.viewport().mapToGlobal(pos))
+            self.menu.show_for(
+                item.data(Qt.ItemDataRole.UserRole),
+                self.grid.viewport().mapToGlobal(pos),
+            )
 
     def reset(self):
         self.serial += 1
@@ -328,12 +360,17 @@ class QuickTagScenes(QWidget):
         self.new.setEnabled(False)
         self.new.clicked.connect(self.create_performer)
         picker_row.addWidget(self.new)
+        self.search_performers = QPushButton("Search in Performers")
+        self.search_performers.clicked.connect(self.open_performers)
+        picker_row.addWidget(self.search_performers)
         self.names = QStringListModel(self)
         self.completer = QCompleter(self.names, self)
         self.completer.setCompletionMode(
             QCompleter.CompletionMode.UnfilteredPopupCompletion
         )
         self.picker.setCompleter(self.completer)
+        self.recent_menu = PerformerMenu(self, host)
+        self.completer.popup().viewport().installEventFilter(self)
         self.completer.activated[QModelIndex].connect(self.choose)
         self.delay = QTimer(self, singleShot=True, interval=250)
         self.delay.timeout.connect(self.lookup)
@@ -369,6 +406,25 @@ class QuickTagScenes(QWidget):
         self.add.clicked.connect(self.apply)
         self.scenes.itemSelectionChanged.connect(self.update_selection)
         row.addWidget(self.add)
+
+    def open_performers(self):
+        page = self.host.performers
+        page.search.setText(self.picker.text())
+        page.query = None
+        self.host.performers_action.trigger()
+
+    def eventFilter(self, watched, event):
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.RightButton
+        ):
+            index = self.completer.popup().indexAt(event.position().toPoint())
+            if index.isValid() and index.row() < self.recent_count:
+                self.recent_menu.show_for(
+                    self.matches[index.row()], event.globalPosition().toPoint()
+                )
+                return True
+        return super().eventFilter(watched, event)
 
     def reset(self):
         self.picker.clear()
@@ -410,6 +466,7 @@ class QuickTagScenes(QWidget):
     def show_matches(self, recent, live=()):
         self.live_matches = live
         matches = {p["id"]: p for p in recent}
+        self.recent_count = len(matches)
         matches.update((p["id"], p) for p in live)
         self.matches = list(matches.values())
         self.names.setStringList([performer_label(p) for p in self.matches])
@@ -465,8 +522,7 @@ class QuickTagScenes(QWidget):
         self.recents_changed.emit()
         self.picker.setText(performer_label(performer))
         self.query_panel.setEnabled(True)
-        names = [performer["name"], *performer["alias_list"]]
-        self.search.setText(" OR ".join(f'"{name}"' for name in names))
+        self.search.setText(scene_search(performer))
         self.search.setCursorPosition(0)
         self.refresh()
 

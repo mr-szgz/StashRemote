@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added **Search in Performers** to **Quick Tag Scenes**. It opens the Performers tab and searches for the text in the performer field.
+- Added **Open in Browser**, **Copy Name** and **Copy Search** to the Performers grid and recent performers in Quick Tag Scenes. **Copy Search** includes the name and aliases in the same order as the scene search.
+
 ## [0.32.0] - 2026-12-19
 
 ### Added
