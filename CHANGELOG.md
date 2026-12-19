@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-18
+
+### Added
+
+- Added **Refresh** to **Logs** to reload the latest entries from the server, including entries hidden by **Clear Output**.
+
+### Fixed
+
+- Fixed **Logs** and **History** updates stopping when the **Activity** dock was hidden or the window was minimized to the tray.
+- Fixed log polling stopping when StashRemote could not display a response.
+
 ## [0.19.0] - 2026-12-18
 
 ### Added
