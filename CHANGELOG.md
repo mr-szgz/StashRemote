@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed missing previews in **Details** when selecting mapped images and videos in **Stash Logs** and **Task Logs**.
+
 ## [0.26.0] - 2026-12-19
 
 ### Added

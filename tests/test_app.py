@@ -1468,6 +1468,42 @@ def test_shared_details(qtbot, settings, server, directories):
     assert properties()["Server Path"] == "/media"
 
 
+@pytest.mark.parametrize("source", ["stash_output", "task_output"])
+def test_log_media_previews(qtbot, settings, server, directories, source):
+    directories["/assets"] = ["/assets/screenshots"]
+    directories["/media"] = []
+    profiles.save_instance(settings, "local", server[0], "")
+    assets = Path(__file__).parents[1] / "assets"
+    media = Path(__file__).parent / "media"
+    settings.setValue(
+        "instances/local/pathMappings", {"/assets": str(assets), "/media": str(media)}
+    )
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.log_poll.isActive)
+    window.poll.stop()
+    window.log_poll.stop()
+    panel = getattr(window, source)
+    window.activity_tabs.setCurrentWidget(panel)
+    values = ("Info",) if panel == window.stash_output else ("8", "Scan")
+    panel.insert_log(0, TIME, *values, "Reading /assets/stashremote-clean.png")
+    panel.insert_log(1, TIME, *values, "Moved /old/a.mp4 to /media/preview.mp4")
+    panel.insert_log(2, TIME, *values, "Done")
+    dock = window.details
+    panel.logs.setCurrentItem(panel.logs.topLevelItem(0))
+    qtbot.waitUntil(dock.preview.isVisible)
+    assert dock.local_path == str(assets / "stashremote-clean.png")
+    panel.logs.setCurrentItem(panel.logs.topLevelItem(1))
+    assert dock.preview.isHidden()
+    qtbot.waitUntil(lambda: dock.video is not None and dock.video.isVisible())
+    assert dock.local_path == str(media / "preview.mp4")
+    panel.logs.setCurrentItem(panel.logs.topLevelItem(2))
+    assert dock.video.isHidden()
+
+
 def test_history_video_preview(qtbot, settings, server, directories):
     directories["/media"] = []
     profiles.save_instance(settings, "local", server[0], "")

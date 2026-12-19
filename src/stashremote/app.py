@@ -76,9 +76,9 @@ class LogItem(QTreeWidgetItem):
         super().__init__(values)
         message = values[-1]
         self.setToolTip(len(values) - 1, message)
-        self.paths = list(
-            dict.fromkeys(path for _, path in log_paths(message, include_parents=False))
-        )
+        self.paths = {
+            path: kind for kind, path in log_paths(message, include_parents=False)
+        }
         self.server_column = len(values)
         self.set_paths(self.server_column, [str(path) for path in self.paths])
         self.update_mapping(mappings)
@@ -88,8 +88,15 @@ class LogItem(QTreeWidgetItem):
         self.setToolTip(column, "\n".join(paths))
 
     def update_mapping(self, mappings):
-        local = [mapped_path(path, mappings) for path in self.paths]
-        self.set_paths(self.server_column + 1, [path for path in local if path])
+        local = []
+        self.media = None
+        for path, kind in self.paths.items():
+            mapped = mapped_path(path, mappings)
+            if mapped:
+                local.append(mapped)
+                if kind in ("Image", "Video") and self.media is None:
+                    self.media = kind, str(path), mapped
+        self.set_paths(self.server_column + 1, local)
 
 
 class LogPanel(QWidget):
@@ -657,7 +664,7 @@ class Window(QMainWindow):
                 source = self.activity_tabs.indexOf(activity_pages[title])
                 self.activity_tabs.tabBar().moveTab(source, index)
         self.history.quick_tag_requested.connect(self.open_quick_tag)
-        self.history_selected = False
+        self.activity_selection = None
         for tree in (
             self.queue,
             self.tasks.drafts,
@@ -670,9 +677,10 @@ class Window(QMainWindow):
         self.queue.currentItemChanged.connect(self.update_details)
         self.tabs.currentChanged.connect(self.select_main_details)
         self.paths.details_changed.connect(self.update_details)
-        self.history.table.itemSelectionChanged.connect(self.select_history_details)
-        self.history.table.itemClicked.connect(self.select_history_details)
-        self.activity_tabs.currentChanged.connect(self.select_history_details)
+        for tree in (self.history.table, self.stash_output.logs, self.task_output.logs):
+            tree.itemSelectionChanged.connect(self.select_activity_details)
+            tree.itemClicked.connect(self.select_activity_details)
+        self.activity_tabs.currentChanged.connect(self.select_activity_details)
         self.paths.mappings.changed.connect(self.refresh_mappings)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.activity)
         self.resizeDocks([self.activity], [225], Qt.Orientation.Vertical)
@@ -1211,7 +1219,7 @@ class Window(QMainWindow):
             if logs.topLevelItemCount() > TASK_LOG_LIMIT:
                 logs.takeTopLevelItem(TASK_LOG_LIMIT)
         scroll.setValue(position)
-        if self.history_selected:
+        if self.activity_selection:
             self.update_details()
 
     def refresh_queue(self):
@@ -1342,20 +1350,31 @@ class Window(QMainWindow):
                 item.update_duration(now)
 
     def select_main_details(self):
-        self.history_selected = False
+        self.activity_selection = None
         self.update_details()
 
-    def select_history_details(self):
-        self.history_selected = (
-            self.activity_tabs.currentWidget() == self.history
-            and bool(self.history.table.selectedItems())
-        )
+    def select_activity_details(self):
+        page = self.activity_tabs.currentWidget()
+        tree = self.history.table if page == self.history else page.logs
+        if self.sender() not in (tree, self.activity_tabs):
+            return
+        self.activity_selection = tree if tree.selectedItems() else None
         self.update_details()
 
     def update_details(self):
-        if self.history_selected:
-            self.details.show_history(self.history.table.selectedItems()[0])
-            return
+        if self.activity_selection:
+            item = self.activity_selection.selectedItems()[0]
+            if self.activity_selection == self.history.table:
+                self.details.show_history(item)
+                return
+            if item.media:
+                kind, path, local = item.media
+                self.details.show_details(
+                    [("Type", kind), ("Server Path", path)],
+                    local,
+                    (kind, path, item.text(0)),
+                )
+                return
         page = self.tabs.currentWidget()
         if page == self.performers and self.performers.grid.selectedItems():
             item = self.performers.grid.currentItem()
@@ -1468,7 +1487,7 @@ class Window(QMainWindow):
             )
         self.history.flush()
         scroll.setValue(position)
-        if self.history_selected:
+        if self.activity_selection:
             self.update_details()
 
     def selection(self):
