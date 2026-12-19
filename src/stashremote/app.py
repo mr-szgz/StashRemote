@@ -104,6 +104,11 @@ class LogPanel(QWidget):
         self.performer_filter.changed.connect(self.apply_filter)
         actions.addWidget(self.performer_filter, 1)
         self.logs = table([*labels, "Server Path", "Mapped Path"])
+        widths = {"Time": 180, "Level": 85, "ID": 70, "Task": 180, "Message": 320}
+        for column, label in enumerate(labels):
+            self.logs.setColumnWidth(column, widths[label])
+        self.logs.setColumnWidth(len(labels), 240)
+        self.logs.setColumnWidth(len(labels) + 1, 240)
         history.mappings_changed.connect(self.update_mappings)
         layout.addWidget(self.logs)
         self.refresh_output = QPushButton("Refresh")
@@ -133,12 +138,6 @@ class LogPanel(QWidget):
                 self.refresh_action = action
         self.logs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.logs.customContextMenuRequested.connect(self.context_menu)
-
-    def size_columns(self):
-        header = self.logs.header()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        for column in range(self.logs.columnCount() - 3, self.logs.columnCount()):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
 
     def insert_log(self, index, time, *values):
         item = LogItem([timestamp(time), *values], self.history.mappings)
@@ -725,12 +724,16 @@ class Window(QMainWindow):
         help_menu = self.menuBar().addMenu("&Help")
         help_menu.addAction("Check for &updates…", self.show_updates)
         help_menu.addAction("&About", self.show_about)
+        activity_headers = {
+            "activity": self.stash_output.logs.header(),
+            "taskLogs": self.task_output.logs.header(),
+            "history": self.history.table.header(),
+        }
         self.layout_widgets = {
             "docks": self,
             "queue": self.queue.header(),
             "plugins": self.plugins.listing.header(),
-            "activity": self.stash_output.logs.header(),
-            "taskLogs": self.task_output.logs.header(),
+            **activity_headers,
             "taskDetails": self.details.properties.header(),
         }
         if settings.contains("layout/geometry"):
@@ -747,8 +750,10 @@ class Window(QMainWindow):
             if current == "Tasks":
                 self.tabs.setCurrentWidget(self.tasks)
 
-        self.stash_output.size_columns()
-        self.task_output.size_columns()
+        for header in activity_headers.values():
+            header.setSectionsMovable(True)
+            header.setFirstSectionMovable(True)
+            header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.tabs.currentChanged.connect(self.refresh)
         self.load_instances()
         if self.app_settings.notifications_enabled():

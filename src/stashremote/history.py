@@ -10,7 +10,6 @@ from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
-    QHeaderView,
     QMenu,
     QPushButton,
     QTreeWidget,
@@ -341,9 +340,8 @@ class History(QWidget):
         self.table.setHeaderLabels(["Type", "Server Path", "Mapped Path", "Last Seen"])
         header = self.table.header()
         header.setStretchLastSection(False)
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        for column in (1, 2):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+        for column, width in enumerate((90, 360, 360, 180)):
+            header.resizeSection(column, width)
         self.table.sortByColumn(3, Qt.SortOrder.DescendingOrder)
         self.table.setSortingEnabled(True)
         layout.addWidget(self.table)

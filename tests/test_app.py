@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialogButtonBox,
     QFileDialog,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -661,6 +662,9 @@ def test_layout_persists_on_close(qtbot, settings, server):
     window.plugins.listing.sortItems(2, Qt.SortOrder.DescendingOrder)
     header = window.queue.header()
     window.task_output.logs.header().moveSection(0, 1)
+    window.history.table.header().moveSection(0, 3)
+    window.history.table.setColumnWidth(2, 412)
+    window.stash_output.logs.setColumnWidth(4, 275)
     header.moveSection(0, 2)
     header.resizeSection(4, 308)
     window.queue.sortItems(3, Qt.SortOrder.DescendingOrder)
@@ -699,6 +703,21 @@ def test_layout_persists_on_close(qtbot, settings, server):
     assert header.visualIndex(0) == 2
     assert reopened.task_output.logs.header().visualIndex(0) == 1
     assert reopened.stash_output.logs.header().visualIndex(0) == 0
+    assert reopened.history.table.header().visualIndex(0) == 3
+    assert reopened.history.table.columnWidth(2) == 412
+    assert reopened.stash_output.logs.columnWidth(4) == 275
+    for view in (
+        reopened.stash_output.logs,
+        reopened.task_output.logs,
+        reopened.history.table,
+    ):
+        columns = view.header()
+        assert columns.sectionsMovable() and columns.isFirstSectionMovable()
+        assert not columns.stretchLastSection()
+        for index in range(columns.count()):
+            assert (
+                columns.sectionResizeMode(index) == QHeaderView.ResizeMode.Interactive
+            )
     assert header.sectionSize(4) == 308
     assert header.sortIndicatorSection() == 3
     assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
