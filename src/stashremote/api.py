@@ -191,3 +191,4 @@ class Stash:
         reply.finished.connect(
             lambda: receive(json.loads(bytes(reply.readAll()))["data"])
         )
+        return reply

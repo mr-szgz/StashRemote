@@ -108,7 +108,12 @@ def directories():
 
 
 @pytest.fixture
-def server(request, directories):
+def server_logs():
+    return [{"time": TIME, "level": "Info", "message": "Scan started"}]
+
+
+@pytest.fixture
+def server(request, directories, server_logs):
     requests = []
     general = {"parallelTasks": 0}
     scan = DEFAULTS.copy()
@@ -263,9 +268,7 @@ def server(request, directories):
             elif query == api.CLEAN_GENERATED:
                 data = {"metadataCleanGenerated": "12"}
             elif query == api.LOGS:
-                data = {
-                    "logs": [{"time": TIME, "level": "Info", "message": "Scan started"}]
-                }
+                data = {"logs": server_logs}
             elif query == api.SETTINGS:
                 data = {
                     "configuration": {
@@ -1197,7 +1200,7 @@ def test_management(qtbot, settings, server):
     assert requests[-2][2:] == (api.SET_PLUGIN, {"enabled": {"test": False}})
 
 
-def test_activity_dock(qtbot, settings, server):
+def test_activity_dock(qtbot, settings, server, server_logs):
     url, requests = server
     profiles.save_instance(settings, "local", url, "")
     window = Window(settings)
@@ -1211,15 +1214,18 @@ def test_activity_dock(qtbot, settings, server):
     qtbot.waitUntil(window.log_poll.isActive)
     assert window.queue.isVisible() and window.logs.isVisible()
     assert window.logs.topLevelItem(0).text(2) == "Scan started"
-    dock.close()
-    assert not window.log_poll.isActive()
-    window.refresh_logs()
-    qtbot.waitUntil(window.poll.isActive)
-    qtbot.waitUntil(window.instance_settings.isEnabled)
-    assert [r[2] for r in requests].count(api.LOGS) == 1
-    dock.toggleViewAction().trigger()
+    window.clear_output.click()
+    window.refresh_output.click()
     qtbot.waitUntil(window.log_poll.isActive)
     assert [r[2] for r in requests].count(api.LOGS) == 2
+    assert window.logs.topLevelItem(0).text(2) == "Scan started"
+    dock.close()
+    assert window.log_poll.isActive()
+    server_logs.insert(0, server_logs[0] | {"message": "Reading /media/a.jpg"})
+    window.log_poll.setInterval(50)
+    qtbot.waitUntil(lambda: folder_path("/media/a.jpg") in window.history.rows)
+    dock.toggleViewAction().trigger()
+    assert window.logs.topLevelItem(0).text(2) == "Reading /media/a.jpg"
 
 
 @pytest.mark.parametrize(
@@ -1637,6 +1643,7 @@ def test_persistent_history(qtbot, settings, server, tmp_path):
 
 def test_activity_actions(qtbot, settings, monkeypatch):
     window = Window(settings)
+    assert not window.refresh_output.isEnabled()
     qtbot.addWidget(window)
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.show()
@@ -1673,6 +1680,7 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.activity.hide()
     window.show()
+    qtbot.waitUntil(window.log_poll.isActive)
     qtbot.waitUntil(window.poll.isActive)
     qtbot.waitUntil(window.instance_settings.isEnabled)
     window.poll.stop()
@@ -1724,11 +1732,12 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
         QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
     )
     window.stop.click()
-    assert sorted(r[2] for r in requests) == sorted([api.QUEUE, api.SETTINGS])
+    expected = sorted([api.QUEUE, api.SETTINGS, api.LOGS])
+    assert sorted(r[2] for r in requests) == expected
     window.select_done.click()
     window.cancel_all.click()
     assert selected() == {"8", "10", "11", "12", "13", "14"}
-    assert sorted(r[2] for r in requests) == sorted([api.QUEUE, api.SETTINGS])
+    assert sorted(r[2] for r in requests) == expected
     window.select_done.click()
     monkeypatch.setattr(
         QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
@@ -1931,6 +1940,7 @@ def task_window(qtbot, settings, server, monkeypatch):
     profiles.save_instance(settings, "local", url, "")
     window = Window(settings)
     qtbot.addWidget(window)
+    qtbot.waitUntil(window.log_poll.isActive)
     qtbot.waitUntil(window.poll.isActive)
     qtbot.waitUntil(window.instance_settings.isEnabled)
     window.poll.stop()
@@ -2881,7 +2891,7 @@ def test_dismiss_scan(task_window):
     dialog = open_dialog(0)
     dialog.reject()
     assert sorted(r[2] for r in requests) == sorted(
-        [api.QUEUE, api.SETTINGS, api.SCAN_SETTINGS]
+        [api.QUEUE, api.SETTINGS, api.LOGS, api.SCAN_SETTINGS]
     )
 
 

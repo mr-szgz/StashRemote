@@ -457,6 +457,9 @@ class Window(QMainWindow):
         self.logs.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.logs.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.logs)
+        self.refresh_output = QPushButton("Refresh")
+        self.refresh_output.clicked.connect(self.reload_logs)
+        actions.addWidget(self.refresh_output)
         self.copy_output = QPushButton("Copy Output")
         self.copy_output.clicked.connect(self.copy_logs)
         actions.addWidget(self.copy_output)
@@ -535,7 +538,6 @@ class Window(QMainWindow):
                 self.tabs.setCurrentWidget(self.tasks)
 
         self.tabs.currentChanged.connect(self.refresh)
-        self.activity.visibilityChanged.connect(self.refresh_logs)
         self.load_instances()
         if self.app_settings.notifications_enabled():
             self.tray.show()
@@ -790,6 +792,7 @@ class Window(QMainWindow):
         self.plugins.enabled_filter.setCurrentIndex(-1)
         active = self.instances.currentIndex() >= 0
         self.launch_button.setEnabled(active)
+        self.refresh_output.setEnabled(active)
         self.settings_button.setEnabled(active)
         for action in self.tools.actions():
             if action != self.instances_action:
@@ -859,19 +862,29 @@ class Window(QMainWindow):
             self.paths.reload_dates()
         self.update_details()
 
+    def reload_logs(self):
+        self.cleared_logs.clear()
+        self.refresh_logs()
+
     def refresh_logs(self):
         self.log_poll.stop()
         self.log_serial += 1
-        if not self.activity.isVisible() or self.instances.currentIndex() < 0:
+        if self.instances.currentIndex() < 0:
             return
         serial = self.log_serial
 
         def receive(data):
             if serial == self.log_serial:
                 self.show_logs(data["logs"])
+
+        def schedule_poll():
+            if serial == self.log_serial:
                 self.log_poll.start()
 
-        self.client.send(self.instances.currentText(), self.key, api.LOGS, {}, receive)
+        reply = self.client.send(
+            self.instances.currentText(), self.key, api.LOGS, {}, receive
+        )
+        reply.finished.connect(schedule_poll)
 
     def clear_cache(self):
         if self.dates.store:
