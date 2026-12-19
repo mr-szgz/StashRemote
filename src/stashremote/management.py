@@ -1,9 +1,15 @@
+import os
+import sys
+from pathlib import Path
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -22,6 +28,22 @@ from . import api
 from .profiles import MAX_RECENT_PERFORMERS, trim_recent_performers
 from .tasks import SCAN_OPTIONS
 
+NOTIFICATION_SOUNDS = {"System beep": ""}
+if sys.platform == "win32":
+    import winsound
+
+    NOTIFICATION_SOUNDS.update(
+        {
+            "Notification": "Windows Notify.wav",
+            "Calendar": "Windows Notify Calendar.wav",
+            "Email": "Windows Notify Email.wav",
+            "Messaging": "Windows Notify Messaging.wav",
+            "System": "Windows Notify System Generic.wav",
+            "Chimes": "chimes.wav",
+            "Ding": "ding.wav",
+        }
+    )
+
 
 class ApplicationSettings(QWidget):
     notifications_changed = Signal()
@@ -31,31 +53,51 @@ class ApplicationSettings(QWidget):
         layout = QVBoxLayout(self)
         group = QGroupBox("System Notifications")
         layout.addWidget(group, 0, Qt.AlignmentFlag.AlignLeft)
-        rows = QVBoxLayout(group)
+        rows = QGridLayout(group)
         self.notifications = {}
         self.sounds = {}
+        self.sound_choices = {}
         for event, label in (
             ("started", "Task started"),
             ("completed", "Task completed"),
         ):
-            row = QHBoxLayout()
-            rows.addLayout(row)
+            row = len(self.notifications)
             check = QCheckBox(label)
             sound = QCheckBox("Sound")
             sound.setAccessibleName(f"{label} sound")
+            choice = QComboBox()
+            choice.setAccessibleName(f"{label} sound selection")
+            choice.addItems(list(NOTIFICATION_SOUNDS))
+            sound_key = f"notifications/{event}SoundName"
+            choice.setCurrentText(settings.value(sound_key, "System beep"))
+            choice.currentTextChanged.connect(
+                lambda name, k=sound_key: settings.setValue(k, name)
+            )
+            test = QPushButton("Test")
+            test.setAccessibleName(f"Test {label.lower()} sound")
+            test.clicked.connect(lambda checked, e=event: self.play_sound(e))
             self.notifications[event] = check
             self.sounds[event] = sound
-            row.addWidget(check)
-            row.addStretch()
-            row.addWidget(sound)
+            self.sound_choices[event] = choice
+            rows.addWidget(check, row, 0)
+            controls = QWidget()
+            controls_layout = QHBoxLayout(controls)
+            controls_layout.setContentsMargins(0, 0, 0, 0)
+            controls_layout.addWidget(sound)
+            controls_layout.addWidget(choice)
+            controls_layout.addWidget(test)
+            rows.addWidget(controls, row, 1)
             for box, name in ((check, event), (sound, event + "Sound")):
                 key = f"notifications/{name}"
                 box.setChecked(settings.value(key, False, type=bool))
                 box.toggled.connect(
                     lambda enabled, k=key: settings.setValue(k, enabled)
                 )
-            sound.setVisible(check.isChecked())
-            check.toggled.connect(sound.setVisible)
+            controls.setEnabled(check.isChecked())
+            check.toggled.connect(controls.setEnabled)
+            for widget in (choice, test):
+                widget.setEnabled(sound.isChecked())
+                sound.toggled.connect(widget.setEnabled)
             check.toggled.connect(self.notifications_changed)
 
         quick_tag = QGroupBox("Quick Tag Scenes")
@@ -81,6 +123,17 @@ class ApplicationSettings(QWidget):
 
     def notifications_enabled(self):
         return any(box.isChecked() for box in self.notifications.values())
+
+    def play_sound(self, event):
+        filename = NOTIFICATION_SOUNDS[self.sound_choices[event].currentText()]
+        if filename:
+            path = Path(os.environ["SystemRoot"]) / "Media" / filename
+            winsound.PlaySound(
+                str(path),
+                winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+            )
+        else:
+            QApplication.beep()
 
 
 class InstanceSettings(QWidget):

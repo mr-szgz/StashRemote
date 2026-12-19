@@ -535,11 +535,15 @@ def test_application_settings(qtbot, settings, monkeypatch):
     assert window.tabs.currentWidget() == page
     for event in ("started", "completed"):
         assert not page.notifications[event].isChecked()
-        assert page.sounds[event].isHidden()
+        assert not page.sounds[event].isHidden()
+        assert not page.sounds[event].isEnabled()
+        assert not page.sound_choices[event].isEnabled()
     page.notifications["completed"].click()
-    assert not page.sounds["completed"].isHidden()
-    assert page.sounds["started"].isHidden()
+    assert page.sounds["completed"].isEnabled()
+    assert not page.sounds["started"].isEnabled()
+    assert not page.sound_choices["completed"].isEnabled()
     page.sounds["completed"].click()
+    assert page.sound_choices["completed"].isEnabled()
     page.close_button.click()
     assert window.tabs.indexOf(page) == -1
     window.close()
@@ -551,7 +555,43 @@ def test_application_settings(qtbot, settings, monkeypatch):
     assert page.sounds["completed"].isChecked()
     assert not page.notifications["started"].isChecked()
     page.notifications["completed"].click()
-    assert page.sounds["completed"].isHidden()
+    assert not page.sounds["completed"].isEnabled()
+    assert not page.sound_choices["completed"].isEnabled()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows system sounds")
+def test_notification_sounds(qtbot, settings, monkeypatch):
+    import winsound
+
+    play = Mock()
+    monkeypatch.setattr(winsound, "PlaySound", play)
+    monkeypatch.setattr(QSystemTrayIcon, "show", Mock())
+    monkeypatch.setattr(QSystemTrayIcon, "showMessage", Mock())
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.app_settings_action.trigger()
+    page = window.app_settings
+    for event, name in (("started", "Calendar"), ("completed", "Email")):
+        choice = page.sound_choices[event]
+        test = choice.parentWidget().findChild(QPushButton)
+        page.notifications[event].click()
+        assert not test.isEnabled()
+        page.sounds[event].click()
+        choice.setCurrentText(name)
+        test.click()
+        path = Path(os.environ["SystemRoot"]) / "Media" / f"Windows Notify {name}.wav"
+        play.assert_called_once_with(
+            str(path),
+            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+        )
+        play.reset_mock()
+    window.close()
+    reopened = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+    qtbot.addWidget(reopened)
+    for event, name in (("started", "Calendar"), ("completed", "Email")):
+        assert reopened.app_settings.sound_choices[event].currentText() == name
+        reopened.notify_task(event, job("8", "RUNNING"))
+        assert Path(play.call_args.args[0]).name == f"Windows Notify {name}.wav"
 
 
 def test_task_notifications(qtbot, settings, server, monkeypatch):

@@ -1176,7 +1176,7 @@ class Window(QMainWindow):
         if prefs.notifications[event].isChecked():
             self.tray.showMessage(f"Task {event}", job["description"])
             if prefs.sounds[event].isChecked():
-                QApplication.beep()
+                prefs.play_sound(event)
 
     def load_task_logs(self):
         logs = self.task_output.logs

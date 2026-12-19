@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added separate Windows sound choices and a **Test** button for **Task started** and **Task completed** notifications.
+
+### Changed
+
+- Placed each notification and its sound controls on one row in **Application Settings**.
+
 ## [0.26.1] - 2026-12-19
 
 ### Fixed
