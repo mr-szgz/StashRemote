@@ -341,6 +341,7 @@ class PerformerPicker(QLineEdit):
 
 class QuickTagScenes(QWidget):
     recents_changed = Signal()
+    performer_changed = Signal()
 
     def __init__(self, host):
         super().__init__()
@@ -441,6 +442,7 @@ class QuickTagScenes(QWidget):
         self.query_panel.setEnabled(False)
         self.search.clear()
         self.clear_results()
+        self.performer_changed.emit()
 
     def show_recent(self):
         if self.performer is not None:
@@ -525,6 +527,7 @@ class QuickTagScenes(QWidget):
         self.search.setText(scene_search(performer))
         self.search.setCursorPosition(0)
         self.refresh()
+        self.performer_changed.emit()
 
     def clear_results(self):
         self.serial += 1

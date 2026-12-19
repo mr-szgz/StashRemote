@@ -56,7 +56,7 @@ from .paths import (
     mapped_path,
     path_mappings,
 )
-from .performers import Performers, QuickTagScenes
+from .performers import Performers, QuickTagScenes, performer_label
 from .profiles import APP, Instances, SessionSettings, credentials, preferences
 from .properties import PropertyList, list_rows, list_summary
 from .tasks import Tasks, task_properties
@@ -91,12 +91,17 @@ class LogItem(QTreeWidgetItem):
     def update_mapping(self, mappings):
         local = []
         self.media = None
+        folder = None
         for path, kind in self.paths.items():
             mapped = mapped_path(folder_path(path), mappings)
+            if kind == "Folder" and (folder is None or (mapped and not folder[2])):
+                folder = kind, path, mapped
             if mapped:
                 local.append(mapped)
                 if kind in ("Image", "Video") and self.media is None:
                     self.media = kind, path, mapped
+        if self.media is None:
+            self.media = folder
         self.set_paths(self.server_column + 1, local)
 
 
@@ -427,7 +432,42 @@ class DetailsDock(QDockWidget):
             self.preview.show()
             self.media.show()
 
-    def show_details(self, rows, local="", history=None, *, group=None):
+    def show_performer(self, performer):
+        self.show_details(
+            [
+                ("ID", performer["id"]),
+                ("Performer", performer_label(performer)),
+                *list_rows("Alias", "Aliases", performer["alias_list"]),
+            ],
+            performer=performer,
+        )
+
+    def request_portrait(self, performer):
+        serial = self.serial
+        client = self.host.client
+        url, key = self.host.instances.currentText(), self.host.key
+
+        def display(data):
+            image = QImage.fromData(data)
+            if not image.isNull():
+                self.show_preview(serial, image)
+
+        def load(path):
+            if serial == self.serial and path:
+                client.portrait(url, key, path, display)
+
+        if "image_path" in performer:
+            load(performer["image_path"])
+        else:
+            client.send(
+                url,
+                key,
+                api.PERFORMER_IMAGE,
+                {"id": performer["id"]},
+                lambda data: load(data["findPerformer"]["image_path"]),
+            )
+
+    def show_details(self, rows, local="", history=None, *, group=None, performer=None):
         self.property_group = group
         self.rows = rows
         self.server_paths = (
@@ -435,7 +475,7 @@ class DetailsDock(QDockWidget):
             if history
             else {path: "Folder" for label, path in rows if label == "Server Path"}
         )
-        key = (local, history, self.host.dates if local else None)
+        key = (local, history, self.host.dates if local else None, performer)
         if self.selection_key != key:
             self.selection_key = key
             self.serial += 1
@@ -452,6 +492,8 @@ class DetailsDock(QDockWidget):
             if self.video is None or self.video.isHidden():
                 self.media.hide()
             self.worker.clear()
+            if performer:
+                self.request_portrait(performer)
             if history:
                 kind, path, _ = history
                 self.request_server(self.serial, kind, path)
@@ -470,7 +512,14 @@ class DetailsDock(QDockWidget):
         if Path(local).exists():
             record = windows_files.inspect_path(local)
             self.local_ready.emit(serial, local_properties(record, dates), video)
-            if not record.is_directory and not video:
+            if record.is_directory:
+                for entry in Path(local).iterdir():
+                    if entry.stem.casefold() == "folder" and entry.is_file():
+                        image = windows_files.artwork(entry)
+                        if not image.isNull():
+                            self.preview_ready.emit(serial, image)
+                            break
+            elif not video:
                 image = windows_files.thumbnail(local, size)
                 self.preview_ready.emit(serial, image)
 
@@ -783,6 +832,7 @@ class Window(QMainWindow):
         )
         self.app_settings = ApplicationSettings(settings)
         self.quick_tag.recents_changed.connect(self.history.refresh_performers)
+        self.quick_tag.performer_changed.connect(self.select_main_details)
         self.app_settings.recent_limit.valueChanged.connect(
             self.history.refresh_performers
         )
@@ -1484,13 +1534,7 @@ class Window(QMainWindow):
         if page == self.performers and self.performers.grid.selectedItems():
             item = self.performers.grid.currentItem()
             performer = item.data(Qt.ItemDataRole.UserRole)
-            self.details.show_details(
-                [
-                    ("ID", performer["id"]),
-                    ("Performer", item.text()),
-                    *list_rows("Alias", "Aliases", performer["alias_list"]),
-                ]
-            )
+            self.details.show_performer(performer)
             return
         if page == self.quick_tag:
             item = self.quick_tag.scenes.currentItem()
@@ -1509,6 +1553,9 @@ class Window(QMainWindow):
                         *list_rows("Performer", "Performers", item.performers),
                     ]
                 )
+                return
+            if self.quick_tag.performer is not None:
+                self.details.show_performer(self.quick_tag.performer)
                 return
         if page == self.paths:
             selected = self.paths.selected_paths()

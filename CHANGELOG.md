@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added performer portraits above the properties in **Details** for **Performers** and **Quick Tag Scenes**.
+- Added folder artwork previews for mapped folders selected in **History**, **Paths**, **Stash Logs** and **Task Logs**. StashRemote looks directly inside the folder for a Windows-readable image named `folder`, ignoring capitalization and the file extension.
+
 ## [0.33.0] - 2026-12-19
 
 ### Added

@@ -27,6 +27,9 @@ query Performers($q: String!, $page: Int!, $sort: String, $direction: SortDirect
   }
 }
 """
+PERFORMER_IMAGE = """
+query PerformerImage($id: ID!) { findPerformer(id: $id) { image_path } }
+"""
 PERFORMER_NAME = """
 query PerformerName($name: String!) {
   findPerformers(performer_filter: {name: {modifier: EQUALS, value: $name}}) {
@@ -36,7 +39,7 @@ query PerformerName($name: String!) {
 """
 CREATE_PERFORMER = """
 mutation CreatePerformer($input: PerformerCreateInput!) {
-  performerCreate(input: $input) { id name disambiguation alias_list }
+  performerCreate(input: $input) { id name disambiguation alias_list image_path }
 }
 """
 UNTAGGED_SCENES = """

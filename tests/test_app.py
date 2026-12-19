@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from time import sleep
 from unittest.mock import Mock
 
@@ -185,6 +185,9 @@ def server(request, directories, server_logs):
                     }
                 else:
                     data = {"findPerformers": {"count": 1, "performers": [performer]}}
+            elif query == api.PERFORMER_IMAGE:
+                image = "/portrait" if body["variables"]["id"] == "7" else None
+                data = {"findPerformer": {"image_path": image}}
             elif query == api.PERFORMER_NAME:
                 name = body["variables"]["name"]
                 data = {"findPerformers": {"count": performer_names.count(name)}}
@@ -192,7 +195,9 @@ def server(request, directories, server_logs):
                 performer = body["variables"]["input"]
                 performer_names.append(performer["name"])
                 data = {
-                    "performerCreate": dict(performer, id="42", disambiguation=None)
+                    "performerCreate": dict(
+                        performer, id="42", disambiguation=None, image_path="/portrait"
+                    )
                 }
                 created_performers[performer["name"]] = data["performerCreate"]
             elif query == api.UNTAGGED_SCENES:
@@ -1173,6 +1178,7 @@ def test_new_quick_tag_performer(qtbot, task_window, name, aliases):
     qtbot.waitUntil(lambda: tag.scenes.topLevelItemCount() == 3)
     assert tag.picker.text() == name
     assert tag.performer["id"] == "42"
+    qtbot.waitUntil(lambda: not window.details.preview.isHidden())
     assert tag.search.text() == " OR ".join(f'"{s}"' for s in [name, *aliases])
     assert not tag.new.isEnabled()
     tag.picker.selectAll()
@@ -1209,6 +1215,7 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
 
     monkeypatch.setattr(page.menu, "popup", Mock())
     page.context_menu(page.grid.visualItemRect(page.grid.item(0)).center())
+    qtbot.waitUntil(window.details.preview.isVisible)
     properties = window.details.properties
     assert [properties.topLevelItem(i).text(1) for i in range(1, 5)] == [
         "Alex (UK)",
@@ -1233,6 +1240,7 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
     assert tabs.tabText(tabs.indexOf(tag)) == "Quick Tag Scenes"
     assert tag.search.text() == '"Alex" OR "A Smith" OR "Lex"'
     qtbot.waitUntil(lambda: tag.scenes.topLevelItemCount() == 2)
+    qtbot.waitUntil(window.details.preview.isVisible)
     header = tag.scenes.header()
     assert header.sectionsMovable() and header.isFirstSectionMovable()
     assert tag.scenes.isSortingEnabled()
@@ -1548,6 +1556,104 @@ def test_history_windows_paths(qtbot, settings):
         r"\\nas\share\Album, Vol 1",
         r"\\nas\share\Album, Vol 1\Clip.mp4",
     }
+
+
+def test_performer_preview_changes(qtbot, task_window):
+    window, _, _ = task_window
+    dock = window.details
+    alex = {"id": "7", "name": "Alex", "alias_list": [], "disambiguation": None}
+    window.open_quick_tag(alex)
+    qtbot.waitUntil(lambda: not dock.preview.isHidden())
+    assert dock.properties.topLevelItem(1).text(1) == "Alex"
+    assert dock.preview.source.width() == 1
+    tag = window.quick_tag
+    qtbot.waitUntil(tag.select_all.isEnabled)
+    tag.scenes.setCurrentItem(tag.scenes.topLevelItem(0))
+    assert dock.preview.isHidden()
+    tag.scenes.clearSelection()
+    qtbot.waitUntil(lambda: not dock.preview.isHidden())
+    window.open_quick_tag(dict(alex, id="8", name="Sam"))
+    assert dock.preview.isHidden()
+    assert dock.properties.topLevelItem(1).text(1) == "Sam"
+    tag.reset()
+    assert dock.properties.topLevelItemCount() == 0
+    assert dock.preview.isHidden()
+
+
+def test_late_folder_artwork(qtbot, task_window, tmp_path, monkeypatch):
+    window, _, _ = task_window
+    dock = window.details
+    window.history.set_mappings({"/media": str(tmp_path)})
+    (tmp_path / "folder.jpg").touch()
+    entered, resume = Event(), Event()
+
+    def delayed(path):
+        entered.set()
+        resume.wait(5)
+        return QImage(20, 10, QImage.Format.Format_RGB32)
+
+    monkeypatch.setattr(windows_files, "artwork", delayed)
+    stash, task = window.stash_output, window.task_output
+    stash.insert_log(0, TIME, "Info", "Scanning /media/")
+    task.insert_log(0, TIME, "8", "Scan", "Scanning /unmapped/")
+    window.activity_tabs.setCurrentWidget(stash)
+    stash.logs.setCurrentItem(stash.logs.topLevelItem(0))
+    qtbot.waitUntil(entered.is_set)
+    window.activity_tabs.setCurrentWidget(task)
+    task.logs.setCurrentItem(task.logs.topLevelItem(0))
+    with qtbot.waitSignal(dock.preview_ready):
+        resume.set()
+    assert dock.preview.isHidden()
+    assert dock.properties.topLevelItem(1).text(1) == "/unmapped/"
+
+
+def test_folder_artwork(qtbot, task_window, tmp_path):
+    window, _, _ = task_window
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    dock = window.details
+    image = QImage(60, 90, QImage.Format.Format_RGB32)
+    image.fill(Qt.GlobalColor.red)
+    nested = tmp_path / "subfolder"
+    nested.mkdir()
+    assert image.save(str(nested / "FOLDER.jpeg"))
+    assert image.save(str(tmp_path / "cover.jpg"))
+    (tmp_path / "folder.png").write_bytes(b"not an image")
+    window.history.set_mappings({"/media": str(tmp_path)})
+    window.paths_action.trigger()
+    page = window.paths
+    qtbot.waitUntil(lambda: "/media" in page.paths)
+    root = page.paths["/media"]
+    page.tree.setCurrentItem(root)
+    qtbot.waitUntil(
+        lambda: bool(dock.local_rows) and not dock.worker.activeThreadCount()
+    )
+    assert dock.preview.isHidden()
+    root.setExpanded(True)
+    qtbot.waitUntil(lambda: bool(root.childCount()))
+    page.tree.setCurrentItem(root.child(0))
+    qtbot.waitUntil(dock.preview.isVisible)
+    assert dock.preview.source.size() == image.size()
+    assert image.save(str(tmp_path / "Folder.png"))
+    history = window.history
+    history.observe(TIME, "Scanning /media/")
+    window.activity_tabs.setCurrentWidget(history)
+    history.table.setCurrentItem(history.rows[folder_path("/media")])
+    qtbot.waitUntil(dock.preview.isVisible)
+    assert dock.local_path == str(tmp_path)
+    for panel, values in (
+        (window.stash_output, ("Info",)),
+        (window.task_output, ("8", "Scan")),
+    ):
+        window.activity_tabs.setCurrentWidget(panel)
+        for i, path in enumerate(("/media/subfolder/", "/other/")):
+            panel.insert_log(i, TIME, *values, f"Scanning {path}")
+        panel.logs.setCurrentItem(panel.logs.topLevelItem(0))
+        qtbot.waitUntil(dock.preview.isVisible)
+        assert dock.local_path == str(nested)
+        panel.logs.setCurrentItem(panel.logs.topLevelItem(1))
+        assert dock.preview.isHidden()
+        assert dock.properties.topLevelItem(1).text(1) == "/other/"
 
 
 def test_shared_details(qtbot, settings, server, directories):
