@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-19
+
+### Added
+
+- Added the **All Performers** dropdown to **Stash Logs** and **Task Logs**. Each tab filters independently by recent performer names and aliases in server and mapped paths.
+- Made **Activity** tabs draggable and saved their order across restarts.
+
+### Changed
+
+- Updated **Copy Output** to copy only visible log rows when a performer filter is active.
+
 ## [0.24.0] - 2026-12-18
 
 ### Added
