@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-19
+
 ### Added
 
 - Added separate Windows sound choices and a **Test** button for **Task started** and **Task completed** notifications.
