@@ -13,6 +13,7 @@ import pytest
 import qt_themes
 from PySide6.QtCore import QDate, QEvent, QPoint, QSettings, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QImage
+from PySide6.QtNetwork import QNetworkReply
 from PySide6.QtWidgets import (
     QApplication,
     QDialogButtonBox,
@@ -2207,6 +2208,7 @@ def test_instances_tab(qtbot, server):
     assert not settings.contains("current")
     assert table.rowCount() == 0
     assert page.add.isEnabled()
+    qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
     window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
     window.close()
     reopened = Window(settings)
