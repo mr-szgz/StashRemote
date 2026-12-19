@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-19
+
 ### Added
 
 - Added **Copy Path…** to **Stash Logs**, **Task Logs**, **History**, **Details** and **Paths**. Choose a server path or its mapped local path, including individual paths in a group.
