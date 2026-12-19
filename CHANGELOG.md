@@ -7,9 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-18
+
 ### Added
 
 - Added video playback at the top of **Details** for mapped videos selected in **History**. Videos open paused with play, pause, and scrubber controls.
+- Added recent performers to **Quick Tag Scenes**. Click **Search performers** to see recent selections or type a name or alias to narrow the list.
+- Added a recent performer limit of up to 100 per instance and **Clear Recent Performers** in **Application Settings**. Changing an instance's server URL clears its recent performers.
+- Added a performer filter to **History** that matches names and aliases in server and mapped paths. **Clear History** clears only entries matching both the performer and type filters.
+- Added **Quick Tag** to the **History** context menu for paths that match recent performers. Choose a performer to open **Quick Tag Scenes** and search for scenes.
 
 ## [0.18.0] - 2026-12-18
 
