@@ -48,6 +48,7 @@ from .history import TASK_LOG_LIMIT, History, PerformerFilter, log_paths
 from .instance import Instance
 from .management import ApplicationSettings, InstanceSettings, Plugins
 from .paths import (
+    PathActions,
     Paths,
     folder_path,
     folder_properties,
@@ -77,10 +78,10 @@ class LogItem(QTreeWidgetItem):
         message = values[-1]
         self.setToolTip(len(values) - 1, message)
         self.paths = {
-            path: kind for kind, path in log_paths(message, include_parents=False)
+            raw: kind for kind, raw in log_paths(message, include_parents=False)
         }
         self.server_column = len(values)
-        self.set_paths(self.server_column, [str(path) for path in self.paths])
+        self.set_paths(self.server_column, list(self.paths))
         self.update_mapping(mappings)
 
     def set_paths(self, column, paths):
@@ -91,11 +92,11 @@ class LogItem(QTreeWidgetItem):
         local = []
         self.media = None
         for path, kind in self.paths.items():
-            mapped = mapped_path(path, mappings)
+            mapped = mapped_path(folder_path(path), mappings)
             if mapped:
                 local.append(mapped)
                 if kind in ("Image", "Video") and self.media is None:
-                    self.media = kind, str(path), mapped
+                    self.media = kind, path, mapped
         self.set_paths(self.server_column + 1, local)
 
 
@@ -132,7 +133,8 @@ class LogPanel(QWidget):
         actions.addWidget(self.scroll_to_top)
         self.history = history
         self.menu = QMenu(self)
-        self.menu.addAction(history.reveal)
+        self.menu.addMenu(history.path_actions.copy)
+        self.menu.addAction(history.path_actions.open)
         self.menu.addMenu(history.quick_tag_menu)
         for button in (
             self.refresh_output,
@@ -169,7 +171,7 @@ class LogPanel(QWidget):
 
     def context_menu(self, point):
         item = self.logs.itemAt(point)
-        paths = []
+        paths = {}
         if item is not None:
             self.logs.setCurrentItem(item)
             paths = item.paths
@@ -384,10 +386,40 @@ class DetailsDock(QDockWidget):
         self.worker.setMaxThreadCount(1)
         self.preview_ready.connect(self.show_preview)
         self.properties = PropertyList()
+        self.path_menu = QMenu(self.properties)
+        self.path_actions = PathActions(self.path_menu)
+        self.properties.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.properties.customContextMenuRequested.connect(self.path_context_menu)
         splitter.addWidget(self.media)
         splitter.addWidget(self.properties)
         splitter.setSizes([200, 300])
         self.media.hide()
+
+    def path_context_menu(self, point):
+        item = self.properties.itemAt(point)
+        if item is None:
+            return
+        label, value = item.text(0), item.text(1)
+        field, _, number = label.partition(" ")
+        paths = {}
+        if label in ("Server Path", "Mapped Path"):
+            paths = self.server_paths
+        elif label in ("Paths", "Files") and value.isdecimal():
+            start = self.properties.indexOfTopLevelItem(item) + 1
+            kind = "Folder" if label == "Paths" else "File"
+            paths = {path: kind for _, path in self.rows[start : start + int(value)]}
+        elif field in ("Path", "File") and (not number or number.isdecimal()):
+            paths[value] = "Folder" if field == "Path" else "File"
+        elif item.parent() or label == "Recent Logs":
+            messages = [value] if item.parent() else self.property_group[2]
+            paths = {
+                raw: kind
+                for message in messages
+                for kind, raw in log_paths(message, include_parents=False)
+            }
+        self.path_actions.prepare(paths, self.host.history.mappings)
+        if paths:
+            self.path_menu.popup(self.properties.viewport().mapToGlobal(point))
 
     def show_preview(self, serial, image):
         if self.serial == serial:
@@ -398,6 +430,11 @@ class DetailsDock(QDockWidget):
     def show_details(self, rows, local="", history=None, *, group=None):
         self.property_group = group
         self.rows = rows
+        self.server_paths = (
+            {history[1]: history[0]}
+            if history
+            else {path: "Folder" for label, path in rows if label == "Server Path"}
+        )
         key = (local, history, self.host.dates if local else None)
         if self.selection_key != key:
             self.selection_key = key

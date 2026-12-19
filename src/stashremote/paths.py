@@ -1,4 +1,5 @@
 import os
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Event
@@ -7,6 +8,7 @@ from PySide6.QtCore import QSignalBlocker, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -67,6 +69,55 @@ def mapped_path(path, mappings):
                 return ""
             return str(mappings[root].joinpath(*parts))
     return ""
+
+
+class PathActions:
+    def __init__(self, menu):
+        self.copy = menu.addMenu("Copy Path…")
+        self.copy.triggered.connect(
+            lambda action: QApplication.clipboard().setText(action.data())
+        )
+        self.open = menu.addAction("Open in Explorer", self.open_path)
+        self.choices = QMenu(menu)
+        self.choices.triggered.connect(lambda action: self.launch(*action.data()))
+
+    def open_path(self):
+        self.launch(*self.open.data())
+
+    @staticmethod
+    def launch(path, kind):
+        if kind == "Folder":
+            subprocess.Popen(["explorer.exe", path])
+        else:
+            subprocess.Popen(["explorer.exe", "/select,", path])
+
+    def prepare(self, paths, mappings):
+        for action in self.copy.actions():
+            if action.menu():
+                action.menu().deleteLater()
+        self.copy.clear()
+        self.copy.menuAction().setVisible(bool(paths))
+        local = {}
+        for server, kind in paths.items():
+            menu = self.copy
+            if len(paths) > 1:
+                menu = self.copy.addMenu(server.replace("&", "&&"))
+            menu.addAction("Copy Server Path").setData(server)
+            mapped = mapped_path(folder_path(server), mappings)
+            if mapped:
+                menu.addAction("Copy Mapped Path").setData(mapped)
+                local[mapped] = kind
+
+        self.open.setVisible(bool(local))
+        self.open.setMenu(None)
+        self.choices.clear()
+        if len(local) == 1:
+            self.open.setData(next(iter(local.items())))
+        elif local:
+            for path, kind in local.items():
+                self.choices.addAction(path.replace("&", "&&")).setData((path, kind))
+            self.open.setMenu(self.choices)
+        return local
 
 
 def folder_stats(data, index):
@@ -421,6 +472,7 @@ class PathMappings(QGroupBox):
         self.remove_action = self.menu.addAction(
             self.remove_button.text(), self.remove_button.click
         )
+        self.path_actions = PathActions(self.menu)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.context_menu)
         self.table.itemSelectionChanged.connect(self.update_actions)
@@ -482,7 +534,11 @@ class PathMappings(QGroupBox):
         self.remove_action.setEnabled(can_remove)
 
     def context_menu(self, point):
-        self.table.setCurrentItem(self.table.itemAt(point))
+        item = self.table.itemAt(point)
+        self.table.setCurrentItem(item)
+        self.path_actions.prepare(
+            {item.text(0): "Folder"} if item else {}, self.page.host.history.mappings
+        )
         self.menu.popup(self.table.viewport().mapToGlobal(point))
 
     def add_mapping(self, source=None):
@@ -570,6 +626,7 @@ class Paths(QWidget, FolderBrowser):
         self.add_mapping_action = self.menu.addAction(
             "Add Mapping...", lambda: self.mappings.add_mapping(self.context_item)
         )
+        self.path_actions = PathActions(self.menu)
         self.reset()
 
     def reset(self):
@@ -725,6 +782,9 @@ class Paths(QWidget, FolderBrowser):
             if not item.isSelected():
                 self.tree.setCurrentItem(item)
             self.context_item = item
+            self.path_actions.prepare(
+                {item.text(1): "Folder"}, self.host.history.mappings
+            )
             self.collapse_action.setEnabled(item.isExpanded())
             self.expand_action.setEnabled(
                 not item.isExpanded()

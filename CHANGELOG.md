@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added **Copy Path…** to **Stash Logs**, **Task Logs**, **History**, **Details** and **Paths**. Choose a server path or its mapped local path, including individual paths in a group.
+
+### Changed
+
+- Made **Open in Explorer** available in all five views for mapped paths. It opens mapped folders directly and selects mapped files without opening them.
+
 ## [0.29.0] - 2026-12-19
 
 ### Added

@@ -1,7 +1,6 @@
 import json
 import re
 import sqlite3
-import subprocess
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
@@ -18,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .paths import folder_path, mapped_path, normalized_mappings
+from .paths import PathActions, folder_path, mapped_path, normalized_mappings
 from .performers import performer_label
 from .profiles import SessionSettings, recent_performers
 
@@ -100,13 +99,13 @@ def log_paths(message, *, include_parents=True):
         if raw.endswith(("/", "\\")) or message[match.end() :].startswith(
             " doesn't exist. Creating new folder entry"
         ):
-            yield "Folder", path
+            yield "Folder", raw
         elif kind:
-            yield kind, path
+            yield kind, raw
             if include_parents:
-                yield "Folder", path.parent
+                yield "Folder", str(path.parent)
         elif FOLDER.search(message[: match.start()]) or not path.suffix:
-            yield "Folder", path
+            yield "Folder", raw
 
 
 def path_digest(path):
@@ -350,13 +349,7 @@ class History(QWidget):
         self.filter.currentIndexChanged.connect(self.apply_filter)
         self.performer_filter.changed.connect(self.apply_filter)
         self.menu = QMenu(self)
-        self.reveal = self.menu.addAction(
-            "Reveal in File Explorer", lambda: self.reveal_path(self.reveal.data())
-        )
-        self.reveal_menu = QMenu(self)
-        self.reveal_menu.triggered.connect(
-            lambda action: self.reveal_path(action.data())
-        )
+        self.path_actions = PathActions(self.menu)
         self.quick_tag_menu = self.menu.addMenu("Quick Tag")
         self.quick_tag_menu.triggered.connect(
             lambda action: self.quick_tag_requested.emit(action.data())
@@ -381,7 +374,7 @@ class History(QWidget):
         self.cleared_through, rows = self.store.load(uid, url)
         self.table.setSortingEnabled(False)
         for path, kind, seen in rows:
-            self.add_row(kind, folder_path(path), datetime.fromisoformat(seen))
+            self.add_row(kind, path, datetime.fromisoformat(seen))
         self.table.setSortingEnabled(True)
 
     def refresh_performers(self):
@@ -395,7 +388,9 @@ class History(QWidget):
         visible = [path for path, item in self.rows.items() if not item.isHidden()]
         if self.performer_filter.names:
             cutoffs = {path_digest(path): self.rows[path].seen for path in visible}
-            self.store.clear_paths(visible, cutoffs)
+            self.store.clear_paths(
+                (self.rows[path].text(1) for path in visible), cutoffs
+            )
             self.cleared_through.update(cutoffs)
         else:
             through = max(self.rows[path].seen for path in visible)
@@ -425,10 +420,11 @@ class History(QWidget):
         item.setText(2, local)
         item.setToolTip(2, local)
 
-    def add_row(self, kind, path, seen):
-        item = HistoryItem([kind, str(path)])
+    def add_row(self, kind, server, seen):
+        path = folder_path(server)
+        item = HistoryItem([kind, server])
         item.set_seen(seen)
-        item.setToolTip(1, str(path))
+        item.setToolTip(1, server)
         self.update_mapping(path, item)
         self.rows[path] = item
         self.table.addTopLevelItem(item)
@@ -441,7 +437,8 @@ class History(QWidget):
         seen = datetime.fromisoformat(time)
         if None in self.cleared_through and seen <= self.cleared_through[None]:
             return
-        for kind, path in log_paths(message):
+        for kind, server in log_paths(message):
+            path = folder_path(server)
             if kind in self.cleared_through and seen <= self.cleared_through[kind]:
                 continue
             item = self.rows.get(path)
@@ -452,7 +449,7 @@ class History(QWidget):
                     and seen <= self.cleared_through[digest]
                 ):
                     continue
-                item = self.add_row(kind, path, seen)
+                item = self.add_row(kind, server, seen)
             elif seen > item.seen:
                 item.set_seen(seen)
             else:
@@ -483,26 +480,12 @@ class History(QWidget):
         item = self.table.itemAt(point)
         if item is not None:
             self.table.setCurrentItem(item)
-            self.prepare_path_actions([folder_path(item.text(1))])
+            self.prepare_path_actions({item.text(1): item.text(0)})
             self.menu.popup(self.table.viewport().mapToGlobal(point))
 
     def prepare_path_actions(self, paths):
-        local = list(
-            dict.fromkeys(
-                filter(None, (mapped_path(path, self.mappings) for path in paths))
-            )
-        )
-        self.reveal.setEnabled(bool(local))
-        self.reveal_menu.clear()
-        self.reveal.setMenu(None)
-        if len(local) == 1:
-            self.reveal.setData(local[0])
-        elif len(local) > 1:
-            for path in local:
-                self.reveal_menu.addAction(path.replace("&", "&&")).setData(path)
-            self.reveal.setMenu(self.reveal_menu)
-
-        names = [str(path) for path in paths] + local
+        local = self.path_actions.prepare(paths, self.mappings)
+        names = [*paths, *local]
         menu = self.quick_tag_menu
         menu.clear()
         for index in range(1, self.performer_filter.count()):
@@ -511,6 +494,3 @@ class History(QWidget):
                 label = performer_label(performer).replace("&", "&&")
                 menu.addAction(label).setData(performer)
         menu.menuAction().setVisible(not menu.isEmpty())
-
-    def reveal_path(self, path):
-        subprocess.Popen(["explorer.exe", "/select,", path])

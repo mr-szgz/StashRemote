@@ -1707,14 +1707,21 @@ def test_activity_history(qtbot, settings, server, monkeypatch, tmp_path, direct
     history.filter.setCurrentIndex(0)
     monkeypatch.setattr(history.menu, "popup", Mock())
     launch = Mock()
-    monkeypatch.setattr("stashremote.history.subprocess.Popen", launch)
+    clipboard = Mock()
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
+    monkeypatch.setattr("stashremote.paths.subprocess.Popen", launch)
     for item in (unmapped, folder, video):
         table.scrollToItem(item)
         history.context_menu(table.visualItemRect(item).center())
-        assert history.reveal.isEnabled() == bool(item.text(2))
+        copies = history.path_actions.copy.actions()
+        copies[0].trigger()
+        clipboard.setText.assert_called_with(item.text(1))
+        assert len(copies) == (2 if item.text(2) else 1)
+        assert history.path_actions.open.isVisible() == bool(item.text(2))
         if item is not unmapped:
-            history.reveal.trigger()
-            launch.assert_called_with(["explorer.exe", "/select,", item.text(2)])
+            history.path_actions.open.trigger()
+            args = ["/select,"] if item is video else []
+            launch.assert_called_with(["explorer.exe", *args, item.text(2)])
     qtbot.waitUntil(lambda: ("File ID", "42") in window.details.server_rows)
     window.paths_action.trigger()
     mappings = window.paths.mappings
@@ -1744,6 +1751,8 @@ def test_clear_performer_history(qtbot, settings):
     history = window.history
     history.load("demo", "http://localhost")
     history.observe(TIME, "Reading /media/Alex/photo.jpg")
+    history.observe(TIME, "Reading C:/Alex/clip.mp4")
+    assert history.rows[folder_path("C:/Alex/clip.mp4")].text(1) == "C:/Alex/clip.mp4"
     history.observe(TIME, "Reading /media/A Smith.mp4")
     history.observe(TIME, "Reading /media/Sam.mp4")
     history.flush()
@@ -1757,6 +1766,7 @@ def test_clear_performer_history(qtbot, settings):
         folder_path("/media/Sam.mp4"),
         folder_path("/media/Alex"),
         folder_path("/media/Alex/photo.jpg"),
+        folder_path("C:/Alex"),
     }
     history.filter.setCurrentIndex(0)
     history.clear_button.click()
@@ -2019,7 +2029,7 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
             [{"time": TIME, "level": "Info", "message": m} for m in messages]
         )
     launch = Mock()
-    monkeypatch.setattr("stashremote.history.subprocess.Popen", launch)
+    monkeypatch.setattr("stashremote.paths.subprocess.Popen", launch)
     monkeypatch.setattr(panel.menu, "popup", Mock())
 
     def right_click(index):
@@ -2056,7 +2066,8 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
     assert logs.topLevelItem(2).text(local_column) == ""
     actions = right_click(0)
     assert list(actions) == [
-        "Reveal in File Explorer",
+        "Copy Path…",
+        "Open in Explorer",
         "Quick Tag",
         "Refresh",
         "Copy Output",
@@ -2064,18 +2075,40 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
         "Scroll to Top",
     ]
     assert actions["Quick Tag"].menu().actions()[0].data() == alex
-    actions["Reveal in File Explorer"].trigger()
+    server_copy, mapped_copy = actions["Copy Path…"].menu().actions()
+    assert server_copy.text() == "Copy Server Path"
+    assert mapped_copy.text() == "Copy Mapped Path"
+    mapped_copy.trigger()
+    clipboard.setText.assert_called_with(r"C:\Media\A Smith.mp4")
+    actions["Open in Explorer"].trigger()
     launch.assert_called_once_with(
         ["explorer.exe", "/select,", r"C:\Media\A Smith.mp4"]
     )
     actions = right_click(1)
     assert "Quick Tag" not in actions
-    choices = actions["Reveal in File Explorer"].menu().actions()
+    choices = actions["Open in Explorer"].menu().actions()
     assert len(choices) == 2
     choices[1].trigger()
     launch.assert_called_with(["explorer.exe", "/select,", r"C:\Media\b.jpg"])
     actions = right_click(2)
-    assert not actions["Reveal in File Explorer"].isEnabled()
+    assert "Open in Explorer" not in actions and "Copy Path…" not in actions
+    panel.insert_log(
+        0,
+        TIME,
+        *(["8", "Scan"] if panel == window.task_output else ["Info"]),
+        "Moved /media/a.jpg to /other/a.jpg",
+    )
+    mixed = right_click(0)
+    one, two = mixed["Copy Path…"].menu().actions()
+    assert [one.text(), two.text()] == ["/media/a.jpg", "/other/a.jpg"]
+    assert len(two.menu().actions()) == 1
+    two.menu().actions()[0].trigger()
+    clipboard.setText.assert_called_with("/other/a.jpg")
+    one.menu().actions()[1].trigger()
+    clipboard.setText.assert_called_with(r"C:\Media\a.jpg")
+    mixed["Open in Explorer"].trigger()
+    launch.assert_called_with(["explorer.exe", "/select,", r"C:\Media\a.jpg"])
+    logs.takeTopLevelItem(0)
     combo.setCurrentIndex(1)
     history.set_mappings({"/media": "D:/Alex"})
     assert not logs.topLevelItem(1).isHidden()
@@ -2088,7 +2121,7 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
     assert not logs.topLevelItem(1).isHidden()
     assert first.text(server_column) == "/media/A Smith.mp4"
     assert first.text(local_column) == first.toolTip(local_column) == ""
-    assert not right_click(0)["Reveal in File Explorer"].isEnabled()
+    assert "Open in Explorer" not in right_click(0)
     actions["Clear Output"].trigger()
     assert logs.topLevelItemCount() == 0
     actions["Refresh"].trigger()
@@ -3518,6 +3551,12 @@ def test_path_mappings(qtbot, settings, server, monkeypatch, tmp_path):
     qtbot.waitUntil(lambda: not mappings.pending)
     assert table.topLevelItem(0).text(2) == "✓"
     assert folder_path("/media/subfolder") in window.dates.mappings
+    mappings.context_menu(table.visualItemRect(table.topLevelItem(0)).center())
+    assert [a.data() for a in mappings.path_actions.copy.actions()] == [
+        "/media/subfolder",
+        str(tmp_path),
+    ]
+    assert mappings.path_actions.open.isVisible()
     reopened = QSettings(settings.fileName(), QSettings.Format.IniFormat)
     assert reopened.value("instances/local/pathMappings") == {
         "/media/subfolder": str(tmp_path)
@@ -3791,6 +3830,48 @@ def test_expand_to_favorites(qtbot, settings, server):
     assert page.paths["/media/subfolder"].isExpanded()
 
 
+def test_details_path_actions(qtbot, task_window, monkeypatch):
+    window, _, _ = task_window
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    window.history.set_mappings({"/media": "C:/Media"})
+    dock = window.details
+    table = dock.properties
+    popup, launch, clipboard = Mock(), Mock(), Mock()
+    monkeypatch.setattr(dock.path_menu, "popup", popup)
+    monkeypatch.setattr("stashremote.paths.subprocess.Popen", launch)
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
+    dock.show_details(
+        [
+            ("Files", "3"),
+            ("File 1", "/media/a.mp4"),
+            ("File 2", "/other/a.mp4"),
+            ("File 3", "/media/a.mp4"),
+            ("File ID", "42"),
+        ]
+    )
+
+    def click(index):
+        item = table.topLevelItem(index)
+        table.scrollToItem(item)
+        table.customContextMenuRequested.emit(table.visualItemRect(item).center())
+        return dock.path_actions.copy.actions()
+
+    first, second = click(0)
+    assert first.text() == "/media/a.mp4"
+    assert second.text() == "/other/a.mp4"
+    assert len(second.menu().actions()) == 1
+    first.menu().actions()[1].trigger()
+    clipboard.setText.assert_called_once_with(r"C:\Media\a.mp4")
+    dock.path_actions.open.trigger()
+    launch.assert_called_once_with(["explorer.exe", "/select,", r"C:\Media\a.mp4"])
+    assert len(click(2)) == 1
+    assert not dock.path_actions.open.isVisible()
+    popup.reset_mock()
+    assert not click(4)
+    popup.assert_not_called()
+
+
 def test_path_browser(qtbot, settings, server, monkeypatch):
     url, _ = server
     profiles.save_instance(settings, "local", url, "")
@@ -3831,8 +3912,26 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
         "/media/subfolder",
     ]
     monkeypatch.setattr(page.menu, "popup", Mock())
+    window.history.set_mappings({"/media/subfolder": "D:/Album"})
+    launch = Mock()
+    monkeypatch.setattr("stashremote.paths.subprocess.Popen", launch)
     page.context_menu(page.tree.visualItemRect(child).center())
     page.menu.popup.assert_called_once()
+    assert [a.data() for a in page.path_actions.copy.actions()] == [
+        "/media/subfolder",
+        r"D:\Album",
+    ]
+    page.path_actions.open.trigger()
+    launch.assert_called_once_with(["explorer.exe", r"D:\Album"])
+    monkeypatch.setattr(dock.path_menu, "popup", Mock())
+    group = dock.properties.topLevelItem(0)
+    dock.path_context_menu(dock.properties.visualItemRect(group).center())
+    root_copy, child_copy = dock.path_actions.copy.actions()
+    assert len(root_copy.menu().actions()) == 1
+    assert child_copy.menu().actions()[1].data() == r"D:\Album"
+    dock.path_actions.open.trigger()
+    assert launch.call_count == 2
+    window.history.set_mappings({})
     assert page.expand_action.isEnabled()
     assert not page.collapse_action.isEnabled()
     page.add_mapping_action.trigger()
