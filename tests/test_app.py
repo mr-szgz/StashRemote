@@ -1573,6 +1573,7 @@ def test_performer_preview_changes(qtbot, task_window):
     tag.scenes.clearSelection()
     qtbot.waitUntil(lambda: not dock.preview.isHidden())
     window.open_quick_tag(dict(alex, id="8", name="Sam"))
+    qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
     assert dock.preview.isHidden()
     assert dock.properties.topLevelItem(1).text(1) == "Sam"
     tag.reset()
@@ -1603,6 +1604,7 @@ def test_late_folder_artwork(qtbot, task_window, tmp_path, monkeypatch):
     task.logs.setCurrentItem(task.logs.topLevelItem(0))
     with qtbot.waitSignal(dock.preview_ready):
         resume.set()
+    qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
     assert dock.preview.isHidden()
     assert dock.properties.topLevelItem(1).text(1) == "/unmapped/"
 
@@ -1654,6 +1656,7 @@ def test_folder_artwork(qtbot, task_window, tmp_path):
         panel.logs.setCurrentItem(panel.logs.topLevelItem(1))
         assert dock.preview.isHidden()
         assert dock.properties.topLevelItem(1).text(1) == "/other/"
+    qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
 
 
 def test_shared_details(qtbot, settings, server, directories):
