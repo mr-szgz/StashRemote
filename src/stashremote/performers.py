@@ -243,7 +243,13 @@ class QuickTagScenes(QWidget):
         self.picker.clicked.connect(self.show_recent)
         self.picker.setPlaceholderText("Search performers")
         self.picker.setClearButtonEnabled(True)
-        layout.addWidget(self.picker)
+        picker_row = QHBoxLayout()
+        layout.addLayout(picker_row)
+        picker_row.addWidget(self.picker)
+        self.new = QPushButton("New")
+        self.new.setEnabled(False)
+        self.new.clicked.connect(self.create_performer)
+        picker_row.addWidget(self.new)
         self.names = QStringListModel(self)
         self.completer = QCompleter(self.names, self)
         self.completer.setCompletionMode(
@@ -288,6 +294,7 @@ class QuickTagScenes(QWidget):
 
     def reset(self):
         self.picker.clear()
+        self.new.setEnabled(False)
         self.clear_performer()
         self.live_matches = ()
         self.matches = []
@@ -333,6 +340,7 @@ class QuickTagScenes(QWidget):
 
     def edit_performer(self, text):
         self.clear_performer()
+        self.new.setEnabled(bool(text.strip()))
         self.show_matches(self.recent_matches(text))
         if text.strip():
             self.delay.start()
@@ -359,7 +367,34 @@ class QuickTagScenes(QWidget):
     def choose(self, index):
         self.select_performer(self.matches[index.row()])
 
+    def create_performer(self):
+        name = self.picker.text()
+        self.clear_performer()
+        self.set_controls_enabled(False)
+        send = partial(
+            self.host.client.send, self.host.instances.currentText(), self.host.key
+        )
+
+        def created(data):
+            self.set_controls_enabled(True)
+            self.select_performer(data["performerCreate"])
+
+        def checked(data):
+            if data["findPerformers"]["count"]:
+                self.set_controls_enabled(True)
+                self.status.setText("Performer already exists")
+                return
+            aliases = [name.replace(" ", "_"), name.replace(" ", "")]
+            send(
+                api.CREATE_PERFORMER,
+                {"input": {"name": name, "alias_list": aliases}},
+                created,
+            )
+
+        send(api.PERFORMER_NAME, {"name": name}, checked)
+
     def select_performer(self, performer):
+        self.new.setEnabled(False)
         self.lookup_serial += 1
         self.delay.stop()
         self.performer = performer
@@ -446,16 +481,7 @@ class QuickTagScenes(QWidget):
             receive,
         )
 
-    def apply(self):
-        ids = [
-            item.data(0, Qt.ItemDataRole.UserRole)
-            for item in self.scenes.selectedItems()
-        ]
-        progress = self.host.progress
-        progress.setRange(0, len(ids))
-        progress.setFormat("Adding performer %v / %m")
-        progress.setValue(0)
-        progress.show()
+    def set_controls_enabled(self, enabled):
         controls = (
             self,
             self.close_button,
@@ -466,7 +492,19 @@ class QuickTagScenes(QWidget):
             self.host.instances_page,
         )
         for control in controls:
-            control.setEnabled(False)
+            control.setEnabled(enabled)
+
+    def apply(self):
+        ids = [
+            item.data(0, Qt.ItemDataRole.UserRole)
+            for item in self.scenes.selectedItems()
+        ]
+        progress = self.host.progress
+        progress.setRange(0, len(ids))
+        progress.setFormat("Adding performer %v / %m")
+        progress.setValue(0)
+        progress.show()
+        self.set_controls_enabled(False)
         batches = iter(batched(ids, 100))
 
         def send_batch():
@@ -477,8 +515,7 @@ class QuickTagScenes(QWidget):
                 if progress.value() < len(ids):
                     send_batch()
                     return
-                for control in controls:
-                    control.setEnabled(True)
+                self.set_controls_enabled(True)
                 self.refresh()
 
             self.host.client.send(

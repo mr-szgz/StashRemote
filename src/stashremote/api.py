@@ -27,6 +27,18 @@ query Performers($q: String!, $page: Int!, $sort: String, $direction: SortDirect
   }
 }
 """
+PERFORMER_NAME = """
+query PerformerName($name: String!) {
+  findPerformers(performer_filter: {name: {modifier: EQUALS, value: $name}}) {
+    count
+  }
+}
+"""
+CREATE_PERFORMER = """
+mutation CreatePerformer($input: PerformerCreateInput!) {
+  performerCreate(input: $input) { id name disambiguation alias_list }
+}
+"""
 UNTAGGED_SCENES = """
 query UntaggedScenes($q: String!, $performer: ID!, $page: Int!) {
   findScenes(

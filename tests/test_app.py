@@ -124,6 +124,7 @@ def server(request, directories, server_logs):
     scan = DEFAULTS.copy()
     jobs = [job("8", "RUNNING"), job("9", "READY")]
     cast = {"21": {"5"}, "22": set(), "23": {"7"}}
+    performer_names = ["Jane Doe Smith", "Alex"]
     if hasattr(request, "param"):
         cast = {str(i): set() for i in range(request.param)}
 
@@ -168,6 +169,15 @@ def server(request, directories, server_logs):
                     data = {"findPerformers": {"count": 121, "performers": matches}}
                 else:
                     data = {"findPerformers": {"count": 1, "performers": [performer]}}
+            elif query == api.PERFORMER_NAME:
+                name = body["variables"]["name"]
+                data = {"findPerformers": {"count": performer_names.count(name)}}
+            elif query == api.CREATE_PERFORMER:
+                performer = body["variables"]["input"]
+                performer_names.append(performer["name"])
+                data = {
+                    "performerCreate": dict(performer, id="42", disambiguation=None)
+                }
             elif query == api.UNTAGGED_SCENES:
                 scenes = [
                     {
@@ -1060,6 +1070,41 @@ def test_recent_performers(qtbot, settings, server):
     assert tag.names.rowCount() == 0
     assert not tag.completer.popup().isVisible()
     assert reopened.history.performer_filter.count() == 1
+
+
+@pytest.mark.parametrize(
+    "name, aliases",
+    [
+        ("Jane Doe", ["Jane_Doe", "JaneDoe"]),
+        ("Jo  Ann Lee", ["Jo__Ann_Lee", "JoAnnLee"]),
+    ],
+)
+def test_new_quick_tag_performer(qtbot, task_window, name, aliases):
+    window, requests, _ = task_window
+    window.open_quick_tag()
+    tag = window.quick_tag
+    assert not tag.new.isEnabled()
+    qtbot.keyClicks(tag.picker, name)
+    tag.new.click()
+    assert not tag.new.isEnabled()
+    tag.new.click()
+    qtbot.waitUntil(lambda: tag.scenes.topLevelItemCount() == 3)
+    assert tag.picker.text() == name
+    assert tag.performer["id"] == "42"
+    assert tag.search.text() == " OR ".join(f'"{s}"' for s in [name, *aliases])
+    assert not tag.new.isEnabled()
+    tag.picker.selectAll()
+    qtbot.keyClicks(tag.picker, name)
+    tag.new.click()
+    qtbot.waitUntil(lambda: tag.status.text() == "Performer already exists")
+    assert tag.new.isEnabled()
+    assert [args for _, _, query, args in requests if query == api.PERFORMER_NAME] == [
+        {"name": name},
+        {"name": name},
+    ]
+    assert [
+        args for _, _, query, args in requests if query == api.CREATE_PERFORMER
+    ] == [{"input": {"name": name, "alias_list": aliases}}]
 
 
 def test_quick_tag(qtbot, settings, server, monkeypatch):
