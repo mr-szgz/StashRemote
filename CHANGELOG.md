@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-19
+
 ### Changed
 
 - Made every **Quick Tag Scenes** launch open a new tab, even for the same performer. Each tab keeps its search, results and scene selections when you switch or close other tabs.
