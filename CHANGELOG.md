@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added **Pause** and **Resume** to **Smart Scan Library** and **Smart Clean**. While paused, **Save** creates a draft from the matches found so far and ends the search without running the task.
+
+### Changed
+
+- Renamed **Save draft** to **Save** in both smart task dialogs.
+
 ## [0.34.0] - 2026-12-19
 
 ### Added

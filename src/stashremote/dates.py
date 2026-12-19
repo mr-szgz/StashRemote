@@ -262,6 +262,8 @@ class ModificationDates:
             server, local = pending.pop()
             if checking:
                 checking(server)
+                if cancelled.is_set():
+                    break
             folder = self.directory(local)
             if folder is not None:
                 yield server, folder

@@ -1,6 +1,6 @@
 import json
 from datetime import UTC, date, datetime
-from threading import Event
+from threading import Condition, Event
 from time import monotonic, time_ns
 
 from PySide6.QtCore import (
@@ -597,6 +597,9 @@ class SmartPathSearch(QObject):
     def __init__(self, roots, dates, folders, start, end):
         super().__init__()
         self.cancelled = Event()
+        self.condition = Condition()
+        self.paused = False
+        self.paths = {}
         self.roots = roots
         self.folders = folders
         self.progress = (0, len(folders), 0, "")
@@ -604,37 +607,57 @@ class SmartPathSearch(QObject):
         self.end = end
         self.dates = dates
 
+    def set_paused(self, paused):
+        with self.condition:
+            self.paused = paused
+            self.condition.notify_all()
+
+    def cancel(self):
+        self.cancelled.set()
+        self.set_paused(False)
+
+    def ready(self):
+        self.condition.wait_for(lambda: not self.paused)
+        return not self.cancelled.is_set()
+
     def run(self):
         start = self.start.toPython()
         end = self.end.toPython()
-        paths = {}
+        paths = self.paths
         total = len(self.folders)
         for checked, folder in enumerate(self.folders, 1):
-            if self.cancelled.is_set():
-                return
-            day = datetime.fromisoformat(folder["mod_time"]).astimezone().date()
-            path = folder_path(folder["path"])
-            if start <= day <= end and any(
-                path.is_relative_to(root) for root in self.roots
-            ):
-                paths[path] = folder["path"]
-            self.progress = (checked, total, len(paths), folder["path"])
+            with self.condition:
+                if not self.ready():
+                    return
+                day = datetime.fromisoformat(folder["mod_time"]).astimezone().date()
+                path = folder_path(folder["path"])
+                if start <= day <= end and any(
+                    path.is_relative_to(root) for root in self.roots
+                ):
+                    paths[path] = folder["path"]
+                self.progress = (checked, total, len(paths), folder["path"])
 
         first = self.start.startOfDay().toMSecsSinceEpoch() * 1_000_000
         stop = self.end.addDays(1).startOfDay().toMSecsSinceEpoch() * 1_000_000
         checked = total
 
         def checking(path):
-            self.progress = (checked, None, len(paths), str(path))
+            with self.condition:
+                if self.ready():
+                    self.progress = (checked, None, len(paths), str(path))
 
         for path, folder in self.dates.tree(self.roots, self.cancelled, checking):
-            if folder.in_range(first, stop):
-                paths[path] = str(path)
-            else:
-                paths.pop(path, None)
-            checked += 1
-            self.progress = (checked, None, len(paths), str(path))
-        self.completed.emit(sorted(paths.values()))
+            with self.condition:
+                if not self.ready():
+                    return
+                if folder.in_range(first, stop):
+                    paths[path] = str(path)
+                else:
+                    paths.pop(path, None)
+                checked += 1
+                self.progress = (checked, None, len(paths), str(path))
+        if not self.cancelled.is_set():
+            self.completed.emit(sorted(paths.values()))
 
 
 class SmartTaskDialog(QDialog):
@@ -660,6 +683,9 @@ class SmartTaskDialog(QDialog):
         layout.addRow(self.progress)
         self.timer = QTimer(self, interval=100)
         self.worker = None
+        self.generation = 0
+        self.pending = None
+        self.paused = False
         self.timer.timeout.connect(self.update_progress)
         self.rejected.connect(self.stop_progress)
         self.status = QLabel()
@@ -668,9 +694,10 @@ class SmartTaskDialog(QDialog):
         self.status.hide()
         layout.addRow(self.status)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.submit = buttons.addButton(
-            "Save draft", QDialogButtonBox.ButtonRole.AcceptRole
-        )
+        self.submit = buttons.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.pause = buttons.addButton("Pause", QDialogButtonBox.ButtonRole.ActionRole)
+        self.pause.setEnabled(False)
+        self.pause.clicked.connect(self.toggle_pause)
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.search)
         layout.addRow(buttons)
@@ -684,6 +711,9 @@ class SmartTaskDialog(QDialog):
         self.submit.setEnabled(self.start.date() <= self.end.date())
 
     def search(self):
+        if self.paused:
+            self.complete(sorted(self.worker.paths.values()) if self.worker else [])
+            return
         self.worker = None
         self.started = monotonic()
         self.phase = "Loading libraries"
@@ -691,14 +721,52 @@ class SmartTaskDialog(QDialog):
         self.status.show()
         self.update_progress()
         self.timer.start()
+        self.pause.setEnabled(True)
         self.submit.setEnabled(False)
         self.start.setEnabled(False)
         self.end.setEnabled(False)
-        self.client.send(self.url, self.key, api.LIBRARIES, {}, self.find_paths)
+        self.client.send(
+            self.url, self.key, api.LIBRARIES, {}, self.step(self.find_paths)
+        )
+
+    def step(self, callback):
+        generation = self.generation
+
+        def receive(data):
+            if generation != self.generation:
+                return
+            if self.paused:
+                self.pending = lambda: callback(data)
+            else:
+                callback(data)
+
+        return receive
+
+    def toggle_pause(self):
+        self.paused = not self.paused
+        self.submit.setEnabled(self.paused)
+        self.pause.setText("Resume" if self.paused else "Pause")
+        if self.worker:
+            self.worker.set_paused(self.paused)
+        if self.paused:
+            self.timer.stop()
+            self.paused_at = monotonic()
+            self.update_progress()
+            if self.progress.maximum() == 0:
+                self.progress.setRange(0, 1)
+                self.progress.setValue(0)
+            return
+        duration = monotonic() - self.paused_at
+        self.started += duration
+        if self.worker:
+            self.check_started += duration
+        self.timer.start()
+        self.update_progress()
+        if self.pending:
+            resume, self.pending = self.pending, None
+            resume()
 
     def find_paths(self, data):
-        if not self.timer.isActive():
-            return
         self.phase = "Retrieving folder dates"
         self.update_progress()
         self.roots = [
@@ -712,12 +780,10 @@ class SmartTaskDialog(QDialog):
                 self.url, self.key, query, variables, receive
             ),
             datetime.fromtimestamp(since.toSecsSinceEpoch(), UTC),
-            self.scan,
+            self.step(self.scan),
         )
 
     def scan(self, folders):
-        if not self.timer.isActive():
-            return
         self.check_started = monotonic()
         self.worker = SmartPathSearch(
             self.roots,
@@ -726,7 +792,10 @@ class SmartTaskDialog(QDialog):
             self.start.date(),
             self.end.date(),
         )
-        self.worker.completed.connect(self.complete)
+        self.worker.completed.connect(
+            self.step(self.complete), Qt.ConnectionType.QueuedConnection
+        )
+        self.destroyed.connect(self.worker.cancel)
         self.update_progress()
         QThreadPool.globalInstance().start(self.worker.run)
 
@@ -760,17 +829,20 @@ class SmartTaskDialog(QDialog):
         self.status.setText(text)
 
     def stop_progress(self):
+        self.generation += 1
+        self.paused = False
+        self.pending = None
+        self.pause.setText("Pause")
+        self.pause.setEnabled(False)
         self.timer.stop()
         self.progress.hide()
         self.progress.reset()
         self.status.clear()
         self.status.setToolTip("")
         if self.worker is not None:
-            self.worker.cancelled.set()
+            self.worker.cancel()
 
     def complete(self, paths):
-        if self.worker.cancelled.is_set():
-            return
         self.stop_progress()
         if paths:
             self.paths = paths

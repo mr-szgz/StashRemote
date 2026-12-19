@@ -2885,12 +2885,81 @@ def test_smart_progress(qtbot, task_window, monkeypatch, button):
     qtbot.waitUntil(lambda: "left" in dialog.status.text())
     assert 0 < dialog.progress.value() < dialog.progress.maximum() == 61
     assert "1 match" in dialog.status.text()
+    dialog.pause.click()
+    frozen = dialog.status.text()
+    assert dialog.submit.isEnabled() and dialog.pause.text() == "Resume"
+    qtbot.wait(150)
+    assert dialog.status.text() == frozen
+    dialog.pause.click()
+    assert not dialog.submit.isEnabled()
     qtbot.waitUntil(lambda: dialog.progress.maximum() == 0)
     assert "2 matches" in dialog.status.text()
     qtbot.waitUntil(lambda: "/media/next" in dialog.status.text())
     assert "1 match" in dialog.status.text()
     qtbot.waitUntil(lambda: window.tasks.drafts.topLevelItemCount() == 1)
     assert window.tasks.drafts.currentItem().task["paths"] == ["/media/new"]
+
+
+@pytest.mark.parametrize("button", ["Smart Scan Library", "Smart Clean"])
+def test_smart_partial_save(qtbot, task_window, monkeypatch, button):
+    window, _, _ = task_window
+    window.tasks.buttons[button].click()
+    dialog = window.findChild(SmartTaskDialog)
+    assert dialog.submit.text() == "Save" and not dialog.pause.isEnabled()
+    requests = []
+    monkeypatch.setattr(dialog.client, "send", lambda *args: requests.append(args))
+    dialog.submit.click()
+    dialog.pause.click()
+    requests.pop()[-1](
+        {"configuration": {"general": {"stashes": [{"path": "/media"}]}}}
+    )
+    assert not requests
+    dialog.pause.click()
+
+    def tree(roots, cancelled, checking):
+        for index in range(100):
+            path = folder_path(f"/media/{index:02}")
+            checking(path)
+            if cancelled.wait(0.02):
+                return
+            yield path, Mock(in_range=Mock(return_value=True))
+
+    monkeypatch.setattr(dialog.dates, "tree", tree)
+    requests.pop()[-1]({"findFolders": {"folders": []}})
+    qtbot.waitUntil(lambda: dialog.worker.progress[2] >= 3)
+    dialog.pause.click()
+    worker = dialog.worker
+    snapshot = worker.progress
+    count = snapshot[2]
+    assert 3 <= count < 100
+    qtbot.wait(150)
+    assert worker.progress == snapshot
+    assert f"{count} matches" in dialog.status.text()
+    dialog.submit.click()
+    assert worker.cancelled.is_set()
+    assert not requests
+    assert window.tasks.drafts.currentItem().task["paths"] == [
+        f"/media/{i:02}" for i in range(count)
+    ]
+
+
+def test_smart_empty_pause(qtbot, task_window, monkeypatch):
+    window, _, _ = task_window
+    window.tasks.buttons["Smart Clean"].click()
+    dialog = window.findChild(SmartTaskDialog)
+    requests = []
+    monkeypatch.setattr(dialog.client, "send", lambda *args: requests.append(args))
+    dialog.submit.click()
+    dialog.pause.click()
+    dialog.submit.click()
+    assert dialog.status.text() == "No matching folders"
+    assert dialog.submit.isEnabled() and not dialog.pause.isEnabled()
+    dialog.submit.click()
+    requests[0][-1]({"configuration": {"general": {"stashes": []}}})
+    assert len(requests) == 2
+    dialog.pause.click()
+    dialog.reject()
+    assert not window.tasks.drafts.topLevelItemCount()
 
 
 def test_smart_cancel(qtbot, task_window):
