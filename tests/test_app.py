@@ -164,9 +164,15 @@ def server(request, directories, server_logs):
                 }
                 if body["variables"]["q"] == "":
                     start = (body["variables"]["page"] - 1) * 40
+                    order = range(121)
+                    if (
+                        body["variables"]["sort"] == "name"
+                        and body["variables"]["direction"] == "DESC"
+                    ):
+                        order = order[::-1]
                     matches = [
                         dict(performer, id=str(i), name=f"Person {i}", image_path=None)
-                        for i in range(start, min(start + 40, 121))
+                        for i in order[start : start + 40]
                     ]
                     data = {"findPerformers": {"count": 121, "performers": matches}}
                 elif body["variables"]["q"] in created_performers:
@@ -962,9 +968,11 @@ def test_performer_pages(qtbot, settings, server):
     page.sort.setCurrentText("Name")
     page.direction.setCurrentText("Ascending")
     qtbot.waitUntil(lambda: page.grid.count() == 40)
+    qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
     page.grid.scrollToBottom()
     assert page.more.isEnabled()
-    assert searches()[-1] == {"q": "", "sort": "name", "direction": "ASC", "page": 1}
+    assert page.grid.item(0).text() == "Person 0"
+    assert {"q": "", "sort": "name", "direction": "ASC", "page": 1} in searches()
 
 
 def test_new_performer(qtbot, task_window):
