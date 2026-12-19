@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-19
+
+### Added
+
+- Made every column in **Stash Logs**, **Task Logs**, and **History** resizable and draggable. Each tab remembers its column widths and order across restarts.
+
 ## [0.25.0] - 2026-12-19
 
 ### Added
