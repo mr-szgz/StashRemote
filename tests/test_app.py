@@ -4,6 +4,7 @@ import subprocess
 import sys
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import version
 from pathlib import Path
 from threading import Thread
 from unittest.mock import Mock
@@ -14,7 +15,9 @@ from PySide6.QtCore import QDate, QEvent, QPoint, QSettings, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtWidgets import (
     QApplication,
+    QDialogButtonBox,
     QFileDialog,
+    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -24,9 +27,9 @@ from PySide6.QtWidgets import (
 )
 
 from stashremote import api, date_store, dates, profiles, windows_files
-from stashremote.app import Window, timestamp
+from stashremote.app import AboutDialog, Window, timestamp
 from stashremote.dates import ModificationDates
-from stashremote.history import log_paths
+from stashremote.history import TASK_LOG_LIMIT, HistoryStore, log_paths
 from stashremote.instance import Instance
 from stashremote.paths import PathMappingDialog, folder_path, folder_summary
 from stashremote.tasks import (
@@ -486,6 +489,38 @@ def test_close_before_tray_minimize(qtbot, settings, monkeypatch):
     assert settings.contains("layout/geometry")
 
 
+def test_about(qtbot, settings):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    help_menu = window.menuBar().actions()[-1].menu()
+    assert help_menu.title() == "&Help"
+    about = help_menu.actions()[-1]
+    assert about.text() == "&About"
+    about.trigger()
+    dialog = window.findChild(AboutDialog)
+    assert dialog.isVisible()
+    labels = dialog.findChildren(QLabel)
+    assert any(
+        f"StashRemote {version('stashremote')}" in label.text() for label in labels
+    )
+    assert any(
+        "https://github.com/mr-szgz/StashRemote" in label.text() for label in labels
+    )
+    credits = dialog.findChild(QTreeWidget)
+    assert credits.topLevelItemCount() == 4
+    for index, name in enumerate(("PySide6", "qt-themes", "platformdirs", "keyring")):
+        item = credits.topLevelItem(index)
+        assert item.text(0) == name
+        assert item.text(1) == version(name)
+        assert item.text(2) and item.text(3)
+        link = credits.itemWidget(item, 4)
+        assert link.openExternalLinks() and "https://github.com/" in link.text()
+    dialog.findChild(QDialogButtonBox).button(
+        QDialogButtonBox.StandardButton.Close
+    ).click()
+    assert not dialog.isVisible()
+
+
 def test_application_settings(qtbot, settings, monkeypatch):
     monkeypatch.setattr(QSystemTrayIcon, "show", Mock())
     window = Window(settings)
@@ -567,7 +602,7 @@ def test_task_notifications(qtbot, settings, server, monkeypatch):
     message.assert_called_with("Task started", "Scan library")
     assert beep.call_count == 3
     page.notifications["started"].click()
-    assert not window.poll.isActive()
+    assert window.poll.isActive()
 
 
 def test_tools_tabs(qtbot, settings, server):
@@ -757,7 +792,7 @@ def test_task_details(qtbot, settings, server):
         "Added",
         "Started",
         "Ended",
-        "Subtask",
+        "Recent Log",
         "Error",
     ]
     assert properties.topLevelItem(8).text(1) == "Scan failed"
@@ -768,9 +803,9 @@ def test_task_details(qtbot, settings, server):
         (properties.topLevelItem(i).text(0), properties.topLevelItem(i).text(1))
         for i in range(7, 11)
     ] == [
-        ("Subtasks", "2"),
-        ("Subtask 1", "Index files"),
-        ("Subtask 2", "Generate covers, previews"),
+        ("Recent Logs", "2"),
+        ("Recent Log 1", "Index files"),
+        ("Recent Log 2", "Generate covers, previews"),
         ("Error", "Scan failed"),
     ]
     assert properties.topLevelItem(9).toolTip(1) == "Generate covers, previews"
@@ -1220,23 +1255,23 @@ def test_activity_dock(qtbot, settings, server, server_logs):
     window.show()
     dock = window.activity
     assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.BottomDockWidgetArea
-    assert dock.widget().isAncestorOf(window.logs)
+    assert dock.widget().isAncestorOf(window.stash_output.logs)
     qtbot.waitUntil(window.poll.isActive)
     qtbot.waitUntil(window.log_poll.isActive)
-    assert window.queue.isVisible() and window.logs.isVisible()
-    assert window.logs.topLevelItem(0).text(2) == "Scan started"
-    window.clear_output.click()
-    window.refresh_output.click()
+    assert window.queue.isVisible() and window.stash_output.logs.isVisible()
+    assert window.stash_output.logs.topLevelItem(0).text(2) == "Scan started"
+    window.stash_output.clear_output.click()
+    window.stash_output.refresh_output.click()
     qtbot.waitUntil(window.log_poll.isActive)
     assert [r[2] for r in requests].count(api.LOGS) == 2
-    assert window.logs.topLevelItem(0).text(2) == "Scan started"
+    assert window.stash_output.logs.topLevelItem(0).text(2) == "Scan started"
     dock.close()
     assert window.log_poll.isActive()
     server_logs.insert(0, server_logs[0] | {"message": "Reading /media/a.jpg"})
     window.log_poll.setInterval(50)
     qtbot.waitUntil(lambda: folder_path("/media/a.jpg") in window.history.rows)
     dock.toggleViewAction().trigger()
-    assert window.logs.topLevelItem(0).text(2) == "Reading /media/a.jpg"
+    assert window.stash_output.logs.topLevelItem(0).text(2) == "Reading /media/a.jpg"
 
 
 @pytest.mark.parametrize(
@@ -1460,11 +1495,15 @@ def test_activity_history(qtbot, settings, server, monkeypatch, tmp_path, direct
     qtbot.waitUntil(window.log_poll.isActive)
     window.log_poll.stop()
     tabs = window.activity_tabs
-    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Logs", "History"]
+    assert [tabs.tabText(i) for i in range(tabs.count())] == [
+        "Stash Logs",
+        "Task Logs",
+        "History",
+    ]
     history = window.history
     tabs.setCurrentWidget(history)
     table = history.table
-    assert table.isVisible() and not window.logs.isVisible()
+    assert table.isVisible() and not window.stash_output.logs.isVisible()
     later = "2026-12-17T10:23:01Z"
 
     def entry(message, time=TIME):
@@ -1492,7 +1531,7 @@ def test_activity_history(qtbot, settings, server, monkeypatch, tmp_path, direct
     window.show_logs([clip])
     assert table.topLevelItemCount() == 4
     assert video.text(3) == folder.text(3) == timestamp(later)
-    window.clear_output.click()
+    window.stash_output.clear_output.click()
     assert table.topLevelItemCount() == 4
     history.filter.setCurrentIndex(0)
     monkeypatch.setattr(history.menu, "popup", Mock())
@@ -1627,7 +1666,7 @@ def test_persistent_history(qtbot, settings, server, tmp_path):
     first.show_logs([photo | {"time": later}, photo])
     first.instances_action.trigger()
     first.instances_page.clear_cache.click()
-    first.clear_output.click()
+    first.stash_output.clear_output.click()
     assert len(first.history.rows) == 3
     first.close()
     settings.setValue("instances/first/pathMappings", {"/media": str(new)})
@@ -1653,7 +1692,7 @@ def test_persistent_history(qtbot, settings, server, tmp_path):
     remaining = {folder_path("/media"), folder_path("/media/b.mp4")}
     assert set(history.rows) == remaining
     assert not history.clear_button.isEnabled()
-    assert second.logs.topLevelItemCount() == 2
+    assert second.stash_output.logs.topLevelItemCount() == 2
     second.instances.setCurrentIndex(second.instances.findData("other"))
     wait_for_instance(second)
     assert len(history.rows) == 2
@@ -1673,9 +1712,102 @@ def test_persistent_history(qtbot, settings, server, tmp_path):
     assert not cutoffs and not list(rows)
 
 
+def test_task_log_storage(settings):
+    store = HistoryStore(settings)
+    store.load("local", "http://first")
+    snapshot = {("1", TIME): ["Scan"]}
+    store.save_tasks(
+        snapshot,
+        [(TIME, "1", "Scan", str(i)) for i in range(TASK_LOG_LIMIT + 1)],
+    )
+    rows = list(store.task_logs())
+    assert len(rows) == TASK_LOG_LIMIT
+    assert rows[0][-1] == str(TASK_LOG_LIMIT)
+    assert rows[-1][-1] == "1"
+    store.load("local", "http://second")
+    assert not list(store.task_logs()) and not store.task_snapshot()
+    store.load("other", "http://first")
+    assert not list(store.task_logs()) and not store.task_snapshot()
+    store.remove("local")
+    store.load("local", "http://first")
+    assert not list(store.task_logs()) and not store.task_snapshot()
+
+
+def test_task_poll_survives_tab_change(qtbot, settings, server, monkeypatch):
+    profiles.save_instance(settings, "local", server[0], "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.log_poll.isActive)
+    send = Mock()
+    monkeypatch.setattr(window.client, "send", send)
+    window.refresh_queue()
+    receive = send.call_args.args[-1]
+    window.tabs.setCurrentWidget(window.tasks)
+    receive({"jobQueue": [job("8", "RUNNING") | {"subTasks": ["Short update"]}]})
+    assert window.task_output.logs.topLevelItem(0).text(3) == "Short update"
+    assert window.poll.isActive()
+
+
+def test_task_logs(qtbot, settings, server, monkeypatch):
+    url, _ = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.log_poll.isActive)
+    assert window.queue.headerItem().text(4) == "Recent Log"
+    panel = window.task_output
+    logs = panel.logs
+    assert logs.topLevelItemCount() == 2
+    window.tabs.setCurrentWidget(window.tasks)
+    window.activity_tabs.setCurrentWidget(panel)
+    assert window.poll.isActive()
+    jobs = [job("8", "RUNNING"), job("9", "READY")]
+    message = "Reading /media/quiet.mp4"
+    jobs[0]["subTasks"].append(message)
+
+    def respond(url, key, query, variables, receive):
+        assert query == api.QUEUE
+        receive({"jobQueue": jobs})
+
+    monkeypatch.setattr(window.client, "send", respond)
+    window.poll.timeout.emit()
+    window.poll.timeout.emit()
+    assert logs.topLevelItemCount() == 3
+    item = logs.topLevelItem(0)
+    assert [item.text(i) for i in range(1, 4)] == ["8", "Scan library", message]
+    assert folder_path("/media/quiet.mp4") in window.history.rows
+    clipboard = Mock()
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
+    panel.copy_output.click()
+    assert clipboard.setText.call_args.args[0].splitlines()[0] == (
+        f"{item.text(0)}\t8\tScan library\t{message}"
+    )
+    panel.clear_output.click()
+    assert window.stash_output.logs.topLevelItem(0).text(2) == "Scan started"
+    jobs[0]["subTasks"] = None
+    window.poll.timeout.emit()
+    assert logs.topLevelItemCount() == 0
+    jobs[0]["subTasks"] = ["Index files"]
+    window.poll.timeout.emit()
+    assert logs.topLevelItemCount() == 1
+    panel.refresh_output.click()
+    assert logs.topLevelItemCount() == 4
+    window.poll.stop()
+    window.close()
+    reopened = Window(settings)
+    qtbot.addWidget(reopened)
+    reopened.tabs.setCurrentWidget(reopened.queue_page)
+    qtbot.waitUntil(reopened.poll.isActive)
+    assert reopened.task_output.logs.topLevelItemCount() == 4
+    assert reopened.task_output.logs.topLevelItem(1).text(3) == message
+    assert folder_path("/media/quiet.mp4") in reopened.history.rows
+
+
 def test_activity_actions(qtbot, settings, monkeypatch):
     window = Window(settings)
-    assert not window.refresh_output.isEnabled()
+    assert not window.stash_output.refresh_output.isEnabled()
     qtbot.addWidget(window)
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.show()
@@ -1683,25 +1815,25 @@ def test_activity_actions(qtbot, settings, monkeypatch):
         {"time": TIME, "level": "Info", "message": f"Line {i}"} for i in range(50)
     ]
     window.show_logs(entries)
-    scroll = window.logs.verticalScrollBar()
+    scroll = window.stash_output.logs.verticalScrollBar()
     qtbot.waitUntil(lambda: scroll.maximum() > 0)
-    window.logs.scrollToBottom()
+    window.stash_output.logs.scrollToBottom()
     assert scroll.value() > scroll.minimum()
-    window.scroll_to_top.click()
+    window.stash_output.scroll_to_top.click()
     assert scroll.value() == scroll.minimum()
 
     clipboard = Mock()
     monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
-    window.copy_output.click()
-    time = window.logs.topLevelItem(0).text(0)
+    window.stash_output.copy_output.click()
+    time = window.stash_output.logs.topLevelItem(0).text(0)
     clipboard.setText.assert_called_once_with(
         "\n".join(f"{time}\tInfo\tLine {i}" for i in range(50))
     )
-    window.clear_output.click()
-    assert window.logs.topLevelItemCount() == 0
+    window.stash_output.clear_output.click()
+    assert window.stash_output.logs.topLevelItemCount() == 0
     window.show_logs([*entries, entries[-1]])
-    assert window.logs.topLevelItemCount() == 1
-    assert window.logs.topLevelItem(0).text(2) == "Line 49"
+    assert window.stash_output.logs.topLevelItemCount() == 1
+    assert window.stash_output.logs.topLevelItem(0).text(2) == "Line 49"
 
 
 def test_queue_selection(qtbot, settings, server, monkeypatch):

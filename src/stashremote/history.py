@@ -1,3 +1,4 @@
+import json
 import re
 import sqlite3
 import subprocess
@@ -22,6 +23,7 @@ from .paths import folder_path, mapped_path, normalized_mappings
 from .performers import performer_label
 from .profiles import SessionSettings, recent_performers
 
+TASK_LOG_LIMIT = 1000
 IMAGES = [
     "jpg",
     "jpeg",
@@ -140,6 +142,14 @@ class HistoryStore:
             path.parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(path)
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS task_logs (
+                instance TEXT, server BLOB, time TEXT, job TEXT, task TEXT, message TEXT
+            );
+            CREATE INDEX IF NOT EXISTS task_scope ON task_logs(instance, server);
+            CREATE TABLE IF NOT EXISTS task_state (
+                instance TEXT, server BLOB, snapshot TEXT,
+                PRIMARY KEY (instance, server)
+            );
             CREATE TABLE IF NOT EXISTS history (
                 instance TEXT, server BLOB, path TEXT, kind TEXT, seen TEXT,
                 PRIMARY KEY (instance, server, path)
@@ -173,6 +183,43 @@ class HistoryStore:
             self.scope,
         )
         return {key: datetime.fromisoformat(t) for key, t in cutoffs}, rows
+
+    def task_snapshot(self):
+        rows = self.db.execute(
+            "SELECT snapshot FROM task_state WHERE instance=? AND server=?", self.scope
+        )
+        return {
+            (job, added): messages
+            for (snapshot,) in rows
+            for job, added, messages in json.loads(snapshot)
+        }
+
+    def task_logs(self):
+        return self.db.execute(
+            """SELECT time, job, task, message FROM task_logs
+               WHERE instance=? AND server=? ORDER BY rowid DESC""",
+            self.scope,
+        )
+
+    def save_tasks(self, snapshot, entries):
+        self.db.execute(
+            "INSERT OR REPLACE INTO task_state VALUES (?, ?, ?)",
+            (
+                *self.scope,
+                json.dumps([(*key, value) for key, value in snapshot.items()]),
+            ),
+        )
+        self.db.executemany(
+            "INSERT INTO task_logs VALUES (?, ?, ?, ?, ?, ?)",
+            ((*self.scope, *entry) for entry in entries),
+        )
+        self.db.execute(
+            """DELETE FROM task_logs WHERE rowid IN (
+               SELECT rowid FROM task_logs WHERE instance=? AND server=?
+               ORDER BY rowid DESC LIMIT -1 OFFSET ?)""",
+            (*self.scope, TASK_LOG_LIMIT),
+        )
+        self.db.commit()
 
     def save(self, rows):
         self.db.executemany(
@@ -215,6 +262,8 @@ class HistoryStore:
         self.db.commit()
 
     def remove(self, uid):
+        self.db.execute("DELETE FROM task_logs WHERE instance=?", (uid,))
+        self.db.execute("DELETE FROM task_state WHERE instance=?", (uid,))
         self.db.execute("DELETE FROM history WHERE instance=?", (uid,))
         self.db.execute("DELETE FROM cleared WHERE instance=?", (uid,))
         self.db.execute("DELETE FROM cleared_types WHERE instance=?", (uid,))

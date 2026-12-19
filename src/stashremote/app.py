@@ -2,7 +2,7 @@ import sys
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
-from importlib.metadata import distribution
+from importlib.metadata import distribution, version
 from pathlib import Path
 
 import keyring
@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 from . import api, windows_files
 from .date_store import DateStore
 from .dates import ModificationDates
-from .history import History
+from .history import TASK_LOG_LIMIT, History
 from .instance import Instance
 from .management import ApplicationSettings, InstanceSettings, Plugins
 from .paths import (
@@ -69,6 +69,41 @@ def table(labels):
     view.setHeaderLabels(labels)
     view.header().setStretchLastSection(False)
     return view
+
+
+class LogPanel(QWidget):
+    def __init__(self, labels, reload, clear):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        actions.addStretch()
+        self.logs = table(labels)
+        self.logs.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.logs.header().setSectionResizeMode(
+            len(labels) - 1, QHeaderView.ResizeMode.Stretch
+        )
+        layout.addWidget(self.logs)
+        self.refresh_output = QPushButton("Refresh")
+        self.refresh_output.clicked.connect(reload)
+        actions.addWidget(self.refresh_output)
+        self.copy_output = QPushButton("Copy Output")
+        self.copy_output.clicked.connect(self.copy_logs)
+        actions.addWidget(self.copy_output)
+        self.clear_output = QPushButton("Clear Output")
+        self.clear_output.clicked.connect(clear)
+        actions.addWidget(self.clear_output)
+        self.scroll_to_top = QPushButton("Scroll to Top")
+        self.scroll_to_top.clicked.connect(self.logs.scrollToTop)
+        actions.addWidget(self.scroll_to_top)
+
+    def copy_logs(self):
+        rows = []
+        for index in range(self.logs.topLevelItemCount()):
+            item = self.logs.topLevelItem(index)
+            rows.append("\t".join(item.text(i) for i in range(self.logs.columnCount())))
+        QApplication.clipboard().setText("\n".join(rows))
 
 
 class QueueItem(QTreeWidgetItem):
@@ -335,7 +370,7 @@ class DetailsDock(QDockWidget):
             if job[field]:
                 rows.append((label, timestamp(job[field])))
         if job["subTasks"]:
-            rows.extend(list_rows("Subtask", "Subtasks", job["subTasks"]))
+            rows.extend(list_rows("Recent Log", "Recent Logs", job["subTasks"]))
         if job["error"]:
             rows.append(("Error", job["error"]))
         if task is not None:
@@ -354,6 +389,56 @@ class DetailsDock(QDockWidget):
         self.show_details(rows, item.text(2), (item.text(0), item.text(1), item.seen))
 
 
+def github_link(repository):
+    link = QLabel(f'<a href="https://github.com/{repository}">{repository}</a>')
+    link.setOpenExternalLinks(True)
+    link.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+    return link
+
+
+class AboutDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle(f"About {APP}")
+        layout = QVBoxLayout(self)
+        icon = QLabel()
+        icon.setPixmap(parent.windowIcon().pixmap(64, 64))
+        title = QLabel(f"<h2>{APP} {version('stashremote')}</h2>")
+        for widget in (icon, title, github_link("mr-szgz/StashRemote")):
+            layout.addWidget(widget, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        credits = table(["Dependency", "Version", "Author", "License", "GitHub"])
+        for name, author, repository in (
+            ("PySide6", "Qt for Python Team", "pyside/pyside-setup"),
+            ("qt-themes", "Beat Reichenbach", "beatreichenbach/qt-themes"),
+            ("platformdirs", "platformdirs developers", "tox-dev/platformdirs"),
+            ("keyring", "Kang Zhang", "jaraco/keyring"),
+        ):
+            package = distribution(name)
+            item = QTreeWidgetItem(
+                credits,
+                [name, package.version, author, package.metadata["License-Expression"]],
+            )
+            link = github_link(repository)
+            link.setContentsMargins(4, 2, 6, 2)
+            credits.setItemWidget(item, 4, link)
+        header = credits.header()
+        header.resizeSections(QHeaderView.ResizeMode.ResizeToContents)
+        frame = 2 * credits.frameWidth()
+        credits.setMinimumSize(
+            header.length() + frame,
+            header.sizeHint().height()
+            + credits.sizeHintForRow(0) * credits.topLevelItemCount()
+            + frame,
+        )
+        header.setStretchLastSection(True)
+        layout.addWidget(credits)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(self.minimumSizeHint())
+
+
 class Window(QMainWindow):
     def __init__(self, settings):
         super().__init__()
@@ -370,6 +455,7 @@ class Window(QMainWindow):
         self.resize(1320, 720)
         self.settings_serial = 0
         self.serial = 0
+        self.queue_serial = 0
         self.poll = QTimer(self, singleShot=True, interval=3000)
         self.poll.timeout.connect(self.refresh_queue)
         self.log_serial = 0
@@ -418,7 +504,9 @@ class Window(QMainWindow):
         self.first_task_type = self.task_type.count()
         self.task_type.currentIndexChanged.connect(self.filter_queue)
         layout.addWidget(self.task_type)
-        self.queue = table(["ID", "Task", "Status", "Progress", "Subtasks", "Duration"])
+        self.queue = table(
+            ["ID", "Task", "Status", "Progress", "Recent Log", "Duration"]
+        )
         header = self.queue.header()
         header.setSectionsMovable(True)
         header.setFirstSectionMovable(True)
@@ -464,8 +552,16 @@ class Window(QMainWindow):
         self.progress.hide()
         activity_layout.addWidget(self.progress)
         activity_layout.addWidget(self.activity_tabs)
-        panel = QWidget()
-        self.activity_tabs.addTab(panel, "Logs")
+        self.stash_output = LogPanel(
+            ["Time", "Level", "Message"], self.reload_logs, self.clear_logs
+        )
+        self.task_output = LogPanel(
+            ["Time", "ID", "Task", "Message"],
+            self.reload_task_logs,
+            lambda: self.task_output.logs.clear(),
+        )
+        self.activity_tabs.addTab(self.stash_output, "Stash Logs")
+        self.activity_tabs.addTab(self.task_output, "Task Logs")
         self.history = History(settings)
         self.history.quick_tag_requested.connect(self.open_quick_tag)
         self.activity_tabs.addTab(self.history, "History")
@@ -486,27 +582,6 @@ class Window(QMainWindow):
         self.history.table.itemClicked.connect(self.select_history_details)
         self.activity_tabs.currentChanged.connect(self.select_history_details)
         self.paths.mappings.changed.connect(self.refresh_mappings)
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
-        actions = QHBoxLayout()
-        layout.addLayout(actions)
-        actions.addStretch()
-        self.logs = table(["Time", "Level", "Message"])
-        self.logs.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.logs.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.logs)
-        self.refresh_output = QPushButton("Refresh")
-        self.refresh_output.clicked.connect(self.reload_logs)
-        actions.addWidget(self.refresh_output)
-        self.copy_output = QPushButton("Copy Output")
-        self.copy_output.clicked.connect(self.copy_logs)
-        actions.addWidget(self.copy_output)
-        self.clear_output = QPushButton("Clear Output")
-        self.clear_output.clicked.connect(self.clear_logs)
-        actions.addWidget(self.clear_output)
-        self.scroll_to_top = QPushButton("Scroll to Top")
-        self.scroll_to_top.clicked.connect(self.logs.scrollToTop)
-        actions.addWidget(self.scroll_to_top)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.activity)
         self.resizeDocks([self.activity], [225], Qt.Orientation.Vertical)
         self.instance_settings = InstanceSettings(lambda: self.save_settings())
@@ -554,14 +629,14 @@ class Window(QMainWindow):
         self.quick_tag_action = self.tools.addAction(
             "Quick Tag Scenes", lambda: self.open_quick_tag()
         )
-        self.menuBar().addMenu("&Help").addAction(
-            "Check for &updates…", self.show_updates
-        )
+        help_menu = self.menuBar().addMenu("&Help")
+        help_menu.addAction("Check for &updates…", self.show_updates)
+        help_menu.addAction("&About", self.show_about)
         self.layout_widgets = {
             "docks": self,
             "queue": self.queue.header(),
             "plugins": self.plugins.listing.header(),
-            "activity": self.logs.header(),
+            "activity": self.stash_output.logs.header(),
             "taskDetails": self.details.properties.header(),
         }
         if settings.contains("layout/geometry"):
@@ -769,6 +844,11 @@ class Window(QMainWindow):
         layout.addWidget(buttons)
         dialog.open()
 
+    def show_about(self):
+        dialog = AboutDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
+
     def show_updates(self):
         dialog = UpdateDialog(self)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -813,6 +893,7 @@ class Window(QMainWindow):
     def switch(self):
         self.job_states = None
         self.serial += 1
+        self.queue_serial += 1
         self.poll.stop()
         self.paths.reset()
         self.performers.reset()
@@ -823,7 +904,8 @@ class Window(QMainWindow):
         self.show_queue([])
         self.log_entries = Counter()
         self.cleared_logs = Counter()
-        self.logs.clear()
+        self.stash_output.logs.clear()
+        self.task_output.logs.clear()
         self.history.reset()
         self.instance_settings.revert()
         self.plugins.listing.clear()
@@ -833,7 +915,8 @@ class Window(QMainWindow):
         self.plugins.enabled_filter.setCurrentIndex(-1)
         active = self.instances.currentIndex() >= 0
         self.launch_button.setEnabled(active)
-        self.refresh_output.setEnabled(active)
+        self.stash_output.refresh_output.setEnabled(active)
+        self.task_output.refresh_output.setEnabled(active)
         self.settings_button.setEnabled(active)
         for action in self.tools.actions():
             if action != self.instances_action:
@@ -849,9 +932,11 @@ class Window(QMainWindow):
             self.key = credentials(self.settings, uid)
             self.paths.mappings.load(uid)
             self.history.load(uid, self.instances.currentText())
+            self.task_snapshot = self.history.store.task_snapshot()
+            self.load_task_logs()
             self.tasks.load(uid)
             self.tasks.templates.load(uid)
-            self.refresh()
+            self.refresh(force_queue=True)
         else:
             self.settings.remove("current")
         self.instances_page.reset()
@@ -977,13 +1062,62 @@ class Window(QMainWindow):
             if prefs.sounds[event].isChecked():
                 QApplication.beep()
 
+    def task_log_item(self, time, job, task, message):
+        item = QTreeWidgetItem([timestamp(time), job, task, message])
+        item.setToolTip(3, message)
+        return item
+
+    def load_task_logs(self):
+        logs = self.task_output.logs
+        logs.clear()
+        for row in self.history.store.task_logs():
+            logs.addTopLevelItem(self.task_log_item(*row))
+
+    def reload_task_logs(self):
+        self.load_task_logs()
+        self.refresh_queue()
+
+    def observe_tasks(self, jobs):
+        snapshot = {
+            (job["id"], job["addTime"]): job["subTasks"].copy()
+            for job in jobs
+            if job["subTasks"]
+        }
+        if snapshot == self.task_snapshot:
+            return
+        time = datetime.now(UTC).isoformat()
+        entries = []
+        for job in jobs:
+            key = job["id"], job["addTime"]
+            added = Counter(snapshot.get(key)) - Counter(self.task_snapshot.get(key))
+            for message in added.elements():
+                if message.strip():
+                    entries.append((time, job["id"], job["description"], message))
+                    self.history.observe(time, message)
+        self.task_snapshot = snapshot
+        self.history.store.save_tasks(snapshot, entries)
+        self.history.flush()
+        logs = self.task_output.logs
+        scroll = logs.verticalScrollBar()
+        position = scroll.value()
+        for entry in entries:
+            logs.insertTopLevelItem(0, self.task_log_item(*entry))
+            if logs.topLevelItemCount() > TASK_LOG_LIMIT:
+                logs.takeTopLevelItem(TASK_LOG_LIMIT)
+        scroll.setValue(position)
+        if self.history_selected:
+            self.update_details()
+
     def refresh_queue(self):
-        serial = self.serial
+        self.poll.stop()
+        self.queue_serial += 1
+        request = self.queue_serial
 
         def receive(data):
-            if serial != self.serial:
+            if request != self.queue_serial:
                 return
             jobs = data["jobQueue"]
+            self.observe_tasks(jobs)
             if self.app_settings.notifications_enabled():
                 self.notify_tasks(jobs)
             if self.tabs.currentWidget() == self.queue_page:
@@ -993,14 +1127,17 @@ class Window(QMainWindow):
 
         self.client.send(self.instances.currentText(), self.key, api.QUEUE, {}, receive)
 
-    def refresh(self):
-        self.poll.stop()
+    def refresh(self, *, force_queue=False):
         self.serial += 1
         serial = self.serial
         page = self.tabs.currentWidget()
         if self.instances.currentIndex() < 0:
             return
-        if page == self.queue_page or self.app_settings.notifications_enabled():
+        if (
+            force_queue
+            or page == self.queue_page
+            or self.app_settings.notifications_enabled()
+        ):
             self.refresh_queue()
         if page == self.performers and self.performers.query is None:
             self.performers.refresh()
@@ -1199,21 +1336,14 @@ class Window(QMainWindow):
                 item.setSelected(self.is_done(item))
         self.selection()
 
-    def copy_logs(self):
-        rows = []
-        for index in range(self.logs.topLevelItemCount()):
-            item = self.logs.topLevelItem(index)
-            rows.append("\t".join(item.text(i) for i in range(self.logs.columnCount())))
-        QApplication.clipboard().setText("\n".join(rows))
-
     def clear_logs(self):
         self.cleared_logs = self.log_entries.copy()
-        self.logs.clear()
+        self.stash_output.logs.clear()
 
     def show_logs(self, entries):
-        scroll = self.logs.verticalScrollBar()
+        scroll = self.stash_output.logs.verticalScrollBar()
         position = scroll.value()
-        self.logs.clear()
+        self.stash_output.logs.clear()
         previous = self.log_entries
         self.log_entries = Counter()
         for entry in entries:
@@ -1223,7 +1353,9 @@ class Window(QMainWindow):
                 self.history.observe(time, message)
             if self.log_entries[key] <= self.cleared_logs[key]:
                 continue
-            item = QTreeWidgetItem(self.logs, [timestamp(time), level, message])
+            item = QTreeWidgetItem(
+                self.stash_output.logs, [timestamp(time), level, message]
+            )
             item.setToolTip(2, message)
         self.history.flush()
         scroll.setValue(position)
@@ -1271,12 +1403,14 @@ class Window(QMainWindow):
 
     def mutate(self, query, variables, *, draft_path=None, on_saved=None):
         self.poll.stop()
+        self.queue_serial += 1
         self.serial += 1
         self.instance_dock.setEnabled(False)
         self.centralWidget().setEnabled(False)
         self.menuBar().setEnabled(False)
 
         def complete(data):
+            self.poll.start()
             self.instance_dock.setEnabled(True)
             self.centralWidget().setEnabled(True)
             self.menuBar().setEnabled(True)
