@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import api
+from .profiles import recent_performers, save_recent_performers
 from .properties import list_summary
 
 PERFORMER_SORTS = {
@@ -219,7 +220,18 @@ class Performers(QWidget):
             )
 
 
+class PerformerPicker(QLineEdit):
+    clicked = Signal()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+
+
 class QuickTagScenes(QWidget):
+    recents_changed = Signal()
+
     def __init__(self, host):
         super().__init__()
         self.host = host
@@ -227,7 +239,8 @@ class QuickTagScenes(QWidget):
         self.lookup_serial = 0
         self.performer = None
         layout = QVBoxLayout(self)
-        self.picker = QLineEdit()
+        self.picker = PerformerPicker()
+        self.picker.clicked.connect(self.show_recent)
         self.picker.setPlaceholderText("Search performers")
         self.picker.setClearButtonEnabled(True)
         layout.addWidget(self.picker)
@@ -275,16 +288,52 @@ class QuickTagScenes(QWidget):
 
     def reset(self):
         self.picker.clear()
-        self.edit_performer("")
+        self.clear_performer()
+        self.live_matches = ()
+        self.matches = []
+        self.names.setStringList([])
 
-    def edit_performer(self, text):
+    def clear_performer(self):
         self.lookup_serial += 1
         self.delay.stop()
-        self.names.setStringList([])
         self.performer = None
         self.query_panel.setEnabled(False)
         self.search.clear()
         self.clear_results()
+
+    def show_recent(self):
+        if self.performer is not None:
+            self.picker.selectAll()
+        elif self.picker.text().strip():
+            self.show_matches(
+                self.recent_matches(self.picker.text()), self.live_matches
+            )
+            return
+        self.show_matches(self.recent_matches(""))
+
+    def recent_matches(self, text):
+        query = text.strip().casefold()
+        return [
+            p
+            for p in recent_performers(
+                self.host.settings, self.host.instances.currentData()
+            )
+            if query in performer_label(p).casefold()
+            or any(query in alias.casefold() for alias in p["alias_list"])
+        ]
+
+    def show_matches(self, recent, live=()):
+        self.live_matches = live
+        matches = {p["id"]: p for p in recent}
+        matches.update((p["id"], p) for p in live)
+        self.matches = list(matches.values())
+        self.names.setStringList([performer_label(p) for p in self.matches])
+        if self.picker.hasFocus():
+            self.completer.complete()
+
+    def edit_performer(self, text):
+        self.clear_performer()
+        self.show_matches(self.recent_matches(text))
         if text.strip():
             self.delay.start()
 
@@ -294,10 +343,10 @@ class QuickTagScenes(QWidget):
         def receive(data):
             if serial != self.lookup_serial:
                 return
-            self.matches = data["findPerformers"]["performers"]
-            self.names.setStringList([performer_label(p) for p in self.matches])
-            if self.picker.hasFocus():
-                self.completer.complete()
+            self.show_matches(
+                self.recent_matches(self.picker.text()),
+                data["findPerformers"]["performers"],
+            )
 
         self.host.client.send(
             self.host.instances.currentText(),
@@ -314,6 +363,15 @@ class QuickTagScenes(QWidget):
         self.lookup_serial += 1
         self.delay.stop()
         self.performer = performer
+        uid = self.host.instances.currentData()
+        recent = recent_performers(self.host.settings, uid)
+        entry = {
+            k: performer[k] for k in ("id", "name", "disambiguation", "alias_list")
+        }
+        ordered = [entry] + [p for p in recent if p["id"] != performer["id"]]
+        limit = self.host.app_settings.recent_limit.value()
+        save_recent_performers(self.host.settings, uid, ordered[:limit])
+        self.recents_changed.emit()
         self.picker.setText(performer_label(performer))
         self.query_panel.setEnabled(True)
         names = [performer["name"], *performer["alias_list"]]
@@ -402,6 +460,7 @@ class QuickTagScenes(QWidget):
             self,
             self.close_button,
             self.host.performers.menu,
+            self.host.history.quick_tag_menu,
             self.host.instances,
             self.host.menuBar(),
             self.host.instances_page,

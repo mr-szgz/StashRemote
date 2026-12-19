@@ -117,12 +117,19 @@ def server(request, directories):
     if hasattr(request, "param"):
         cast = {str(i): set() for i in range(request.param)}
 
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 64
+
     class Handler(BaseHTTPRequestHandler):
+        wbufsize = -1
+
         def do_GET(self):
             requests.append((self.path, self.headers.get("ApiKey"), "GET", {}))
+            image = b"P6\n1 1\n255\n\xff\x80\x00"
             self.send_response(200)
+            self.send_header("Content-Length", str(len(image)))
             self.end_headers()
-            self.wfile.write(b"P6\n1 1\n255\n\xff\x80\x00")
+            self.wfile.write(image)
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -314,12 +321,14 @@ def server(request, directories):
                 data = dict.fromkeys(body["variables"], True)
             else:
                 data = {"metadataScan": "10"}
+            payload = json.dumps({"data": data}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(json.dumps({"data": data}).encode())
+            self.wfile.write(payload)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+    with Server(("127.0.0.1", 0), Handler) as http:
         thread = Thread(target=http.serve_forever)
         thread.start()
         yield f"http://127.0.0.1:{http.server_port}", requests
@@ -796,6 +805,133 @@ def test_performer_pages(qtbot, settings, server):
     page.grid.scrollToBottom()
     assert page.more.isEnabled()
     assert searches()[-1] == {"q": "", "sort": "name", "direction": "ASC", "page": 1}
+
+
+def test_recent_performers_follow_server(settings):
+    profiles.save_instance(settings, "local", "http://first", "")
+    profiles.save_recent_performers(settings, "local", [{"id": "7"}])
+    profiles.save_instance(settings, "local", "http://first", "")
+    assert profiles.recent_performers(settings, "local") == [{"id": "7"}]
+    profiles.save_instance(settings, "local", "http://second", "")
+    assert profiles.recent_performers(settings, "local") == []
+
+
+def test_history_quick_tag(qtbot, settings, server, monkeypatch):
+    profiles.save_instance(settings, "local", server[0], "")
+    sam = {"id": "8", "name": "Sam", "alias_list": [], "disambiguation": None}
+    alex = {
+        "id": "7",
+        "name": "Alex",
+        "alias_list": ["A Smith"],
+        "disambiguation": "UK",
+    }
+    profiles.save_recent_performers(settings, "local", [sam, alex])
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.log_poll.isActive)
+    history = window.history
+    window.activity_tabs.setCurrentWidget(history)
+    monkeypatch.setattr(history.menu, "popup", Mock())
+    menu = history.quick_tag_menu
+
+    def right_click(path):
+        history.observe(TIME, f"Scanning folder {path}")
+        item = history.rows[folder_path(path)]
+        history.table.scrollToItem(item)
+        history.context_menu(history.table.visualItemRect(item).center())
+
+    right_click("/media/Sam")
+    assert [a.text() for a in menu.actions()] == ["Sam"]
+    right_click("/media/Other")
+    assert not menu.menuAction().isVisible()
+    history.performer_filter.setCurrentIndex(1)
+    right_click("/media/SAM and a smith")
+    assert menu.menuAction().isVisible()
+    assert menu.title() == "Quick Tag"
+    assert [a.text() for a in menu.actions()] == ["Sam", "Alex (UK)"]
+    menu.actions()[1].trigger()
+    tag = window.quick_tag
+    assert window.tabs.currentWidget() == tag
+    assert tag.performer == alex
+    assert tag.search.text() == '"Alex" OR "A Smith"'
+    qtbot.waitUntil(tag.select_all.isEnabled)
+
+
+def test_recent_performers(qtbot, settings, server):
+    url, _ = server
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.show()
+    prefs = window.app_settings
+    assert prefs.recent_limit.value() == prefs.recent_limit.maximum() == 100
+    alex = {"id": "7", "name": "Alex", "alias_list": ["Smith"], "disambiguation": "UK"}
+    sam = {"id": "8", "name": "Sam", "alias_list": [], "disambiguation": None}
+    tag = window.quick_tag
+    for performer in (sam, alex, sam):
+        window.open_quick_tag(performer)
+        qtbot.waitUntil(tag.select_all.isEnabled)
+    qtbot.mouseClick(tag.picker, Qt.MouseButton.LeftButton)
+    popup = tag.completer.popup()
+    qtbot.waitUntil(popup.isVisible)
+    assert tag.names.stringList() == ["Sam", "Alex (UK)"]
+    qtbot.keyClicks(tag.picker, "sMi")
+    assert tag.names.stringList() == ["Alex (UK)"]
+    qtbot.waitUntil(lambda: "A Smith" in tag.matches[0]["alias_list"])
+    assert tag.names.stringList() == ["Alex (UK)"]
+    popup.setCurrentIndex(popup.model().index(0, 0))
+    qtbot.keyClick(popup, Qt.Key.Key_Return)
+    qtbot.waitUntil(tag.select_all.isEnabled)
+    assert tag.performer["id"] == "7"
+    history = window.history
+    combo = history.performer_filter
+    assert [combo.itemText(i) for i in range(3)] == [
+        "All Performers",
+        "Alex (UK)",
+        "Sam",
+    ]
+    history.observe(TIME, "Reading /media/ALEX/photo.jpg")
+    history.observe(TIME, "Reading /media/Sam.mp4")
+    combo.setCurrentIndex(1)
+    history.observe(TIME, "Reading /media/a smith clip.mp4")
+    history.observe(TIME, "Reading /media/other.jpg")
+
+    def visible():
+        return {item.text(1) for item in history.rows.values() if not item.isHidden()}
+
+    assert visible() == {
+        "/media/ALEX/photo.jpg",
+        "/media/ALEX",
+        "/media/a smith clip.mp4",
+    }
+    assert history.clear_button.isEnabled()
+    history.filter.setCurrentText("Videos")
+    assert visible() == {"/media/a smith clip.mp4"}
+    prefs.recent_limit.setValue(1)
+    assert combo.count() == 2 and combo.currentIndex() == 1
+    combo.setCurrentIndex(0)
+    assert visible() == {"/media/a smith clip.mp4", "/media/Sam.mp4"}
+    assert history.clear_button.isEnabled()
+    window.close()
+    reopened = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+    qtbot.addWidget(reopened)
+    reopened.show()
+    assert reopened.app_settings.recent_limit.value() == 1
+    qtbot.waitUntil(reopened.poll.isActive)
+    reopened.open_quick_tag()
+    tag = reopened.quick_tag
+    qtbot.waitUntil(tag.picker.hasFocus)
+    qtbot.mouseClick(tag.picker, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(tag.completer.popup().isVisible)
+    assert tag.names.stringList() == ["Alex (UK)"]
+    qtbot.keyClick(tag.completer.popup(), Qt.Key.Key_Escape)
+    reopened.app_settings.clear_recent.click()
+    qtbot.mouseClick(tag.picker, Qt.MouseButton.LeftButton)
+    assert tag.names.rowCount() == 0
+    assert not tag.completer.popup().isVisible()
+    assert reopened.history.performer_filter.count() == 1
 
 
 def test_quick_tag(qtbot, settings, server, monkeypatch):
@@ -1345,6 +1481,53 @@ def test_activity_history(qtbot, settings, server, monkeypatch, tmp_path, direct
     qtbot.waitUntil(lambda: "/media" in window.paths.folder_stats)
     qtbot.waitUntil(window.log_poll.isActive)
     qtbot.waitUntil(window.instance_settings.isEnabled)
+
+
+def test_clear_performer_history(qtbot, settings):
+    alex = {
+        "id": "7",
+        "name": "Alex",
+        "alias_list": ["A Smith"],
+        "disambiguation": None,
+    }
+    window = Window(settings)
+    qtbot.addWidget(window)
+    profiles.save_recent_performers(settings, "demo", [alex])
+    history = window.history
+    history.load("demo", "http://localhost")
+    history.observe(TIME, "Reading /media/Alex/photo.jpg")
+    history.observe(TIME, "Reading /media/A Smith.mp4")
+    history.observe(TIME, "Reading /media/Sam.mp4")
+    history.flush()
+    history.performer_filter.setCurrentIndex(1)
+    history.filter.setCurrentText("Videos")
+    history.observe(TIME, "Reading /media/Alex clip.mp4")
+    history.clear_button.click()
+    assert not history.clear_button.isEnabled()
+    assert set(history.rows) == {
+        folder_path("/media"),
+        folder_path("/media/Sam.mp4"),
+        folder_path("/media/Alex"),
+        folder_path("/media/Alex/photo.jpg"),
+    }
+    history.filter.setCurrentIndex(0)
+    history.clear_button.click()
+    assert not history.clear_button.isEnabled()
+    history.flush()
+    history.reset()
+    history.load("demo", "http://localhost")
+    history.performer_filter.setCurrentIndex(1)
+    for name in ("Alex/photo.jpg", "A Smith.mp4", "Alex clip.mp4", "Other.jpg"):
+        history.observe(TIME, f"Reading /media/{name}")
+    assert set(history.rows) == {
+        folder_path("/media"),
+        folder_path("/media/Sam.mp4"),
+        folder_path("/media/Other.jpg"),
+    }
+    assert not history.clear_button.isEnabled()
+    history.observe("2026-12-17T10:31:00Z", "Reading /media/A Smith.mp4")
+    assert history.clear_button.isEnabled()
+    assert folder_path("/media/A Smith.mp4") in history.rows
 
 
 def test_clear_folder_history(qtbot, settings):

@@ -1,3 +1,4 @@
+import json
 from uuid import uuid4
 
 import keyring
@@ -18,6 +19,27 @@ from PySide6.QtWidgets import (
 )
 
 APP = "StashRemote"
+MAX_RECENT_PERFORMERS = 100
+
+
+def recent_performers(settings, uid):
+    return json.loads(settings.value(f"instances/{uid}/recentPerformers", "[]"))
+
+
+def save_recent_performers(settings, uid, performers):
+    key = f"instances/{uid}/recentPerformers"
+    if performers:
+        settings.setValue(key, json.dumps(performers))
+    else:
+        settings.remove(key)
+
+
+def trim_recent_performers(settings, limit):
+    settings.beginGroup("instances")
+    instances = settings.childGroups()
+    settings.endGroup()
+    for uid in instances:
+        save_recent_performers(settings, uid, recent_performers(settings, uid)[:limit])
 
 
 class SessionSettings:
@@ -99,6 +121,8 @@ def save_instance(settings, uid, url, key):
     elif old:
         keyring.delete_password(APP, old)
         settings.remove(path + "/credential")
+    if settings.value(path + "/url") != url:
+        settings.remove(path + "/recentPerformers")
     settings.setValue(path + "/url", url)
     settings.setValue("current", uid)
 

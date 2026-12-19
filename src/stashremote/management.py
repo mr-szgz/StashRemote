@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import api
+from .profiles import MAX_RECENT_PERFORMERS, trim_recent_performers
 from .tasks import SCAN_OPTIONS
 
 
@@ -30,7 +31,6 @@ class ApplicationSettings(QWidget):
         layout = QVBoxLayout(self)
         group = QGroupBox("System Notifications")
         layout.addWidget(group, 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addStretch()
         rows = QVBoxLayout(group)
         self.notifications = {}
         self.sounds = {}
@@ -57,6 +57,27 @@ class ApplicationSettings(QWidget):
             sound.setVisible(check.isChecked())
             check.toggled.connect(sound.setVisible)
             check.toggled.connect(self.notifications_changed)
+
+        quick_tag = QGroupBox("Quick Tag Scenes")
+        layout.addWidget(quick_tag, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch()
+        form = QFormLayout(quick_tag)
+        self.recent_limit = QSpinBox()
+        self.recent_limit.setRange(0, MAX_RECENT_PERFORMERS)
+        self.recent_limit.setKeyboardTracking(False)
+        self.recent_limit.setValue(
+            settings.value("recentPerformerLimit", MAX_RECENT_PERFORMERS, type=int)
+        )
+        form.addRow("Recent performer limit", self.recent_limit)
+
+        def set_limit(limit):
+            settings.setValue("recentPerformerLimit", limit)
+            trim_recent_performers(settings, limit)
+
+        self.recent_limit.valueChanged.connect(set_limit)
+        self.clear_recent = QPushButton("Clear Recent Performers")
+        self.clear_recent.clicked.connect(lambda: trim_recent_performers(settings, 0))
+        form.addRow(self.clear_recent)
 
     def notifications_enabled(self):
         return any(box.isChecked() for box in self.notifications.values())

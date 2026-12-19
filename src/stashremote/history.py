@@ -3,9 +3,9 @@ import sqlite3
 import subprocess
 from datetime import UTC, datetime
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from .paths import folder_path, mapped_path, normalized_mappings
-from .profiles import SessionSettings
+from .performers import performer_label
+from .profiles import SessionSettings, recent_performers
 
 IMAGES = [
     "jpg",
@@ -106,7 +107,20 @@ def log_paths(message):
             yield "Folder", path
 
 
+def path_digest(path):
+    name = str(path).lower() if isinstance(path, PureWindowsPath) else str(path)
+    return sha256(name.encode()).digest()
+
+
+def performer_names(performer):
+    return [name.casefold() for name in (performer["name"], *performer["alias_list"])]
+
+
 class HistoryItem(QTreeWidgetItem):
+    def matches_performer(self, names):
+        server, mapped = self.text(1).casefold(), self.text(2).casefold()
+        return any(name in server or name in mapped for name in names)
+
     def set_seen(self, seen):
         self.seen = seen
         self.setText(3, seen.astimezone().strftime("%x %X"))
@@ -138,6 +152,10 @@ class HistoryStore:
                 instance TEXT, server BLOB, kind TEXT, through TEXT,
                 PRIMARY KEY (instance, server, kind)
             );
+            CREATE TABLE IF NOT EXISTS cleared_paths (
+                instance TEXT, server BLOB, digest BLOB, through TEXT,
+                PRIMARY KEY (instance, server, digest)
+            );
         """)
 
     def load(self, uid, url):
@@ -145,14 +163,16 @@ class HistoryStore:
         cutoffs = self.db.execute(
             """SELECT NULL, through FROM cleared WHERE instance=? AND server=?
                UNION ALL
-               SELECT kind, through FROM cleared_types WHERE instance=? AND server=?""",
-            self.scope * 2,
+               SELECT kind, through FROM cleared_types WHERE instance=? AND server=?
+               UNION ALL
+               SELECT digest, through FROM cleared_paths WHERE instance=? AND server=?""",
+            self.scope * 3,
         )
         rows = self.db.execute(
             "SELECT path, kind, seen FROM history WHERE instance=? AND server=?",
             self.scope,
         )
-        return {kind: datetime.fromisoformat(t) for kind, t in cutoffs}, rows
+        return {key: datetime.fromisoformat(t) for key, t in cutoffs}, rows
 
     def save(self, rows):
         self.db.executemany(
@@ -183,17 +203,34 @@ class HistoryStore:
             )
         self.db.commit()
 
+    def clear_paths(self, paths, cutoffs):
+        self.db.executemany(
+            "DELETE FROM history WHERE instance=? AND server=? AND path=?",
+            ((*self.scope, str(path)) for path in paths),
+        )
+        self.db.executemany(
+            "INSERT OR REPLACE INTO cleared_paths VALUES (?, ?, ?, ?)",
+            ((*self.scope, key, seen.isoformat()) for key, seen in cutoffs.items()),
+        )
+        self.db.commit()
+
     def remove(self, uid):
         self.db.execute("DELETE FROM history WHERE instance=?", (uid,))
         self.db.execute("DELETE FROM cleared WHERE instance=?", (uid,))
         self.db.execute("DELETE FROM cleared_types WHERE instance=?", (uid,))
+        self.db.execute("DELETE FROM cleared_paths WHERE instance=?", (uid,))
         self.db.commit()
 
 
 class History(QWidget):
+    quick_tag_requested = Signal(dict)
+
     def __init__(self, settings):
         super().__init__()
         self.store = HistoryStore(settings)
+        self.settings = settings
+        self.uid = None
+        self.names = []
         self.destroyed.connect(self.store.db.close)
         self.pending = {}
         self.cleared_through = {}
@@ -206,6 +243,10 @@ class History(QWidget):
             self.filter.addItem(kind + "s", kind)
         controls = QHBoxLayout()
         controls.addWidget(self.filter, 1)
+        self.performer_filter = QComboBox()
+        self.performer_filter.setAccessibleName("Recent Performers")
+        self.performer_filter.addItem("All Performers")
+        controls.addWidget(self.performer_filter, 1)
         self.clear_button = QPushButton("Clear History")
         self.clear_button.setEnabled(False)
         self.clear_button.clicked.connect(self.clear_history)
@@ -226,8 +267,13 @@ class History(QWidget):
         self.rows = {}
         self.mappings = {}
         self.filter.currentIndexChanged.connect(self.apply_filter)
+        self.performer_filter.currentIndexChanged.connect(self.apply_filter)
         self.menu = QMenu(self)
         self.reveal = self.menu.addAction("Reveal in File Explorer", self.reveal_path)
+        self.quick_tag_menu = self.menu.addMenu("Quick Tag")
+        self.quick_tag_menu.triggered.connect(
+            lambda action: self.quick_tag_requested.emit(action.data())
+        )
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.context_menu)
 
@@ -239,22 +285,45 @@ class History(QWidget):
         self.clear_button.setEnabled(False)
         self.mappings.clear()
         self.filter.setCurrentIndex(0)
+        self.uid = None
+        self.refresh_performers()
 
     def load(self, uid, url):
+        self.uid = uid
+        self.refresh_performers()
         self.cleared_through, rows = self.store.load(uid, url)
         self.table.setSortingEnabled(False)
         for path, kind, seen in rows:
             self.add_row(kind, folder_path(path), datetime.fromisoformat(seen))
         self.table.setSortingEnabled(True)
 
+    def refresh_performers(self):
+        combo = self.performer_filter
+        selected = combo.currentData()
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItem("All Performers")
+            if self.uid is not None:
+                for performer in recent_performers(self.settings, self.uid):
+                    combo.addItem(performer_label(performer), performer)
+                    if selected and selected["id"] == performer["id"]:
+                        combo.setCurrentIndex(combo.count() - 1)
+        if selected != combo.currentData():
+            self.apply_filter()
+
     def clear_history(self):
         # Stash replays recent log entries on each poll, including after a restart.
         kind = self.filter.currentData()
         visible = [path for path, item in self.rows.items() if not item.isHidden()]
-        through = max(self.rows[path].seen for path in visible)
-        self.store.clear(kind, through)
-        self.cleared_through[kind] = through
-        if kind is None:
+        if self.names:
+            cutoffs = {path_digest(path): self.rows[path].seen for path in visible}
+            self.store.clear_paths(visible, cutoffs)
+            self.cleared_through.update(cutoffs)
+        else:
+            through = max(self.rows[path].seen for path in visible)
+            self.store.clear(kind, through)
+            self.cleared_through[kind] = through
+        if kind is None and not self.names:
             self.pending.clear()
             self.table.clear()
             self.rows.clear()
@@ -269,6 +338,8 @@ class History(QWidget):
         self.mappings = normalized_mappings(mappings)
         for path, item in self.rows.items():
             self.update_mapping(path, item)
+        if self.names:
+            self.apply_filter()
 
     def update_mapping(self, path, item):
         local = mapped_path(path, self.mappings)
@@ -282,7 +353,7 @@ class History(QWidget):
         self.update_mapping(path, item)
         self.rows[path] = item
         self.table.addTopLevelItem(item)
-        item.setHidden(self.filter.currentData() not in (None, kind))
+        item.setHidden(not self.matches(item))
         if not item.isHidden():
             self.clear_button.setEnabled(True)
         return item
@@ -296,6 +367,12 @@ class History(QWidget):
                 continue
             item = self.rows.get(path)
             if item is None:
+                digest = path_digest(path)
+                if (
+                    digest in self.cleared_through
+                    and seen <= self.cleared_through[digest]
+                ):
+                    continue
                 item = self.add_row(kind, path, seen)
             elif seen > item.seen:
                 item.set_seen(seen)
@@ -308,10 +385,16 @@ class History(QWidget):
             self.store.save(self.pending.values())
             self.pending.clear()
 
+    def matches(self, item):
+        if self.filter.currentData() not in (None, item.text(0)):
+            return False
+        return not self.names or item.matches_performer(self.names)
+
     def apply_filter(self):
-        kind = self.filter.currentData()
+        performer = self.performer_filter.currentData()
+        self.names = performer_names(performer) if performer else []
         for item in self.rows.values():
-            hidden = kind is not None and item.text(0) != kind
+            hidden = not self.matches(item)
             if hidden and item.isSelected():
                 item.setSelected(False)
             item.setHidden(hidden)
@@ -324,6 +407,14 @@ class History(QWidget):
         if item is not None:
             self.table.setCurrentItem(item)
             self.reveal.setEnabled(bool(item.text(2)))
+            menu = self.quick_tag_menu
+            menu.clear()
+            for index in range(1, self.performer_filter.count()):
+                performer = self.performer_filter.itemData(index)
+                if item.matches_performer(performer_names(performer)):
+                    label = performer_label(performer).replace("&", "&&")
+                    menu.addAction(label).setData(performer)
+            menu.menuAction().setVisible(not menu.isEmpty())
             self.menu.popup(self.table.viewport().mapToGlobal(point))
 
     def reveal_path(self):

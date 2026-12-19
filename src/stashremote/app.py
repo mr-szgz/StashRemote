@@ -429,6 +429,7 @@ class Window(QMainWindow):
         panel = QWidget()
         self.activity_tabs.addTab(panel, "Logs")
         self.history = History(settings)
+        self.history.quick_tag_requested.connect(self.open_quick_tag)
         self.activity_tabs.addTab(self.history, "History")
         self.history_selected = False
         for tree in (
@@ -473,6 +474,11 @@ class Window(QMainWindow):
             Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea
         )
         self.app_settings = ApplicationSettings(settings)
+        self.quick_tag.recents_changed.connect(self.history.refresh_performers)
+        self.app_settings.recent_limit.valueChanged.connect(
+            self.history.refresh_performers
+        )
+        self.app_settings.clear_recent.clicked.connect(self.history.refresh_performers)
         self.app_settings.notifications_changed.connect(self.notifications_changed)
         file_menu = self.menuBar().addMenu("&File")
         self.app_settings_action = self.add_tab_action(
