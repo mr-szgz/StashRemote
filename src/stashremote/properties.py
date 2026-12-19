@@ -25,6 +25,7 @@ def list_summary(values):
 class PropertyList(QTreeWidget):
     def __init__(self, heading="Property"):
         super().__init__()
+        self.group = None
         self.setHeaderLabels([heading, "Value"])
         self.setRootIsDecorated(False)
         self.setAlternatingRowColors(True)
@@ -40,7 +41,15 @@ class PropertyList(QTreeWidget):
         width = max(self.header().sectionSizeHint(0), self.sizeHintForColumn(0))
         self.setColumnWidth(0, min(width, self.viewport().width() * 2 // 5))
 
-    def set_rows(self, rows):
+    def set_rows(self, rows, group=None):
+        expanded = False
+        if self.group is not None and self.group != group:
+            index, key, _ = self.group
+            parent = self.topLevelItem(index)
+            expanded = parent.isExpanded() and group is not None and key == group[1]
+            parent.setExpanded(False)
+            parent.takeChildren()
+        self.setRootIsDecorated(group is not None)
         while self.topLevelItemCount() > len(rows):
             self.takeTopLevelItem(len(rows))
         for index, pair in enumerate(rows):
@@ -50,4 +59,12 @@ class PropertyList(QTreeWidget):
             for column, text in enumerate(pair):
                 row.setText(column, text)
                 row.setToolTip(column, text)
+        if group is not None and self.group != group:
+            index, _, values = group
+            parent = self.topLevelItem(index)
+            for index, value in enumerate(values, 1):
+                child = QTreeWidgetItem(parent, [str(index), value])
+                child.setToolTip(1, value)
+            parent.setExpanded(expanded)
+        self.group = group
         self.fit_labels()

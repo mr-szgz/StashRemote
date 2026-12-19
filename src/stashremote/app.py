@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 from . import api, windows_files
 from .date_store import DateStore
 from .dates import ModificationDates
-from .history import TASK_LOG_LIMIT, History
+from .history import TASK_LOG_LIMIT, History, log_paths
 from .instance import Instance
 from .management import ApplicationSettings, InstanceSettings, Plugins
 from .paths import (
@@ -72,7 +72,7 @@ def table(labels):
 
 
 class LogPanel(QWidget):
-    def __init__(self, labels, reload, clear):
+    def __init__(self, history, labels, reload, clear):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -97,6 +97,32 @@ class LogPanel(QWidget):
         self.scroll_to_top = QPushButton("Scroll to Top")
         self.scroll_to_top.clicked.connect(self.logs.scrollToTop)
         actions.addWidget(self.scroll_to_top)
+        self.history = history
+        self.menu = QMenu(self)
+        self.menu.addAction(history.reveal)
+        self.menu.addMenu(history.quick_tag_menu)
+        for button in (
+            self.refresh_output,
+            self.copy_output,
+            self.clear_output,
+            self.scroll_to_top,
+        ):
+            action = self.menu.addAction(button.text(), button.click)
+            if button == self.refresh_output:
+                self.refresh_action = action
+        self.logs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.logs.customContextMenuRequested.connect(self.context_menu)
+
+    def context_menu(self, point):
+        item = self.logs.itemAt(point)
+        paths = []
+        if item is not None:
+            self.logs.setCurrentItem(item)
+            message = item.text(self.logs.columnCount() - 1)
+            paths = [path for _, path in log_paths(message, include_parents=False)]
+        self.history.prepare_path_actions(paths)
+        self.refresh_action.setEnabled(self.refresh_output.isEnabled())
+        self.menu.popup(self.logs.viewport().mapToGlobal(point))
 
     def copy_logs(self):
         rows = []
@@ -263,7 +289,8 @@ class DetailsDock(QDockWidget):
             self.preview.show()
             self.media.show()
 
-    def show_details(self, rows, local="", history=None):
+    def show_details(self, rows, local="", history=None, *, group=None):
+        self.property_group = group
         self.rows = rows
         key = (local, history, self.host.dates if local else None)
         if self.selection_key != key:
@@ -355,7 +382,7 @@ class DetailsDock(QDockWidget):
         if self.local_path:
             rows.append(("Mapped Path", self.local_path))
             rows.extend(self.local_rows)
-        self.properties.set_rows(rows)
+        self.properties.set_rows(rows, self.property_group)
 
     def show_job(self, item, task):
         job = item.job
@@ -369,13 +396,16 @@ class DetailsDock(QDockWidget):
         ):
             if job[field]:
                 rows.append((label, timestamp(job[field])))
+        group = None
         if job["subTasks"]:
-            rows.extend(list_rows("Recent Log", "Recent Logs", job["subTasks"]))
+            recent = job["subTasks"][-10:][::-1]
+            group = (len(rows), (job["id"], job["addTime"]), recent)
+            rows.append(("Recent Logs", str(len(recent))))
         if job["error"]:
             rows.append(("Error", job["error"]))
         if task is not None:
             rows.extend(task_properties(task))
-        self.show_details(rows)
+        self.show_details(rows, group=group)
 
     def show_task(self, task):
         rows = [("Task", task["title"]), *task_properties(task)]
@@ -552,17 +582,21 @@ class Window(QMainWindow):
         self.progress.hide()
         activity_layout.addWidget(self.progress)
         activity_layout.addWidget(self.activity_tabs)
+        self.history = History(settings)
         self.stash_output = LogPanel(
-            ["Time", "Level", "Message"], self.reload_logs, self.clear_logs
+            self.history,
+            ["Time", "Level", "Message"],
+            self.reload_logs,
+            self.clear_logs,
         )
         self.task_output = LogPanel(
+            self.history,
             ["Time", "ID", "Task", "Message"],
             self.reload_task_logs,
             lambda: self.task_output.logs.clear(),
         )
         self.activity_tabs.addTab(self.stash_output, "Stash Logs")
         self.activity_tabs.addTab(self.task_output, "Task Logs")
-        self.history = History(settings)
         self.history.quick_tag_requested.connect(self.open_quick_tag)
         self.activity_tabs.addTab(self.history, "History")
         self.history_selected = False
@@ -637,12 +671,14 @@ class Window(QMainWindow):
             "queue": self.queue.header(),
             "plugins": self.plugins.listing.header(),
             "activity": self.stash_output.logs.header(),
+            "taskLogs": self.task_output.logs.header(),
             "taskDetails": self.details.properties.header(),
         }
         if settings.contains("layout/geometry"):
             self.restoreGeometry(settings.value("layout/geometry"))
             for name, widget in self.layout_widgets.items():
-                widget.restoreState(settings.value(f"layout/{name}"))
+                if settings.contains(f"layout/{name}"):
+                    widget.restoreState(settings.value(f"layout/{name}"))
             if settings.contains("layout/preview"):
                 self.details.widget().restoreState(settings.value("layout/preview"))
             order = settings.value("layout/tabOrder", type=list)
@@ -1069,9 +1105,12 @@ class Window(QMainWindow):
 
     def load_task_logs(self):
         logs = self.task_output.logs
+        scroll = logs.verticalScrollBar()
+        position = scroll.value()
         logs.clear()
         for row in self.history.store.task_logs():
             logs.addTopLevelItem(self.task_log_item(*row))
+        scroll.setValue(position)
 
     def reload_task_logs(self):
         self.load_task_logs()

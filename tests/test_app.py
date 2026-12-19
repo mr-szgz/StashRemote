@@ -657,6 +657,7 @@ def test_layout_persists_on_close(qtbot, settings, server):
     qtbot.waitUntil(lambda: window.plugins.listing.topLevelItemCount() == 2)
     window.plugins.listing.sortItems(2, Qt.SortOrder.DescendingOrder)
     header = window.queue.header()
+    window.task_output.logs.header().moveSection(0, 1)
     header.moveSection(0, 2)
     header.resizeSection(4, 308)
     window.queue.sortItems(3, Qt.SortOrder.DescendingOrder)
@@ -688,6 +689,8 @@ def test_layout_persists_on_close(qtbot, settings, server):
     assert reopened.plugins.listing.sortColumn() == 2
     header = reopened.queue.header()
     assert header.visualIndex(0) == 2
+    assert reopened.task_output.logs.header().visualIndex(0) == 1
+    assert reopened.stash_output.logs.header().visualIndex(0) == 0
     assert header.sectionSize(4) == 308
     assert header.sortIndicatorSection() == 3
     assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
@@ -792,28 +795,37 @@ def test_task_details(qtbot, settings, server):
         "Added",
         "Started",
         "Ended",
-        "Recent Log",
+        "Recent Logs",
         "Error",
     ]
     assert properties.topLevelItem(8).text(1) == "Scan failed"
     jobs[1]["subTasks"] = ["Index files", "Generate covers, previews"]
     window.show_queue(jobs)
     assert running.text(4) == "Index files (+1)"
-    assert [
-        (properties.topLevelItem(i).text(0), properties.topLevelItem(i).text(1))
-        for i in range(7, 11)
-    ] == [
-        ("Recent Logs", "2"),
-        ("Recent Log 1", "Index files"),
-        ("Recent Log 2", "Generate covers, previews"),
-        ("Error", "Scan failed"),
+    group = properties.topLevelItem(7)
+    assert group.text(1) == "2"
+    assert not group.isExpanded()
+    assert group.child(0).toolTip(1) == "Generate covers, previews"
+    assert group.child(1).text(1) == "Index files"
+    assert properties.topLevelItem(8).text(0) == "Error"
+    group.setExpanded(True)
+    jobs[1]["subTasks"] = [f"Log {i}" for i in range(2000)]
+    window.show_queue(jobs)
+    assert group.isExpanded()
+    assert group.childCount() == 10
+    assert [group.child(i).text(1) for i in range(10)] == [
+        f"Log {i}" for i in range(1999, 1989, -1)
     ]
-    assert properties.topLevelItem(9).toolTip(1) == "Generate covers, previews"
+    window.queue.setCurrentItem(ready)
+    assert not properties.topLevelItem(5).isExpanded()
+    window.queue.setCurrentItem(running)
+    assert not properties.topLevelItem(7).isExpanded()
     jobs[1]["subTasks"] = None
     window.show_queue(jobs)
     assert running.text(4) == running.toolTip(4) == ""
     assert properties.topLevelItemCount() == 8
     assert properties.topLevelItem(7).text(0) == "Error"
+    assert properties.topLevelItem(7).childCount() == 0
     window.show_queue([])
     assert properties.topLevelItemCount() == 0
 
@@ -1803,6 +1815,103 @@ def test_task_logs(qtbot, settings, server, monkeypatch):
     assert reopened.task_output.logs.topLevelItemCount() == 4
     assert reopened.task_output.logs.topLevelItem(1).text(3) == message
     assert folder_path("/media/quiet.mp4") in reopened.history.rows
+
+
+@pytest.mark.parametrize("source", ["task_output", "stash_output"])
+def test_log_menu(qtbot, settings, server, monkeypatch, source):
+    profiles.save_instance(settings, "local", server[0], "")
+    alex = {
+        "id": "7",
+        "name": "Alex",
+        "alias_list": ["A Smith"],
+        "disambiguation": None,
+    }
+    profiles.save_recent_performers(settings, "local", [alex])
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.log_poll.isActive)
+    window.poll.stop()
+    window.log_poll.stop()
+    history = window.history
+    history.set_mappings({"/media": "C:/Media"})
+    panel = getattr(window, source)
+    window.activity_tabs.setCurrentWidget(panel)
+    logs = panel.logs
+    messages = [
+        "Reading /media/A Smith.mp4",
+        "Moved /media/a.jpg to /media/b.jpg",
+        "Done",
+    ]
+    if panel == window.task_output:
+        window.observe_tasks(
+            [job("8", "RUNNING") | {"subTasks": list(reversed(messages))}]
+        )
+    else:
+        window.show_logs(
+            [{"time": TIME, "level": "Info", "message": m} for m in messages]
+        )
+    launch = Mock()
+    monkeypatch.setattr("stashremote.history.subprocess.Popen", launch)
+    monkeypatch.setattr(panel.menu, "popup", Mock())
+
+    def right_click(index):
+        item = logs.topLevelItem(index)
+        logs.scrollToItem(item)
+        logs.customContextMenuRequested.emit(logs.visualItemRect(item).center())
+        panel.menu.popup.assert_called()
+        return {a.text(): a for a in panel.menu.actions() if a.isVisible()}
+
+    actions = right_click(0)
+    assert list(actions) == [
+        "Reveal in File Explorer",
+        "Quick Tag",
+        "Refresh",
+        "Copy Output",
+        "Clear Output",
+        "Scroll to Top",
+    ]
+    assert actions["Quick Tag"].menu().actions()[0].data() == alex
+    actions["Reveal in File Explorer"].trigger()
+    launch.assert_called_once_with(
+        ["explorer.exe", "/select,", r"C:\Media\A Smith.mp4"]
+    )
+    actions = right_click(1)
+    assert "Quick Tag" not in actions
+    choices = actions["Reveal in File Explorer"].menu().actions()
+    assert len(choices) == 2
+    choices[1].trigger()
+    launch.assert_called_with(["explorer.exe", "/select,", r"C:\Media\b.jpg"])
+    actions = right_click(2)
+    assert not actions["Reveal in File Explorer"].isEnabled()
+    actions["Clear Output"].trigger()
+    assert logs.topLevelItemCount() == 0
+    actions["Refresh"].trigger()
+    qtbot.waitUntil(lambda: logs.topLevelItemCount() > 0)
+
+
+def test_task_log_scroll(qtbot, settings, server):
+    profiles.save_instance(settings, "local", server[0], "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.poll.isActive)
+    panel = window.task_output
+    window.activity_tabs.setCurrentWidget(panel)
+    window.observe_tasks(
+        [job("8", "RUNNING") | {"subTasks": [str(i) for i in range(80)]}]
+    )
+    scroll = panel.logs.verticalScrollBar()
+    qtbot.waitUntil(lambda: scroll.maximum() > 10)
+    scroll.setValue(10)
+    panel.refresh_output.click()
+    qtbot.waitUntil(window.poll.isActive)
+    assert scroll.value() == 10
+    panel.scroll_to_top.click()
+    assert scroll.value() == 0
 
 
 def test_activity_actions(qtbot, settings, monkeypatch):

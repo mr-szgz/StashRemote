@@ -83,7 +83,7 @@ PATH = re.compile(
 FOLDER = re.compile(r"\b(?:folders?|director(?:y|ies))\b", re.IGNORECASE)
 
 
-def log_paths(message):
+def log_paths(message, *, include_parents=True):
     for match in PATH.finditer(message):
         raw = match[match.lastgroup]
         if HTTP.search(message[: match.start()]):
@@ -104,7 +104,8 @@ def log_paths(message):
             yield "Folder", path
         elif kind:
             yield kind, path
-            yield "Folder", path.parent
+            if include_parents:
+                yield "Folder", path.parent
         elif FOLDER.search(message[: match.start()]) or not path.suffix:
             yield "Folder", path
 
@@ -118,11 +119,11 @@ def performer_names(performer):
     return [name.casefold() for name in (performer["name"], *performer["alias_list"])]
 
 
-class HistoryItem(QTreeWidgetItem):
-    def matches_performer(self, names):
-        server, mapped = self.text(1).casefold(), self.text(2).casefold()
-        return any(name in server or name in mapped for name in names)
+def matches_performer(paths, names):
+    return any(name in path.casefold() for path in paths for name in names)
 
+
+class HistoryItem(QTreeWidgetItem):
     def set_seen(self, seen):
         self.seen = seen
         self.setText(3, seen.astimezone().strftime("%x %X"))
@@ -318,7 +319,13 @@ class History(QWidget):
         self.filter.currentIndexChanged.connect(self.apply_filter)
         self.performer_filter.currentIndexChanged.connect(self.apply_filter)
         self.menu = QMenu(self)
-        self.reveal = self.menu.addAction("Reveal in File Explorer", self.reveal_path)
+        self.reveal = self.menu.addAction(
+            "Reveal in File Explorer", lambda: self.reveal_path(self.reveal.data())
+        )
+        self.reveal_menu = QMenu(self)
+        self.reveal_menu.triggered.connect(
+            lambda action: self.reveal_path(action.data())
+        )
         self.quick_tag_menu = self.menu.addMenu("Quick Tag")
         self.quick_tag_menu.triggered.connect(
             lambda action: self.quick_tag_requested.emit(action.data())
@@ -437,7 +444,9 @@ class History(QWidget):
     def matches(self, item):
         if self.filter.currentData() not in (None, item.text(0)):
             return False
-        return not self.names or item.matches_performer(self.names)
+        return not self.names or matches_performer(
+            (item.text(1), item.text(2)), self.names
+        )
 
     def apply_filter(self):
         performer = self.performer_filter.currentData()
@@ -455,16 +464,34 @@ class History(QWidget):
         item = self.table.itemAt(point)
         if item is not None:
             self.table.setCurrentItem(item)
-            self.reveal.setEnabled(bool(item.text(2)))
-            menu = self.quick_tag_menu
-            menu.clear()
-            for index in range(1, self.performer_filter.count()):
-                performer = self.performer_filter.itemData(index)
-                if item.matches_performer(performer_names(performer)):
-                    label = performer_label(performer).replace("&", "&&")
-                    menu.addAction(label).setData(performer)
-            menu.menuAction().setVisible(not menu.isEmpty())
+            self.prepare_path_actions([folder_path(item.text(1))])
             self.menu.popup(self.table.viewport().mapToGlobal(point))
 
-    def reveal_path(self):
-        subprocess.Popen(["explorer.exe", "/select,", self.table.currentItem().text(2)])
+    def prepare_path_actions(self, paths):
+        local = list(
+            dict.fromkeys(
+                filter(None, (mapped_path(path, self.mappings) for path in paths))
+            )
+        )
+        self.reveal.setEnabled(bool(local))
+        self.reveal_menu.clear()
+        self.reveal.setMenu(None)
+        if len(local) == 1:
+            self.reveal.setData(local[0])
+        elif len(local) > 1:
+            for path in local:
+                self.reveal_menu.addAction(path.replace("&", "&&")).setData(path)
+            self.reveal.setMenu(self.reveal_menu)
+
+        names = [str(path) for path in paths] + local
+        menu = self.quick_tag_menu
+        menu.clear()
+        for index in range(1, self.performer_filter.count()):
+            performer = self.performer_filter.itemData(index)
+            if matches_performer(names, performer_names(performer)):
+                label = performer_label(performer).replace("&", "&&")
+                menu.addAction(label).setData(performer)
+        menu.menuAction().setVisible(not menu.isEmpty())
+
+    def reveal_path(self, path):
+        subprocess.Popen(["explorer.exe", "/select,", path])
