@@ -1449,6 +1449,7 @@ def test_shared_details(qtbot, settings, server, directories):
     history.table.setCurrentItem(image)
     window.show_queue([job("8", "RUNNING")])
     qtbot.waitUntil(dock.preview.isVisible)
+    assert dock.preview.height() >= 64
     assert not dock.preview.pixmap().isNull()
     splitter = dock.widget()
     assert splitter.orientation() == Qt.Orientation.Vertical
@@ -2287,9 +2288,13 @@ def test_instances_tab(qtbot, server):
     dock = window.instance_dock
     assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.TopDockWidgetArea
     assert dock.isAncestorOf(window.instances)
-    row = dock.widget().layout()
+    controls = dock.widget().layout()
+    row = controls.itemAt(0).layout()
+    assert row.itemAt(0).widget() == window.instances
     assert row.itemAt(1).widget() == window.launch_button
     assert row.itemAt(2).widget() == window.settings_button
+    assert controls.itemAt(1).widget() == window.running_task
+    assert window.running_task.isHidden()
     assert window.settings_button.text() == "Instance Settings"
     assert all("Settings" not in action.text() for action in window.tools.actions())
     page = window.instances_page
