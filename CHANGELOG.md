@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-18
+
+### Added
+
+- Added right-click menus to **Stash Logs** and **Task Logs** with **Refresh**, **Copy Output**, **Clear Output**, and **Scroll to Top**. Use **Reveal in File Explorer** for mapped paths and **Quick Tag** for matching recent performers.
+
+### Changed
+
+- Grouped **Recent Logs** in task properties under a row that starts collapsed. Expand it to see up to ten entries, newest first. This display limit leaves saved task logs unchanged.
+
+### Fixed
+
+- Fixed **Task Logs** losing its scroll position on refresh and its column order between sessions.
+
 ## [0.22.0] - 2026-12-18
 
 ### Added
