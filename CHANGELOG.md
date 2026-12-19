@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added video playback at the top of **Details** for mapped videos selected in **History**. Videos open paused with play, pause, and scrubber controls.
+
 ## [0.18.0] - 2026-12-18
 
 ### Added

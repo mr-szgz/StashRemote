@@ -1219,6 +1219,51 @@ def test_shared_details(qtbot, settings, server, directories):
     assert properties()["Server Path"] == "/media"
 
 
+def test_history_video_preview(qtbot, settings, server, directories):
+    directories["/media"] = []
+    profiles.save_instance(settings, "local", server[0], "")
+    media = Path(__file__).parent / "media"
+    settings.setValue("instances/local/pathMappings", {"/media": str(media)})
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.poll.isActive)
+    window.poll.stop()
+    qtbot.waitUntil(window.log_poll.isActive)
+    window.log_poll.stop()
+    history = window.history
+    window.activity_tabs.setCurrentWidget(history)
+    history.observe(TIME, "Processing queued file /media/preview.mp4")
+    history.table.setCurrentItem(history.rows[folder_path("/media/preview.mp4")])
+    dock = window.details
+    qtbot.waitUntil(lambda: not window.paths.mappings.pending)
+    assert dock.local_path == str(media / "preview.mp4")
+    qtbot.waitUntil(lambda: dock.video is not None)
+    video = dock.video
+    player = video.player
+    qtbot.waitUntil(lambda: player.videoSink().videoFrame().isValid())
+    assert video.isVisible() and not player.isPlaying()
+    assert video.slider.maximum() == player.duration() == 4000
+    video.toggle.click()
+    qtbot.waitUntil(lambda: video.slider.value() > 0)
+    assert video.toggle.text() == "Pause"
+    history.observe("2026-12-17T10:23:01Z", "Processing queued file /media/preview.mp4")
+    window.update_details()
+    qtbot.waitUntil(lambda: bool(dock.local_rows))
+    assert player.isPlaying()
+    video.toggle.click()
+    assert not player.isPlaying()
+    assert video.toggle.text() == "Play"
+    qtbot.keyClick(video.slider, Qt.Key.Key_End)
+    qtbot.waitUntil(lambda: player.position() == 4000)
+    qtbot.keyClick(video.slider, Qt.Key.Key_Home)
+    video.toggle.click()
+    history.table.setCurrentItem(history.rows[folder_path("/media")])
+    assert video.isHidden() and player.source().isEmpty()
+    assert not player.isPlaying()
+
+
 def test_activity_history(qtbot, settings, server, monkeypatch, tmp_path, directories):
     media = tmp_path / "Media"
     album = tmp_path / "My Album"

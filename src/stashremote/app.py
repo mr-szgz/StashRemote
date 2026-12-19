@@ -10,6 +10,8 @@ import qt_themes
 from platformdirs import user_runtime_path
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPixmap
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -25,6 +27,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
+    QSlider,
     QStyle,
     QSystemTrayIcon,
     QTabBar,
@@ -113,9 +117,59 @@ def local_properties(record, dates):
     return rows
 
 
+class VideoPreview(QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        video = QVideoWidget()
+        video.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        video.setFixedHeight(180)
+        layout.addWidget(video)
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        self.toggle = QToolButton(text="Play")
+        controls.addWidget(self.toggle)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setAccessibleName("Video position")
+        self.slider.setRange(0, 0)
+        controls.addWidget(self.slider)
+
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio)
+        self.player.setVideoOutput(video)
+        self.player.durationChanged.connect(self.slider.setMaximum)
+        self.player.positionChanged.connect(self.update_position)
+        self.player.playingChanged.connect(self.update_button)
+        self.toggle.clicked.connect(self.toggle_playback)
+        self.slider.actionTriggered.connect(self.seek)
+
+    def update_button(self, playing):
+        self.toggle.setText("Pause" if playing else "Play")
+
+    def toggle_playback(self):
+        if self.player.isPlaying():
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def update_position(self, position):
+        if not self.slider.isSliderDown():
+            self.slider.setValue(position)
+
+    def seek(self):
+        self.player.setPosition(self.slider.sliderPosition())
+
+    def hideEvent(self, event):
+        if self.player.isPlaying():
+            self.player.pause()
+        super().hideEvent(event)
+
+
 class DetailsDock(QDockWidget):
     preview_ready = Signal(int, QImage)
-    local_ready = Signal(int, list)
+    local_ready = Signal(int, list, bool)
 
     def __init__(self, parent):
         super().__init__("Details", parent)
@@ -127,6 +181,7 @@ class DetailsDock(QDockWidget):
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.hide()
         layout.addWidget(self.preview)
+        self.video = None
         self.local_path = ""
         self.host = parent
         self.selection_key = None
@@ -154,6 +209,11 @@ class DetailsDock(QDockWidget):
             self.local_path = local
             self.preview.hide()
             self.preview.clear()
+            video = history is not None and history[0] == "Video"
+            source = QUrl.fromLocalFile(local) if video else QUrl()
+            if self.video is not None and self.video.player.source() != source:
+                self.video.player.setSource(QUrl())
+                self.video.hide()
             self.worker.clear()
             if history:
                 kind, path, _ = history
@@ -161,20 +221,28 @@ class DetailsDock(QDockWidget):
             if local:
                 serial = self.serial
                 dates = self.host.dates
-                self.worker.start(lambda: self.load_local(serial, local, dates))
+                self.worker.start(lambda: self.load_local(serial, local, dates, video))
         self.render_properties()
 
-    def load_local(self, serial, local, dates):
+    def load_local(self, serial, local, dates, video):
         if Path(local).exists():
             record = windows_files.inspect_path(local)
-            self.local_ready.emit(serial, local_properties(record, dates))
-            if not record.is_directory:
+            self.local_ready.emit(serial, local_properties(record, dates), video)
+            if not record.is_directory and not video:
                 image = windows_files.thumbnail(local, 256, 180)
                 self.preview_ready.emit(serial, image)
 
-    def show_local(self, serial, rows):
+    def show_local(self, serial, rows, video):
         if serial == self.serial:
             self.local_rows = rows
+            if video:
+                if self.video is None:
+                    self.video = VideoPreview()
+                    self.widget().layout().insertWidget(0, self.video)
+                if self.video.player.source().isEmpty():
+                    self.video.show()
+                    self.video.player.setSource(QUrl.fromLocalFile(self.local_path))
+                    self.video.player.pause()
             self.render_properties()
 
     def request_server(self, serial, kind, path):
