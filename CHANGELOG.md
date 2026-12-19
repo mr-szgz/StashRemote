@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-19
+
 ### Added
 
 - Added **Search in Performers** to **Quick Tag Scenes**. It opens the Performers tab and searches for the text in the performer field.
