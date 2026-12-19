@@ -827,12 +827,12 @@ def test_task_details(qtbot, settings, server):
     window.poll.stop()
     dock = window.details
     assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
-    assert window.queue.headerItem().text(5) == "Duration"
+    assert window.queue.headerItem().text(6) == "Duration"
     jobs = [job("1", "READY"), job("2", "RUNNING")]
     window.show_queue(jobs)
     ready, running = window.rows()
-    assert ready.text(5) == ""
-    duration = running.text(5)
+    assert ready.text(6) == ""
+    duration = running.text(6)
     assert duration
     qtbot.mouseClick(
         window.queue.viewport(),
@@ -844,10 +844,10 @@ def test_task_details(qtbot, settings, server):
         "Running",
         "12.5%",
     ]
-    qtbot.waitUntil(lambda: running.text(5) != duration)
+    qtbot.waitUntil(lambda: running.text(6) != duration)
     jobs[1].update(status="FAILED", endTime="2026-12-18T11:22:03Z", error="Scan failed")
     window.show_queue(jobs)
-    assert running.text(5) == "25:02:03"
+    assert running.text(6) == "25:02:03"
     assert not window.duration_timer.isActive()
     assert dock.properties.topLevelItem(2).text(1) == "Failed"
     properties = dock.properties
@@ -868,7 +868,7 @@ def test_task_details(qtbot, settings, server):
     assert properties.topLevelItem(8).text(1) == "Scan failed"
     jobs[1]["subTasks"] = ["Index files", "Generate covers, previews"]
     window.show_queue(jobs)
-    assert running.text(4) == "Index files (+1)"
+    assert running.text(5) == "Index files (+1)"
     group = properties.topLevelItem(7)
     assert group.text(1) == "2"
     assert not group.isExpanded()
@@ -889,7 +889,7 @@ def test_task_details(qtbot, settings, server):
     assert not properties.topLevelItem(7).isExpanded()
     jobs[1]["subTasks"] = None
     window.show_queue(jobs)
-    assert running.text(4) == running.toolTip(4) == ""
+    assert running.text(5) == running.toolTip(5) == ""
     assert properties.topLevelItemCount() == 8
     assert properties.topLevelItem(7).text(0) == "Error"
     assert properties.topLevelItem(7).childCount() == 0
@@ -1881,7 +1881,7 @@ def test_task_logs(qtbot, settings, server, monkeypatch):
     qtbot.addWidget(window)
     qtbot.waitUntil(window.poll.isActive)
     qtbot.waitUntil(window.log_poll.isActive)
-    assert window.queue.headerItem().text(4) == "Recent Log"
+    assert window.queue.headerItem().text(5) == "Recent Log"
     panel = window.task_output
     logs = panel.logs
     assert logs.topLevelItemCount() == 2
@@ -2180,6 +2180,69 @@ def test_queue_selection(qtbot, settings, server, monkeypatch):
     assert selected() == {"8"}
     window.show_queue(jobs[3:])
     assert not window.cancel_all.isEnabled()
+
+
+def test_queue_path_counts(task_window):
+    window, _, _ = task_window
+    jobs = [job(str(i), "READY") for i in range(5)]
+    window.tasks.sent["0", TIME] = {"paths": ["a"] * 12}
+    window.tasks.sent["1", TIME] = {"paths": []}
+    window.tasks.sent["2", TIME] = {"paths": ["a", "b", "c"]}
+    window.tasks.sent["3", TIME] = {"title": "Generate"}
+    window.tasks.sent["4", "2026-12-16T10:20:00Z"] = {"paths": ["old"]}
+    window.show_queue(jobs)
+    assert window.queue.headerItem().text(4) == "Paths"
+    assert [item.text(4) for item in window.rows()] == ["12", "0", "3", "", ""]
+    window.queue.sortItems(4, Qt.SortOrder.AscendingOrder)
+    assert [item.text(4) for item in window.rows()] == ["", "", "0", "3", "12"]
+
+
+def test_running_task_dock(task_window, qtbot, monkeypatch):
+    window, _, _ = task_window
+    window.tabs.setCurrentWidget(window.tasks)
+    tracker = window.running_task
+    later = job("1", "RUNNING")
+    first = job("2", "RUNNING") | {
+        "startTime": "2026-12-17T11:00:00+01:00",
+        "progress": 0.75,
+        "subTasks": ["old", "latest"],
+    }
+    jobs = [later, first]
+
+    def respond(url, key, query, variables, receive):
+        receive({"jobQueue": jobs})
+
+    monkeypatch.setattr(window.client, "send", respond)
+    window.refresh_queue()
+    assert not tracker.isHidden()
+    assert tracker.bar.text() == "75.0%"
+    assert tracker.log.text() == "latest"
+    initial = tracker.elapsed.text()
+    assert initial
+    qtbot.waitUntil(lambda: tracker.elapsed.text() != initial)
+    first.update(progress=0.88, subTasks=["next"])
+    window.refresh_queue()
+    assert tracker.bar.text() == "88.0%"
+    assert tracker.log.text() == "next"
+    first.update(status="FINISHED", endTime=TIME)
+    window.refresh_queue()
+    assert tracker.bar.text() == "12.5%"
+    assert tracker.log.text() == "Index files"
+    later.update(progress=None, subTasks=[])
+    window.refresh_queue()
+    assert tracker.bar.maximum() == 0
+    assert tracker.log.text() == ""
+    jobs.clear()
+    window.refresh_queue()
+    assert tracker.isHidden()
+    assert tracker.elapsed.text() == ""
+    assert not window.duration_timer.isActive()
+    jobs.append(job("3", "RUNNING"))
+    window.refresh_queue()
+    assert tracker.bar.text() == "12.5%"
+    window.instances.setCurrentIndex(-1)
+    assert tracker.isHidden()
+    assert tracker.log.text() == ""
 
 
 def test_queue_settings_filters(task_window):

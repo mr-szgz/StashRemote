@@ -187,6 +187,58 @@ class LogPanel(QWidget):
         QApplication.clipboard().setText("\n".join(rows))
 
 
+def elapsed_text(seconds):
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds_part = divmod(remainder, 60)
+    return f"{hours:02}:{minutes:02}:{seconds_part:02}"
+
+
+class RunningTask(QWidget):
+    def __init__(self):
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.bar = QProgressBar()
+        self.log = QLabel()
+        self.log.setTextFormat(Qt.TextFormat.PlainText)
+        self.log.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.elapsed = QLabel()
+        row.addWidget(self.bar, 1)
+        row.addWidget(self.log, 2)
+        row.addWidget(self.elapsed)
+        self.started = None
+        self.hide()
+
+    def track(self, jobs):
+        running = [job for job in jobs if job["status"] == "RUNNING"]
+        if not running:
+            self.hide()
+            self.started = None
+            self.bar.reset()
+            self.log.clear()
+            self.elapsed.clear()
+            return
+        job = min(running, key=lambda job: datetime.fromisoformat(job["startTime"]))
+        self.started = datetime.fromisoformat(job["startTime"])
+        progress = job["progress"]
+        if progress is None:
+            self.bar.setRange(0, 0)
+            self.bar.resetFormat()
+        else:
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(round(progress * 1000))
+            self.bar.setFormat(f"{progress:.1%}")
+        self.log.setText(job["subTasks"][-1] if job["subTasks"] else "")
+        self.tick(datetime.now(UTC))
+        self.show()
+
+    def tick(self, now):
+        if self.started is not None:
+            self.elapsed.setText(
+                elapsed_text(int((now - self.started).total_seconds()))
+            )
+
+
 class QueueItem(QTreeWidgetItem):
     def update_duration(self, now):
         job = self.job
@@ -198,11 +250,9 @@ class QueueItem(QTreeWidgetItem):
             start = datetime.fromisoformat(job["startTime"])
             end = datetime.fromisoformat(job["endTime"]) if job["endTime"] else now
             seconds = int((end - start).total_seconds())
-            hours, remainder = divmod(seconds, 3600)
-            minutes, seconds_part = divmod(remainder, 60)
-            duration = f"{hours:02}:{minutes:02}:{seconds_part:02}"
-        self.sort_keys[5] = (seconds is not None, seconds)
-        self.setText(5, duration)
+            duration = elapsed_text(seconds)
+        self.sort_keys[6] = (seconds is not None, seconds)
+        self.setText(6, duration)
 
     def __lt__(self, other):
         column = self.treeWidget().sortColumn()
@@ -553,7 +603,9 @@ class Window(QMainWindow):
         self.instance_dock.setObjectName("instance")
         selector = QWidget()
         self.instance_dock.setWidget(selector)
-        row = QHBoxLayout(selector)
+        controls = QVBoxLayout(selector)
+        row = QHBoxLayout()
+        controls.addLayout(row)
         self.instances = QComboBox()
         self.instances.setAccessibleName("Instance")
         self.instances.currentIndexChanged.connect(self.switch)
@@ -566,6 +618,8 @@ class Window(QMainWindow):
         self.settings_button = QPushButton("Instance Settings")
         self.settings_button.clicked.connect(self.open_settings)
         row.addWidget(self.settings_button)
+        self.running_task = RunningTask()
+        controls.addWidget(self.running_task)
         self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.instance_dock)
         self.instances_page = Instances(self)
         self.tabs = QTabWidget()
@@ -590,13 +644,13 @@ class Window(QMainWindow):
         self.task_type.currentIndexChanged.connect(self.filter_queue)
         layout.addWidget(self.task_type)
         self.queue = table(
-            ["ID", "Task", "Status", "Progress", "Recent Log", "Duration"]
+            ["ID", "Task", "Status", "Progress", "Paths", "Recent Log", "Duration"]
         )
         header = self.queue.header()
         header.setSectionsMovable(True)
         header.setFirstSectionMovable(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for column, width in enumerate((70, 230, 110, 110, 190, 115)):
+        for column, width in enumerate((70, 230, 110, 110, 75, 190, 115)):
             header.resizeSection(column, width)
         header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         self.queue.setSortingEnabled(True)
@@ -739,7 +793,7 @@ class Window(QMainWindow):
         }
         self.layout_widgets = {
             "docks": self,
-            "queue": self.queue.header(),
+            "queueV2": self.queue.header(),
             "plugins": self.plugins.listing.header(),
             **activity_headers,
             "taskDetails": self.details.properties.header(),
@@ -1237,6 +1291,8 @@ class Window(QMainWindow):
             if self.tabs.currentWidget() == self.queue_page:
                 self.tasks.match_queue(jobs)
                 self.show_queue(jobs)
+            else:
+                self.update_running_tasks(jobs)
             self.poll.start()
 
         self.client.send(self.instances.currentText(), self.key, api.QUEUE, {}, receive)
@@ -1296,11 +1352,16 @@ class Window(QMainWindow):
                     item = QueueItem(self.queue)
                 item.job = job
                 progress = job["progress"]
+                task = self.tasks.config_for(job)
+                count = (
+                    len(task["paths"]) if task is not None and "paths" in task else None
+                )
                 values = [
                     job["id"],
                     job["description"],
                     job["status"].title(),
                     "" if progress is None else f"{progress:.1%}",
+                    "" if count is None else str(count),
                     list_summary(job["subTasks"]) if job["subTasks"] else "",
                 ]
                 item.sort_keys = [
@@ -1308,7 +1369,8 @@ class Window(QMainWindow):
                     values[1].casefold(),
                     values[2],
                     (progress is not None, progress),
-                    values[4].casefold(),
+                    (count is not None, count),
+                    values[5].casefold(),
                     None,
                 ]
                 item.update_duration(now)
@@ -1316,15 +1378,11 @@ class Window(QMainWindow):
                     item.setText(column, value)
                 item.setToolTip(1, item.text(1))
                 item.setToolTip(
-                    4, "\n".join(job["subTasks"]) if job["subTasks"] else ""
+                    5, "\n".join(job["subTasks"]) if job["subTasks"] else ""
                 )
             self.queue.setSortingEnabled(True)
 
-        if any(job["status"] in {"RUNNING", "STOPPING"} for job in jobs):
-            if not self.duration_timer.isActive():
-                self.duration_timer.start()
-        else:
-            self.duration_timer.stop()
+        self.update_running_tasks(jobs)
 
         types = sorted({job["description"] for job in jobs}, key=str.casefold)
         combo = self.task_type
@@ -1343,8 +1401,17 @@ class Window(QMainWindow):
                     combo.setCurrentIndex(combo.findData(current))
         self.filter_queue()
 
+    def update_running_tasks(self, jobs):
+        self.running_task.track(jobs)
+        if any(job["status"] in {"RUNNING", "STOPPING"} for job in jobs):
+            if not self.duration_timer.isActive():
+                self.duration_timer.start()
+        else:
+            self.duration_timer.stop()
+
     def update_durations(self):
         now = datetime.now(UTC)
+        self.running_task.tick(now)
         for item in list(self.rows()):
             if item.job["status"] in {"RUNNING", "STOPPING"}:
                 item.update_duration(now)
