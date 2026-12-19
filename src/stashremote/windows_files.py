@@ -77,8 +77,11 @@ def iter_files(root: str | os.PathLike[str]) -> Iterator[FileRecord]:
 
 
 _COINIT_MULTITHREADED = 0
-_SIIGBF_THUMBNAILONLY = 0x08
-_IMAGE_FACTORY_IID = UUID("bcc18b79-ba16-442f-80c4-8a59c30c463b").bytes_le
+_CLSCTX_INPROC_SERVER = 1
+_WTS_EXTRACT = 0  # Windows checks its cache before extracting a missing thumbnail.
+_SHELL_ITEM_IID = UUID("43826d1e-e718-42ee-bc55-a1e261c37bfe").bytes_le
+_LOCAL_THUMBNAIL_CACHE = UUID("50ef4544-ac9f-4a8e-b21b-8a26180db13f").bytes_le
+_THUMBNAIL_CACHE_IID = UUID("f676c15d-596a-4ce2-8234-33996f445db1").bytes_le
 
 _initialize = ct.OleDLL("ole32").CoInitializeEx
 _initialize.argtypes = [ct.c_void_p, win.DWORD]
@@ -88,27 +91,52 @@ _uninitialize.restype = None
 _create_item = ct.OleDLL("shell32").SHCreateItemFromParsingName
 _create_item.argtypes = [win.LPCWSTR, ct.c_void_p, ct.c_char_p, ct.POINTER(ct.c_void_p)]
 
-# IUnknown occupies slots 0–2. GetImage is IShellItemImageFactory's first method.
+_create_instance = ct.OleDLL("ole32").CoCreateInstance
+_create_instance.argtypes = [
+    ct.c_char_p,
+    ct.c_void_p,
+    win.DWORD,
+    ct.c_char_p,
+    ct.POINTER(ct.c_void_p),
+]
+
+# IUnknown occupies slots 0–2 on both IThumbnailCache and ISharedBitmap.
 _release = ct.WINFUNCTYPE(win.ULONG)(2, "Release")
-_get_image = ct.WINFUNCTYPE(ct.HRESULT, win.SIZE, win.UINT, ct.POINTER(win.HBITMAP))(
-    3, "GetImage"
+_get_thumbnail = ct.WINFUNCTYPE(
+    ct.HRESULT,
+    ct.c_void_p,
+    win.UINT,
+    win.UINT,
+    ct.POINTER(ct.c_void_p),
+    ct.POINTER(win.DWORD),
+    ct.c_void_p,
+)(3, "GetThumbnail")
+_get_shared_bitmap = ct.WINFUNCTYPE(ct.HRESULT, ct.POINTER(win.HBITMAP))(
+    3, "GetSharedBitmap"
 )
-_delete_object = ct.WinDLL("gdi32").DeleteObject
-_delete_object.argtypes = [win.HBITMAP]
-_delete_object.restype = win.BOOL
 
 
-def thumbnail(path: str | os.PathLike[str], width: int, height: int) -> QImage:
-    """Get a cached or newly extracted Shell thumbnail on an MTA worker thread."""
+def thumbnail(path: str | os.PathLike[str], size: int) -> QImage:
+    """Read Explorer's shared thumbnail cache on an MTA worker thread."""
     with ExitStack() as resources:
         _initialize(None, _COINIT_MULTITHREADED)
         resources.callback(_uninitialize)
-        factory = ct.c_void_p()
-        _create_item(os.path.abspath(path), None, _IMAGE_FACTORY_IID, ct.byref(factory))
-        resources.callback(_release, factory)
-        bitmap = win.HBITMAP()
-        _get_image(
-            factory, win.SIZE(width, height), _SIIGBF_THUMBNAILONLY, ct.byref(bitmap)
+        item = ct.c_void_p()
+        _create_item(os.path.abspath(path), None, _SHELL_ITEM_IID, ct.byref(item))
+        resources.callback(_release, item)
+        cache = ct.c_void_p()
+        _create_instance(
+            _LOCAL_THUMBNAIL_CACHE,
+            None,
+            _CLSCTX_INPROC_SERVER,
+            _THUMBNAIL_CACHE_IID,
+            ct.byref(cache),
         )
-        resources.callback(_delete_object, bitmap)
+        resources.callback(_release, cache)
+        shared = ct.c_void_p()
+        _get_thumbnail(cache, item, size, _WTS_EXTRACT, ct.byref(shared), None, None)
+        resources.callback(_release, shared)
+        # ISharedBitmap owns the handle. Qt copies the pixels before Release.
+        bitmap = win.HBITMAP()
+        _get_shared_bitmap(shared, ct.byref(bitmap))
         return QImage.fromHBITMAP(bitmap.value)

@@ -1,4 +1,5 @@
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -33,11 +34,13 @@ def test_file_times_are_independent_of_folder_times(tmp_path):
     assert directory_summary(str(tmp_path)) == (1, None)
 
 
-def test_shell_thumbnail_survives_worker_and_bitmap_release():
-    path = Path(__file__).parents[1] / "assets" / "stashremote-clean.png"
+def test_shell_thumbnail_survives_worker_and_bitmap_release(tmp_path, monkeypatch):
+    source = Path(__file__).parents[1] / "assets" / "stashremote-clean.png"
+    path = shutil.copyfile(source, tmp_path / "画像.png")
     with ThreadPoolExecutor(max_workers=1) as worker:
-        first = worker.submit(thumbnail, path, 128, 128).result()
-        second = worker.submit(thumbnail, path, 128, 128).result()
-    assert 0 < first.width() <= 128
-    assert 0 < first.height() <= 128
+        first = worker.submit(thumbnail, path, 256).result()
+        # WTS_INCACHEONLY forbids extraction on the second request.
+        monkeypatch.setattr("stashremote.windows_files._WTS_EXTRACT", 1)
+        second = worker.submit(thumbnail, path, 256).result()
+    assert not first.isNull()
     assert first == second

@@ -253,15 +253,20 @@ class DetailsDock(QDockWidget):
             if local:
                 serial = self.serial
                 dates = self.host.dates
-                self.worker.start(lambda: self.load_local(serial, local, dates, video))
+                size = min(
+                    1024, round(self.widget().width() * self.devicePixelRatioF())
+                )
+                self.worker.start(
+                    lambda: self.load_local(serial, local, dates, video, size)
+                )
         self.render_properties()
 
-    def load_local(self, serial, local, dates, video):
+    def load_local(self, serial, local, dates, video, size):
         if Path(local).exists():
             record = windows_files.inspect_path(local)
             self.local_ready.emit(serial, local_properties(record, dates), video)
             if not record.is_directory and not video:
-                image = windows_files.thumbnail(local, 1024, 1024)
+                image = windows_files.thumbnail(local, size)
                 self.preview_ready.emit(serial, image)
 
     def show_local(self, serial, rows, video):
