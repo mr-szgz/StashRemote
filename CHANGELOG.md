@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added live progress to **Smart Scan Library** and **Smart Clean** while finding draft paths. Both dialogs show elapsed time, the current path, folders checked, distinct matches and an estimated time remaining when the total and rate are known.
+
 ## [0.31.0] - 2026-12-19
 
 ### Added

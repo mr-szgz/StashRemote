@@ -1,7 +1,7 @@
 import json
 from datetime import UTC, date, datetime
 from threading import Event
-from time import time_ns
+from time import monotonic, time_ns
 
 from PySide6.QtCore import (
     QDate,
@@ -10,6 +10,7 @@ from PySide6.QtCore import (
     QSignalBlocker,
     Qt,
     QThreadPool,
+    QTimer,
     Signal,
 )
 from PySide6.QtWidgets import (
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QSpinBox,
@@ -597,6 +599,7 @@ class SmartPathSearch(QObject):
         self.cancelled = Event()
         self.roots = roots
         self.folders = folders
+        self.progress = (0, len(folders), 0, "")
         self.start = start
         self.end = end
         self.dates = dates
@@ -605,7 +608,8 @@ class SmartPathSearch(QObject):
         start = self.start.toPython()
         end = self.end.toPython()
         paths = {}
-        for folder in self.folders:
+        total = len(self.folders)
+        for checked, folder in enumerate(self.folders, 1):
             if self.cancelled.is_set():
                 return
             day = datetime.fromisoformat(folder["mod_time"]).astimezone().date()
@@ -614,14 +618,22 @@ class SmartPathSearch(QObject):
                 path.is_relative_to(root) for root in self.roots
             ):
                 paths[path] = folder["path"]
+            self.progress = (checked, total, len(paths), folder["path"])
 
         first = self.start.startOfDay().toMSecsSinceEpoch() * 1_000_000
         stop = self.end.addDays(1).startOfDay().toMSecsSinceEpoch() * 1_000_000
-        for path, folder in self.dates.tree(self.roots, self.cancelled):
+        checked = total
+
+        def checking(path):
+            self.progress = (checked, None, len(paths), str(path))
+
+        for path, folder in self.dates.tree(self.roots, self.cancelled, checking):
             if folder.in_range(first, stop):
                 paths[path] = str(path)
             else:
                 paths.pop(path, None)
+            checked += 1
+            self.progress = (checked, None, len(paths), str(path))
         self.completed.emit(sorted(paths.values()))
 
 
@@ -641,7 +653,18 @@ class SmartTaskDialog(QDialog):
         self.end.dateChanged.connect(self.range_changed)
         layout.addRow("From", self.start)
         layout.addRow("Through", self.end)
+        self.progress = QProgressBar()
+        self.progress.setMinimumWidth(520)
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        layout.addRow(self.progress)
+        self.timer = QTimer(self, interval=100)
+        self.worker = None
+        self.timer.timeout.connect(self.update_progress)
+        self.rejected.connect(self.stop_progress)
         self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.status.hide()
         layout.addRow(self.status)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
@@ -661,14 +684,23 @@ class SmartTaskDialog(QDialog):
         self.submit.setEnabled(self.start.date() <= self.end.date())
 
     def search(self):
-        self.status.setText("Finding modified paths…")
+        self.worker = None
+        self.started = monotonic()
+        self.phase = "Loading libraries"
+        self.progress.show()
         self.status.show()
+        self.update_progress()
+        self.timer.start()
         self.submit.setEnabled(False)
         self.start.setEnabled(False)
         self.end.setEnabled(False)
         self.client.send(self.url, self.key, api.LIBRARIES, {}, self.find_paths)
 
     def find_paths(self, data):
+        if not self.timer.isActive():
+            return
+        self.phase = "Retrieving folder dates"
+        self.update_progress()
         self.roots = [
             folder_path(root["path"])
             for root in data["configuration"]["general"]["stashes"]
@@ -684,6 +716,9 @@ class SmartTaskDialog(QDialog):
         )
 
     def scan(self, folders):
+        if not self.timer.isActive():
+            return
+        self.check_started = monotonic()
         self.worker = SmartPathSearch(
             self.roots,
             self.dates,
@@ -692,12 +727,51 @@ class SmartTaskDialog(QDialog):
             self.end.date(),
         )
         self.worker.completed.connect(self.complete)
-        self.rejected.connect(self.worker.cancelled.set)
+        self.update_progress()
         QThreadPool.globalInstance().start(self.worker.run)
+
+    def update_progress(self):
+        now = monotonic()
+        elapsed = int(now - self.started)
+        if self.worker is None:
+            self.progress.setRange(0, 0)
+            self.status.setText(f"{self.phase}… {elapsed}s")
+            return
+        checked, total, matches, path = self.worker.progress
+        text = f"Checked {checked:,}"
+        if total:
+            self.progress.setRange(0, total)
+            self.progress.setValue(checked)
+            text += f" of {total:,}"
+        else:
+            self.progress.setRange(0, 0)
+        text += f" folders in {elapsed}s, {matches:,} " + (
+            "match" if matches == 1 else "matches"
+        )
+        seconds = now - self.check_started
+        if total and 0 < checked < total and seconds >= 1:
+            text += f", about {seconds * (total - checked) / checked:.0f}s left"
+        if path:
+            text += "  "
+            metrics = self.status.fontMetrics()
+            width = self.progress.width() - metrics.horizontalAdvance(text)
+            text += metrics.elidedText(path, Qt.TextElideMode.ElideMiddle, width)
+        self.status.setToolTip(path)
+        self.status.setText(text)
+
+    def stop_progress(self):
+        self.timer.stop()
+        self.progress.hide()
+        self.progress.reset()
+        self.status.clear()
+        self.status.setToolTip("")
+        if self.worker is not None:
+            self.worker.cancelled.set()
 
     def complete(self, paths):
         if self.worker.cancelled.is_set():
             return
+        self.stop_progress()
         if paths:
             self.paths = paths
             self.accept()

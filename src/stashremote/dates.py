@@ -248,7 +248,7 @@ class ModificationDates:
         self.flush()
         return folders
 
-    def tree(self, roots, cancelled):
+    def tree(self, roots, cancelled, checking=None):
         mounts = {
             path: Path(local)
             for path, local in self.mappings.items()
@@ -260,6 +260,8 @@ class ModificationDates:
         pending = list(mounts.items())
         while pending and not cancelled.is_set():
             server, local = pending.pop()
+            if checking:
+                checking(server)
             folder = self.directory(local)
             if folder is not None:
                 yield server, folder

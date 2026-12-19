@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from pathlib import Path
 from threading import Thread
+from time import sleep
 from unittest.mock import Mock
 
 import pytest
@@ -2684,6 +2685,64 @@ def test_smart_mapped_files(
     tasks.queue_button.click()
     qtbot.waitUntil(window.poll.isActive)
     assert [r[3]["input"]["paths"] for r in requests if r[2] == operation] == [paths]
+
+
+@pytest.mark.parametrize("button", ["Smart Scan Library", "Smart Clean"])
+def test_smart_progress(qtbot, task_window, monkeypatch, button):
+    window, _, _ = task_window
+    window.tasks.buttons[button].click()
+    dialog = window.findChild(SmartTaskDialog)
+    requests = []
+    monkeypatch.setattr(dialog.client, "send", lambda *args: requests.append(args))
+    dialog.submit.click()
+    assert dialog.progress.isVisible() and dialog.progress.maximum() == 0
+    assert "Loading libraries" in dialog.status.text()
+    requests.pop()[-1](
+        {"configuration": {"general": {"stashes": [{"path": "/media"}]}}}
+    )
+    assert "Retrieving folder dates" in dialog.status.text()
+
+    class SlowFolders(list):
+        def __iter__(self):
+            for folder in super().__iter__():
+                sleep(0.025)
+                yield folder
+
+    def tree(roots, cancelled, checking):
+        path = folder_path("/media/old")
+        checking(path)
+        sleep(0.3)
+        yield path, Mock(in_range=Mock(return_value=False))
+        checking("/media/next")
+        sleep(0.3)
+
+    monkeypatch.setattr(dialog.dates, "tree", tree)
+    now = datetime.now(UTC).isoformat()
+    folders = SlowFolders([{"path": "/media/old", "mod_time": now}] * 60)
+    folders.append({"path": "/media/new", "mod_time": now})
+    requests.pop()[-1]({"findFolders": {"folders": folders}})
+    assert "0 matches" in dialog.status.text()
+    qtbot.waitUntil(lambda: "left" in dialog.status.text())
+    assert 0 < dialog.progress.value() < dialog.progress.maximum() == 61
+    assert "1 match" in dialog.status.text()
+    qtbot.waitUntil(lambda: dialog.progress.maximum() == 0)
+    assert "2 matches" in dialog.status.text()
+    qtbot.waitUntil(lambda: "/media/next" in dialog.status.text())
+    assert "1 match" in dialog.status.text()
+    qtbot.waitUntil(lambda: window.tasks.drafts.topLevelItemCount() == 1)
+    assert window.tasks.drafts.currentItem().task["paths"] == ["/media/new"]
+
+
+def test_smart_cancel(qtbot, task_window):
+    window, _, _ = task_window
+    window.tasks.buttons["Smart Clean"].click()
+    dialog = window.findChild(SmartTaskDialog)
+    dialog.submit.click()
+    dialog.reject()
+    assert not dialog.timer.isActive()
+    assert dialog.progress.isHidden()
+    assert not dialog.status.text()
+    assert not window.tasks.drafts.topLevelItemCount()
 
 
 def test_smart_windows_subtree(tmp_path):
