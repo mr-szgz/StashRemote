@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-18
+
+### Added
+
+- Added a draggable splitter between the preview and properties in **Details**. Images and videos resize to fit, and StashRemote remembers the splitter position between sessions.
+
 ## [0.20.0] - 2026-12-18
 
 ### Added
