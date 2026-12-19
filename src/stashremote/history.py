@@ -273,6 +273,7 @@ class HistoryStore:
 
 
 class History(QWidget):
+    mappings_changed = Signal()
     quick_tag_requested = Signal(dict)
 
     def __init__(self, settings):
@@ -394,6 +395,7 @@ class History(QWidget):
         self.mappings = normalized_mappings(mappings)
         for path, item in self.rows.items():
             self.update_mapping(path, item)
+        self.mappings_changed.emit()
         if self.names:
             self.apply_filter()
 

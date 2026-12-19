@@ -71,6 +71,27 @@ def table(labels):
     return view
 
 
+class LogItem(QTreeWidgetItem):
+    def __init__(self, values, mappings):
+        super().__init__(values)
+        message = values[-1]
+        self.setToolTip(len(values) - 1, message)
+        self.paths = list(
+            dict.fromkeys(path for _, path in log_paths(message, include_parents=False))
+        )
+        self.server_column = len(values)
+        self.set_paths(self.server_column, [str(path) for path in self.paths])
+        self.update_mapping(mappings)
+
+    def set_paths(self, column, paths):
+        self.setText(column, ", ".join(paths))
+        self.setToolTip(column, "\n".join(paths))
+
+    def update_mapping(self, mappings):
+        local = [mapped_path(path, mappings) for path in self.paths]
+        self.set_paths(self.server_column + 1, [path for path in local if path])
+
+
 class LogPanel(QWidget):
     def __init__(self, history, labels, reload, clear):
         super().__init__()
@@ -79,11 +100,8 @@ class LogPanel(QWidget):
         actions = QHBoxLayout()
         layout.addLayout(actions)
         actions.addStretch()
-        self.logs = table(labels)
-        self.logs.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.logs.header().setSectionResizeMode(
-            len(labels) - 1, QHeaderView.ResizeMode.Stretch
-        )
+        self.logs = table([*labels, "Server Path", "Mapped Path"])
+        history.mappings_changed.connect(self.update_mappings)
         layout.addWidget(self.logs)
         self.refresh_output = QPushButton("Refresh")
         self.refresh_output.clicked.connect(reload)
@@ -113,13 +131,22 @@ class LogPanel(QWidget):
         self.logs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.logs.customContextMenuRequested.connect(self.context_menu)
 
+    def size_columns(self):
+        header = self.logs.header()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        for column in range(self.logs.columnCount() - 3, self.logs.columnCount()):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+
+    def update_mappings(self):
+        for index in range(self.logs.topLevelItemCount()):
+            self.logs.topLevelItem(index).update_mapping(self.history.mappings)
+
     def context_menu(self, point):
         item = self.logs.itemAt(point)
         paths = []
         if item is not None:
             self.logs.setCurrentItem(item)
-            message = item.text(self.logs.columnCount() - 1)
-            paths = [path for _, path in log_paths(message, include_parents=False)]
+            paths = item.paths
         self.history.prepare_path_actions(paths)
         self.refresh_action.setEnabled(self.refresh_output.isEnabled())
         self.menu.popup(self.logs.viewport().mapToGlobal(point))
@@ -688,6 +715,8 @@ class Window(QMainWindow):
             if current == "Tasks":
                 self.tabs.setCurrentWidget(self.tasks)
 
+        self.stash_output.size_columns()
+        self.task_output.size_columns()
         self.tabs.currentChanged.connect(self.refresh)
         self.load_instances()
         if self.app_settings.notifications_enabled():
@@ -938,6 +967,7 @@ class Window(QMainWindow):
         self.tasks.pending = None
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
+        self.log_snapshot = ()
         self.log_entries = Counter()
         self.cleared_logs = Counter()
         self.stash_output.logs.clear()
@@ -1025,6 +1055,7 @@ class Window(QMainWindow):
         self.update_details()
 
     def reload_logs(self):
+        self.log_snapshot = None
         self.cleared_logs.clear()
         self.refresh_logs()
 
@@ -1099,9 +1130,7 @@ class Window(QMainWindow):
                 QApplication.beep()
 
     def task_log_item(self, time, job, task, message):
-        item = QTreeWidgetItem([timestamp(time), job, task, message])
-        item.setToolTip(3, message)
-        return item
+        return LogItem([timestamp(time), job, task, message], self.history.mappings)
 
     def load_task_logs(self):
         logs = self.task_output.logs
@@ -1380,22 +1409,25 @@ class Window(QMainWindow):
         self.stash_output.logs.clear()
 
     def show_logs(self, entries):
+        snapshot = tuple((e["time"], e["level"], e["message"]) for e in entries)
+        if snapshot == self.log_snapshot:
+            return
+        self.log_snapshot = snapshot
         scroll = self.stash_output.logs.verticalScrollBar()
         position = scroll.value()
         self.stash_output.logs.clear()
         previous = self.log_entries
         self.log_entries = Counter()
-        for entry in entries:
-            key = time, level, message = entry["time"], entry["level"], entry["message"]
+        for key in snapshot:
+            time, level, message = key
             self.log_entries[key] += 1
             if key not in previous and self.log_entries[key] == 1:
                 self.history.observe(time, message)
             if self.log_entries[key] <= self.cleared_logs[key]:
                 continue
-            item = QTreeWidgetItem(
-                self.stash_output.logs, [timestamp(time), level, message]
+            self.stash_output.logs.addTopLevelItem(
+                LogItem([timestamp(time), level, message], self.history.mappings)
             )
-            item.setToolTip(2, message)
         self.history.flush()
         scroll.setValue(position)
         if self.history_selected:

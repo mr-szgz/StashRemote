@@ -1272,7 +1272,14 @@ def test_activity_dock(qtbot, settings, server, server_logs):
     qtbot.waitUntil(window.log_poll.isActive)
     assert window.queue.isVisible() and window.stash_output.logs.isVisible()
     assert window.stash_output.logs.topLevelItem(0).text(2) == "Scan started"
+    logs = window.stash_output.logs
+    selected = logs.topLevelItem(0)
+    logs.setCurrentItem(selected)
+    window.show_logs(server_logs)
+    assert logs.currentItem() is selected
     window.stash_output.clear_output.click()
+    window.show_logs(server_logs)
+    assert logs.topLevelItemCount() == 0
     window.stash_output.refresh_output.click()
     qtbot.waitUntil(window.log_poll.isActive)
     assert [r[2] for r in requests].count(api.LOGS) == 2
@@ -1794,7 +1801,7 @@ def test_task_logs(qtbot, settings, server, monkeypatch):
     monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
     panel.copy_output.click()
     assert clipboard.setText.call_args.args[0].splitlines()[0] == (
-        f"{item.text(0)}\t8\tScan library\t{message}"
+        f"{item.text(0)}\t8\tScan library\t{message}\t/media/quiet.mp4\t"
     )
     panel.clear_output.click()
     assert window.stash_output.logs.topLevelItem(0).text(2) == "Scan started"
@@ -1814,6 +1821,7 @@ def test_task_logs(qtbot, settings, server, monkeypatch):
     qtbot.waitUntil(reopened.poll.isActive)
     assert reopened.task_output.logs.topLevelItemCount() == 4
     assert reopened.task_output.logs.topLevelItem(1).text(3) == message
+    assert reopened.task_output.logs.topLevelItem(1).text(4) == "/media/quiet.mp4"
     assert folder_path("/media/quiet.mp4") in reopened.history.rows
 
 
@@ -1864,6 +1872,20 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
         panel.menu.popup.assert_called()
         return {a.text(): a for a in panel.menu.actions() if a.isVisible()}
 
+    server_column = logs.columnCount() - 2
+    local_column = server_column + 1
+    assert logs.headerItem().text(server_column) == "Server Path"
+    assert logs.headerItem().text(local_column) == "Mapped Path"
+    first = logs.topLevelItem(0)
+    assert first.text(server_column) == "/media/A Smith.mp4"
+    assert first.text(local_column) == r"C:\Media\A Smith.mp4"
+    assert logs.topLevelItem(1).text(server_column) == "/media/a.jpg, /media/b.jpg"
+    assert logs.topLevelItem(1).toolTip(local_column).splitlines() == [
+        r"C:\Media\a.jpg",
+        r"C:\Media\b.jpg",
+    ]
+    assert logs.topLevelItem(2).text(server_column) == ""
+    assert logs.topLevelItem(2).text(local_column) == ""
     actions = right_click(0)
     assert list(actions) == [
         "Reveal in File Explorer",
@@ -1886,6 +1908,13 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
     launch.assert_called_with(["explorer.exe", "/select,", r"C:\Media\b.jpg"])
     actions = right_click(2)
     assert not actions["Reveal in File Explorer"].isEnabled()
+    history.set_mappings({"/media": "D:/Alex"})
+    assert first.text(local_column) == r"D:\Alex\A Smith.mp4"
+    assert right_click(1)["Quick Tag"].menu().actions()[0].data() == alex
+    history.set_mappings({})
+    assert first.text(server_column) == "/media/A Smith.mp4"
+    assert first.text(local_column) == first.toolTip(local_column) == ""
+    assert not right_click(0)["Reveal in File Explorer"].isEnabled()
     actions["Clear Output"].trigger()
     assert logs.topLevelItemCount() == 0
     actions["Refresh"].trigger()
@@ -1936,7 +1965,7 @@ def test_activity_actions(qtbot, settings, monkeypatch):
     window.stash_output.copy_output.click()
     time = window.stash_output.logs.topLevelItem(0).text(0)
     clipboard.setText.assert_called_once_with(
-        "\n".join(f"{time}\tInfo\tLine {i}" for i in range(50))
+        "\n".join(f"{time}\tInfo\tLine {i}\t\t" for i in range(50))
     )
     window.stash_output.clear_output.click()
     assert window.stash_output.logs.topLevelItemCount() == 0
