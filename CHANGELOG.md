@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-19
+
 ### Added
 
 - Added a sortable **Paths** column before **Recent Log** in **Queue**. Empty path lists show `0`. Tasks without a paths property leave the cell blank.
@@ -15,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Reset the saved **Queue** column layout for the new column order.
+
+### Fixed
+
+- Kept image previews in **Details** from collapsing when the **Instance** dock expands.
 
 ## [0.27.0] - 2026-12-19
 
