@@ -4698,6 +4698,8 @@ def test_notification_routes(qtbot, settings, server, monkeypatch):
     window.refresh_queue()
     assert window.queue.selectedItems()[0].job == first
     jobs[0] = first | {"addTime": "2026-12-17T10:24:00Z", "subTasks": ["second"]}
+    window.refresh_queue()
+    assert not window.queue.selectedItems()
     window.activity.hide()
     clicked.emit(target)
     panel = window.task_output

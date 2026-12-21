@@ -318,6 +318,8 @@ class RunningTask(QWidget):
 
 
 class QueueItem(QTreeWidgetItem):
+    notified_at = None
+
     def update_duration(self, now):
         job = self.job
         seconds = None
@@ -1497,6 +1499,7 @@ class Window(QMainWindow):
                 if item.isHidden():
                     self.task_type.setCurrentIndex(0)
                 self.queue.setCurrentItem(item)
+                item.notified_at = run[1]
                 self.queue.scrollToItem(item)
                 self.queue.setFocus()
                 return
@@ -1626,20 +1629,23 @@ class Window(QMainWindow):
     def show_queue(self, jobs):
         now = datetime.now(UTC)
         # Keep surviving items in place so Qt retains the Shift-click anchor.
-        ids = {(job["id"], job["addTime"]) for job in jobs}
+        ids = {job["id"] for job in jobs}
         with QSignalBlocker(self.queue):
             self.queue.setSortingEnabled(False)
             for i in reversed(range(self.queue.topLevelItemCount())):
-                prior = self.queue.topLevelItem(i).job
-                if (prior["id"], prior["addTime"]) not in ids:
+                if self.queue.topLevelItem(i).text(0) not in ids:
                     self.queue.takeTopLevelItem(i)
-            items = {
-                (item.job["id"], item.job["addTime"]): item for item in self.rows()
-            }
+            items = {item.text(0): item for item in self.rows()}
             for job in jobs:
                 uid = job["id"]
-                if (uid, job["addTime"]) in items:
-                    item = items[uid, job["addTime"]]
+                if uid in items:
+                    item = items[uid]
+                    if (
+                        item.notified_at is not None
+                        and item.notified_at != job["addTime"]
+                    ):
+                        item.setSelected(False)
+                        item.notified_at = None
                 else:
                     item = QueueItem(self.queue)
                 item.job = job
@@ -1845,6 +1851,9 @@ class Window(QMainWindow):
             self.update_details()
 
     def selection(self):
+        for item in self.rows():
+            if not item.isSelected():
+                item.notified_at = None
         self.update_details()
         selected = self.queue.selectedItems()
         count = len(selected)
