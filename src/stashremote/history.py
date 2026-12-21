@@ -177,6 +177,11 @@ class HistoryStore:
             );
         """)
 
+        if "added" not in {
+            column[1] for column in self.db.execute("PRAGMA table_info(task_logs)")
+        }:
+            self.db.execute("ALTER TABLE task_logs ADD COLUMN added TEXT")
+
         self.mapped_through = ""
         self.indexed = False
         self.has_cleared_paths = False
@@ -288,7 +293,7 @@ class HistoryStore:
 
     def task_logs(self):
         return self.db.execute(
-            """SELECT time, job, task, message FROM task_logs
+            """SELECT time, job, added, task, message FROM task_logs
                WHERE instance=? AND server=? ORDER BY rowid DESC""",
             self.scope,
         )
@@ -302,7 +307,7 @@ class HistoryStore:
             ),
         )
         self.db.executemany(
-            "INSERT INTO task_logs VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO task_logs(instance, server, time, job, added, task, message) VALUES (?, ?, ?, ?, ?, ?, ?)",
             ((*self.scope, *entry) for entry in entries),
         )
         self.db.execute(

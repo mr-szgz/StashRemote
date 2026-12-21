@@ -48,6 +48,12 @@ Name: "{autodesktop}\{#Product}"; Filename: "{app}\runtime\tools\pythonw.exe"; P
 [Run]
 Filename: "{app}\runtime\tools\pythonw.exe"; Parameters: "-I ""{app}\bootstrap.pyz"" --run{#LaunchOptions}"; Description: "{cm:LaunchProgram,{#Product}}"; Flags: postinstall nowait skipifsilent; Check: Installed
 
+#ifndef TestBuild
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\StashRemote.Desktop"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\stashremote-task"; Flags: dontcreatekey uninsdeletekey
+#endif
+
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\{#Product}\venv"
 Type: filesandordirs; Name: "{app}\runtime"

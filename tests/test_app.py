@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QTreeWidget,
 )
 
-from stashremote import api, date_store, dates, profiles, windows_files
+from stashremote import api, date_store, dates, notifications, profiles, windows_files
 from stashremote.app import STASH_LOG_LIMIT, AboutDialog, Window, timestamp
 from stashremote.dates import ModificationDates
 from stashremote.history import TASK_LOG_LIMIT, HistoryStore, log_paths
@@ -134,6 +134,7 @@ def server(request, directories, server_logs):
         request_queue_size = 64
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
         wbufsize = -1
 
         def do_GET(self):
@@ -604,7 +605,7 @@ def test_notification_sounds(qtbot, settings, monkeypatch):
     play = Mock()
     monkeypatch.setattr(winsound, "PlaySound", play)
     monkeypatch.setattr(QSystemTrayIcon, "show", Mock())
-    monkeypatch.setattr(QSystemTrayIcon, "showMessage", Mock())
+    monkeypatch.setattr(notifications.Notifications, "show", Mock())
     window = Window(settings)
     qtbot.addWidget(window)
     window.app_settings_action.trigger()
@@ -641,7 +642,7 @@ def test_task_notifications(qtbot, settings, server, monkeypatch):
     message = Mock()
     beep = Mock()
     monkeypatch.setattr(window.tray, "show", Mock())
-    monkeypatch.setattr(window.tray, "showMessage", message)
+    monkeypatch.setattr(window.notifications, "show", message)
     monkeypatch.setattr(QApplication, "beep", beep)
     window.app_settings_action.trigger()
     page = window.app_settings
@@ -658,13 +659,17 @@ def test_task_notifications(qtbot, settings, server, monkeypatch):
 
     monkeypatch.setattr(window.client, "send", respond)
     window.tabs.setCurrentWidget(window.tasks)
-    message.assert_called_once_with("Task started", "Scan library")
+    message.assert_called_once_with(
+        ("local", server[0], "9", TIME), "Scan library started", server[0]
+    )
     beep.assert_not_called()
     window.poll.timeout.emit()
     assert message.call_count == 1
     jobs[1]["status"] = "FINISHED"
     window.poll.timeout.emit()
-    message.assert_called_with("Task completed", "Scan library")
+    message.assert_called_with(
+        ("local", server[0], "9", TIME), "Scan library completed", server[0]
+    )
     beep.assert_called_once()
     window.poll.timeout.emit()
     assert message.call_count == 2
@@ -679,7 +684,9 @@ def test_task_notifications(qtbot, settings, server, monkeypatch):
     jobs[0]["status"] = "FINISHED"
     window.poll.timeout.emit()
     assert message.call_count == 5
-    message.assert_called_with("Task started", "Scan library")
+    message.assert_called_with(
+        ("local", server[0], "10", TIME), "Scan library started", server[0]
+    )
     assert beep.call_count == 3
     page.notifications["started"].click()
     assert window.poll.isActive()
@@ -2307,7 +2314,7 @@ def test_task_log_storage(settings):
     snapshot = {("1", TIME): ["Scan"]}
     store.save_tasks(
         snapshot,
-        [(TIME, "1", "Scan", str(i)) for i in range(TASK_LOG_LIMIT + 1)],
+        [(TIME, "1", TIME, "Scan", str(i)) for i in range(TASK_LOG_LIMIT + 1)],
     )
     rows = list(store.task_logs())
     assert len(rows) == TASK_LOG_LIMIT
@@ -4647,3 +4654,122 @@ def test_live_history_window(qtbot, settings):
     history.observe(TIME, "Reading C:/Media/0001.mp4")
     history.flush()
     assert set(history.rows) == {folder_path("C:/Media")}
+
+
+def test_notification_text():
+    task = job("8", "FINISHED") | {"endTime": "2026-12-17T10:22:14Z"}
+    text = notifications.notification_text
+    assert text("started", task, "Home", {"paths": ["/one"]}) == (
+        "Scan library started",
+        "Home\n/one",
+    )
+    assert text("started", task, "Home", {"paths": ["a", "b"]})[1] == "Home\n2 paths"
+    assert (
+        text("completed", task, "Home", {"paths": ["a", "b"]})[1]
+        == "Home\nDuration 2m 14s"
+    )
+    task["description"] = "A" * 120
+    assert text("completed", task, "Home", None)[0].endswith("… completed")
+
+
+def test_notification_routes(qtbot, settings, server, monkeypatch):
+    profiles.save_instance(settings, "local", server[0], "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    qtbot.waitUntil(window.poll.isActive)
+    qtbot.waitUntil(window.log_poll.isActive)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    first = job("77", "RUNNING") | {"subTasks": ["first"]}
+    jobs = [first, job("78", "RUNNING")]
+
+    def respond(url, key, query, variables, receive):
+        assert query == api.QUEUE
+        receive({"jobQueue": jobs})
+
+    monkeypatch.setattr(window.client, "send", respond)
+    window.tabs.setCurrentWidget(window.tasks)
+    window.hide()
+    clicked = window.notifications.clicked
+    target = ("local", server[0], "77", TIME)
+    clicked.emit(target)
+    assert window.isVisible()
+    assert window.tabs.currentWidget() == window.queue_page
+    assert window.queue.selectedItems()[0].job == first
+    window.refresh_queue()
+    assert window.queue.selectedItems()[0].job == first
+    jobs[0] = first | {"addTime": "2026-12-17T10:24:00Z", "subTasks": ["second"]}
+    window.activity.hide()
+    clicked.emit(target)
+    panel = window.task_output
+    assert window.activity.isVisible()
+    assert window.activity_tabs.currentWidget() == panel
+    assert not window.queue.selectedItems()
+
+    def visible():
+        return [
+            panel.logs.topLevelItem(i).text(3)
+            for i in range(panel.logs.topLevelItemCount())
+            if not panel.logs.topLevelItem(i).isHidden()
+        ]
+
+    assert visible() == ["first"]
+    panel.refresh_output.click()
+    assert visible() == ["first"]
+    panel.clear_run.click()
+    assert "second" in visible()
+    clicked.emit(("local", server[0], "77", "older"))
+    assert not visible()
+
+
+def test_notification_instance(qtbot, settings, server):
+    profiles.save_instance(settings, "a", server[0], "")
+    profiles.save_instance(settings, "b", server[0] + "/second", "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    qtbot.waitUntil(window.instance_settings.isEnabled)
+    window.quick_tag_action.trigger()
+    page = window.quick_tags[0]
+    page.picker.setText("unsaved")
+    control = window.instance_settings.generation.numbers["parallelTasks"]
+    control.setValue(17)
+    window.notifications.clicked.emit(("a", server[0], "8", TIME))
+    qtbot.waitUntil(window.poll.isActive)
+    assert window.instances.currentData() == "a"
+    assert not window.quick_tags
+    window.instances.setCurrentIndex(1)
+    qtbot.waitUntil(window.instance_settings.isEnabled)
+    assert window.quick_tags == [page]
+    assert page.picker.text() == "unsaved"
+    assert control.value() == 17
+    window.instance_settings.revert()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows toast activation")
+def test_notification_native(qtbot, monkeypatch):
+    bus = notifications.Notifications(None)
+    monkeypatch.setattr(notifications, "register_notifications", Mock())
+    manager = Mock()
+    monkeypatch.setattr(notifications, "ToastNotificationManager", manager)
+    clicked = Mock()
+    bus.clicked.connect(clicked)
+    first = ("local", "url", "7", TIME)
+    bus.show(first, "Scan & index started", "Home\n/path")
+    toast = manager.create_toast_notifier.return_value.show.call_args.args[0]
+    bus.show(("local", "url", "8", TIME), "Scan completed", "Home\nDuration 2m 14s")
+    clicked.assert_not_called()
+    assert toast.tag in toast.content.get_xml()
+    helper = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; from stashremote.notifications import QCoreApplication, activate; app=QCoreApplication([]); activate(int(sys.argv[1]),sys.argv[2])",
+            str(os.getpid()),
+            toast.tag,
+        ]
+    )
+    qtbot.waitUntil(lambda: clicked.called, timeout=10000)
+    qtbot.waitUntil(lambda: helper.poll() == 0)
+    clicked.assert_called_once_with(first)
+    bus.server.close()

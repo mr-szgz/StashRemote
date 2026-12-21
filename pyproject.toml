@@ -7,6 +7,10 @@ dependencies = [
     "qt-themes>=0.4.1,<0.5",
     "platformdirs>=4",
     "keyring>=25.7.0",
+    "winrt-windows-ui-notifications>=3.2 ; sys_platform == 'win32'",
+    "winrt-windows-data-xml-dom>=3.2 ; sys_platform == 'win32'",
+    "desktop-notifier>=6.2,<7 ; sys_platform != 'win32'",
+    "qasync>=0.28,<1 ; sys_platform != 'win32'",
 ]
 
 [build-system]

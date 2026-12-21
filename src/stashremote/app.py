@@ -48,6 +48,7 @@ from .dates import ModificationDates
 from .history import TASK_LOG_LIMIT, History, PerformerFilter, log_paths
 from .instance import Instance
 from .management import ApplicationSettings, InstanceSettings, Plugins
+from .notifications import Notifications, notification_text
 from .paths import (
     PathActions,
     Paths,
@@ -114,7 +115,7 @@ class LogPanel(QWidget):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        actions = QHBoxLayout()
+        actions = self.actions_row = QHBoxLayout()
         layout.addLayout(actions)
         self.performer_filter = PerformerFilter()
         history.performers_changed.connect(self.performer_filter.refresh)
@@ -165,6 +166,9 @@ class LogPanel(QWidget):
             LogItem([timestamp(time), *values], self.history.mappings)
             for time, *values in entries
         ]
+        self.insert_items(index, items)
+
+    def insert_items(self, index, items):
         self.logs.insertTopLevelItems(index, items)
         for item in items:
             self.filter_item(item)
@@ -191,8 +195,11 @@ class LogPanel(QWidget):
             self.logs.setCurrentItem(self.logs.topLevelItem(current.index(identity)))
         scroll.setValue(position)
 
+    def matches(self, item):
+        return self.performer_filter.matches(item, item.server_column)
+
     def filter_item(self, item):
-        hidden = not self.performer_filter.matches(item, item.server_column)
+        hidden = not self.matches(item)
         if hidden and item.isSelected():
             item.setSelected(False)
         item.setHidden(hidden)
@@ -225,6 +232,37 @@ class LogPanel(QWidget):
                 continue
             rows.append("\t".join(item.text(i) for i in range(self.logs.columnCount())))
         QApplication.clipboard().setText("\n".join(rows))
+
+
+class TaskLogPanel(LogPanel):
+    def __init__(self, history, reload):
+        super().__init__(
+            history,
+            ["Time", "ID", "Task", "Message"],
+            reload,
+            lambda: self.logs.clear(),
+        )
+        self.run = None
+        self.clear_run = QPushButton("Show All Tasks")
+        self.clear_run.hide()
+        self.clear_run.clicked.connect(lambda: self.filter_run(None))
+        self.actions_row.insertWidget(1, self.clear_run)
+
+    def filter_run(self, run):
+        self.run = run
+        self.clear_run.setVisible(run is not None)
+        self.apply_filter()
+
+    def insert_tasks(self, entries):
+        items = []
+        for time, job, added, task, message in entries:
+            item = LogItem([timestamp(time), job, task, message], self.history.mappings)
+            item.run = job, added
+            items.append(item)
+        self.insert_items(0, items)
+
+    def matches(self, item):
+        return (self.run is None or item.run == self.run) and super().matches(item)
 
 
 def elapsed_text(seconds):
@@ -707,6 +745,11 @@ class Window(QMainWindow):
         tray_menu.addAction("Quit", self.quit_app)
         self.tray.setContextMenu(tray_menu)
         self.tray.activated.connect(self.tray_activated)
+        self.notifications = Notifications(self)
+        self.notifications.clicked.connect(self.open_notification)
+        self.notification_run = None
+        self.parked_work = {}
+        self.deferred_notification = None
         self.resize(1320, 720)
         self.settings_serial = 0
         self.serial = 0
@@ -728,6 +771,7 @@ class Window(QMainWindow):
         controls.addLayout(row)
         self.instances = QComboBox()
         self.instances.setAccessibleName("Instance")
+        self.instances.installEventFilter(self)
         self.instances.currentIndexChanged.connect(self.switch)
         row.addWidget(self.instances, 1)
         self.launch_button = QPushButton("Launch")
@@ -816,12 +860,7 @@ class Window(QMainWindow):
             self.reload_logs,
             self.clear_logs,
         )
-        self.task_output = LogPanel(
-            self.history,
-            ["Time", "ID", "Task", "Message"],
-            self.reload_task_logs,
-            lambda: self.task_output.logs.clear(),
-        )
+        self.task_output = TaskLogPanel(self.history, self.reload_task_logs)
         activity_pages = {
             "Stash Logs": self.stash_output,
             "Task Logs": self.task_output,
@@ -1187,7 +1226,49 @@ class Window(QMainWindow):
             self.instances_page.listing.removeRow(self.instances.currentIndex())
         self.instances.removeItem(self.instances.currentIndex())
 
-    def switch(self):
+    def park_work(self):
+        key = self.instances.currentData(), self.instances.currentText()
+        pages = self.quick_tags.copy()
+        with QSignalBlocker(self.tabs):
+            for page in pages:
+                page.delay.stop()
+                page.lookup_serial += 1
+                page.serial += 1
+                self.tabs.removeTab(self.tabs.indexOf(page))
+        self.quick_tags.clear()
+        edits = [section.changes() for section in self.instance_settings.sections]
+        self.parked_work[key] = (
+            pages,
+            edits,
+            self.performers.search.text(),
+            self.plugins.search.text(),
+        )
+
+    def restore_work(self, work):
+        pages, edits, performer, plugin = work
+        self.performers.search.setText(performer)
+        self.plugins.search.setText(plugin)
+        with QSignalBlocker(self.tabs):
+            current = self.tabs.currentWidget()
+            for page in pages:
+                self.quick_tags.append(page)
+                self.open_tab(
+                    page,
+                    "Quick Tag Scenes",
+                    lambda checked=False, page=page: self.close_quick_tag(page),
+                )
+                if not page.progress.isHidden():
+                    page.refresh()
+            self.tabs.setCurrentWidget(current)
+        for section, changes in zip(self.instance_settings.sections, edits):
+            for key, value in changes.items():
+                if key in section.numbers:
+                    section.numbers[key].setValue(value)
+                else:
+                    section.flags[key].setChecked(value)
+
+    def switch(self, *, notification_run=None):
+        self.notification_run = notification_run
         self.job_states = None
         self.serial += 1
         self.queue_serial += 1
@@ -1206,6 +1287,7 @@ class Window(QMainWindow):
         self.cleared_logs = Counter()
         self.stash_output.logs.clear()
         self.task_output.logs.clear()
+        self.task_output.filter_run(None)
         self.history.reset()
         self.instance_settings.revert()
         self.plugins.listing.clear()
@@ -1264,6 +1346,9 @@ class Window(QMainWindow):
             ):
                 if not section.changes():
                     section.load(values)
+            key = self.instances.currentData(), self.instances.currentText()
+            if key in self.parked_work:
+                self.restore_work(self.parked_work.pop(key))
             page.changed()
             page.setEnabled(True)
             self.selection()
@@ -1361,16 +1446,77 @@ class Window(QMainWindow):
     def notify_task(self, event, job):
         prefs = self.app_settings
         if prefs.notifications[event].isChecked():
-            self.tray.showMessage(f"Task {event}", job["description"])
+            instance = self.instances.currentText()
+            run = self.instances.currentData(), instance, job["id"], job["addTime"]
+            title, body = notification_text(
+                event, job, instance, self.tasks.config_for(job)
+            )
+            self.notifications.show(run, title, body)
             if prefs.sounds[event].isChecked():
                 prefs.play_sound(event)
+
+    def eventFilter(self, watched, event):
+        if (
+            event.type() == QEvent.Type.EnabledChange
+            and watched == self.instances
+            and watched.isEnabled()
+            and self.deferred_notification
+        ):
+            target = self.deferred_notification
+            self.deferred_notification = None
+            QTimer.singleShot(0, self, lambda: self.open_notification(target))
+        return super().eventFilter(watched, event)
+
+    def open_notification(self, target):
+        self.restore_from_tray()
+        uid, url, job, added = target
+        index = self.instances.findData(uid)
+        if index < 0 or self.instances.itemText(index) != url:
+            return
+        if not self.instances.isEnabled():
+            self.deferred_notification = target
+            return
+        if index != self.instances.currentIndex():
+            self.park_work()
+            with QSignalBlocker(self.tabs):
+                self.tabs.setCurrentWidget(self.queue_page)
+            with QSignalBlocker(self.instances):
+                self.instances.setCurrentIndex(index)
+            self.switch(notification_run=(job, added))
+            return
+        self.notification_run = job, added
+        if self.tabs.currentWidget() == self.queue_page:
+            self.refresh_queue()
+        else:
+            self.tabs.setCurrentWidget(self.queue_page)
+
+    def reveal_run(self, run):
+        self.queue.clearSelection()
+        for item in self.rows():
+            if (item.job["id"], item.job["addTime"]) == run:
+                if item.isHidden():
+                    self.task_type.setCurrentIndex(0)
+                self.queue.setCurrentItem(item)
+                self.queue.scrollToItem(item)
+                self.queue.setFocus()
+                return
+        self.queue.setCurrentItem(None)
+        panel = self.task_output
+        panel.performer_filter.setCurrentIndex(0)
+        panel.filter_run(run)
+        self.load_task_logs()
+        self.activity_tabs.setCurrentWidget(panel)
+        self.activity.show()
+        self.activity.raise_()
+        panel.logs.scrollToTop()
+        panel.logs.setFocus()
 
     def load_task_logs(self):
         logs = self.task_output.logs
         scroll = logs.verticalScrollBar()
         position = scroll.value()
         logs.clear()
-        self.task_output.insert_logs(0, self.history.store.task_logs())
+        self.task_output.insert_tasks(self.history.store.task_logs())
         scroll.setValue(position)
 
     def reload_task_logs(self):
@@ -1397,7 +1543,7 @@ class Window(QMainWindow):
                 if previous.get(message):
                     previous[message] -= 1
                 elif message.strip():
-                    entries.append((time, job["id"], job["description"], message))
+                    entries.append((time, *key, job["description"], message))
                     self.history.observe(time, message)
         self.task_snapshot = snapshot
         self.history.store.save_tasks(messages, entries)
@@ -1408,7 +1554,7 @@ class Window(QMainWindow):
         keep = TASK_LOG_LIMIT - len(entries)
         if logs.topLevelItemCount() > keep:
             logs.model().removeRows(keep, logs.topLevelItemCount() - keep)
-        self.task_output.insert_logs(0, reversed(entries))
+        self.task_output.insert_tasks(reversed(entries))
         scroll.setValue(position)
         if self.activity_selection:
             self.update_details()
@@ -1422,12 +1568,16 @@ class Window(QMainWindow):
             if request != self.queue_serial:
                 return
             jobs = data["jobQueue"]
+            self.tasks.match_queue(jobs)
             self.observe_tasks(jobs)
             if self.app_settings.notifications_enabled():
                 self.notify_tasks(jobs)
             if self.tabs.currentWidget() == self.queue_page:
-                self.tasks.match_queue(jobs)
                 self.show_queue(jobs)
+                if self.notification_run is not None:
+                    run = self.notification_run
+                    self.notification_run = None
+                    self.reveal_run(run)
             else:
                 self.update_running_tasks(jobs)
             self.poll.start()
@@ -1438,6 +1588,8 @@ class Window(QMainWindow):
         self.serial += 1
         serial = self.serial
         page = self.tabs.currentWidget()
+        if page != self.queue_page:
+            self.notification_run = None
         if self.instances.currentIndex() < 0:
             return
         if (
@@ -1474,17 +1626,20 @@ class Window(QMainWindow):
     def show_queue(self, jobs):
         now = datetime.now(UTC)
         # Keep surviving items in place so Qt retains the Shift-click anchor.
-        ids = {job["id"] for job in jobs}
+        ids = {(job["id"], job["addTime"]) for job in jobs}
         with QSignalBlocker(self.queue):
             self.queue.setSortingEnabled(False)
             for i in reversed(range(self.queue.topLevelItemCount())):
-                if self.queue.topLevelItem(i).text(0) not in ids:
+                prior = self.queue.topLevelItem(i).job
+                if (prior["id"], prior["addTime"]) not in ids:
                     self.queue.takeTopLevelItem(i)
-            items = {item.text(0): item for item in self.rows()}
+            items = {
+                (item.job["id"], item.job["addTime"]): item for item in self.rows()
+            }
             for job in jobs:
                 uid = job["id"]
-                if uid in items:
-                    item = items[uid]
+                if (uid, job["addTime"]) in items:
+                    item = items[uid, job["addTime"]]
                 else:
                     item = QueueItem(self.queue)
                 item.job = job
@@ -1768,4 +1923,13 @@ def main():
     window = Window(preferences(no_profile="--no-profile" in sys.argv[1:]))
     instance.activated.connect(window.restore_from_tray)
     window.show()
-    return app.exec()
+    if sys.platform == "win32":
+        return app.exec()
+
+    import asyncio
+
+    from qasync import QEventLoop
+
+    with QEventLoop(app) as loop:
+        asyncio.set_event_loop(loop)
+        return loop.run_forever()
