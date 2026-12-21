@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-21
+
 ### Added
 
 - Added navigation from task notifications to the exact run in Queue or, after it leaves Queue, to filtered Task Logs. Use **Show All Tasks** to clear the run filter.
