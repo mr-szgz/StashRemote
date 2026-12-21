@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 from . import api, windows_files
 from .date_store import DateStore
 from .dates import ModificationDates
-from .history import TASK_LOG_LIMIT, History, PerformerFilter, log_paths
+from .history import TASK_LOG_LIMIT, Follow, History, PerformerFilter, log_paths
 from .instance import Instance
 from .management import ApplicationSettings, InstanceSettings, Plugins
 from .notifications import Notifications, notification_text
@@ -76,7 +76,8 @@ def table(labels):
 
 class LogItem(QTreeWidgetItem):
     def __init__(self, values, mappings):
-        super().__init__(values)
+        self.seen = datetime.fromisoformat(values[0])
+        super().__init__([self.seen.astimezone().strftime("%x %X"), *values[1:]])
         message = values[-1]
         self.setToolTip(len(values) - 1, message)
         self.paths = {
@@ -138,9 +139,6 @@ class LogPanel(QWidget):
         self.clear_output = QPushButton("Clear Output")
         self.clear_output.clicked.connect(clear)
         actions.addWidget(self.clear_output)
-        self.scroll_to_top = QPushButton("Scroll to Top")
-        self.scroll_to_top.clicked.connect(self.logs.scrollToTop)
-        actions.addWidget(self.scroll_to_top)
         self.history = history
         self.menu = QMenu(self)
         self.menu.addMenu(history.path_actions.copy)
@@ -150,21 +148,22 @@ class LogPanel(QWidget):
             self.refresh_output,
             self.copy_output,
             self.clear_output,
-            self.scroll_to_top,
         ):
             action = self.menu.addAction(button.text(), button.click)
             if button == self.refresh_output:
                 self.refresh_action = action
+        self.follow = Follow(self.logs, self.menu)
+        actions.addWidget(self.follow)
         self.logs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.logs.customContextMenuRequested.connect(self.context_menu)
 
     def insert_log(self, index, *entry):
         self.insert_logs(index, [entry])
+        self.follow.reveal()
 
     def insert_logs(self, index, entries):
         items = [
-            LogItem([timestamp(time), *values], self.history.mappings)
-            for time, *values in entries
+            LogItem([time, *values], self.history.mappings) for time, *values in entries
         ]
         self.insert_items(index, items)
 
@@ -194,6 +193,7 @@ class LogPanel(QWidget):
         if selected and identity in current:
             self.logs.setCurrentItem(self.logs.topLevelItem(current.index(identity)))
         scroll.setValue(position)
+        self.follow.reveal()
 
     def matches(self, item):
         return self.performer_filter.matches(item, item.server_column)
@@ -207,12 +207,14 @@ class LogPanel(QWidget):
     def apply_filter(self):
         for index in range(self.logs.topLevelItemCount()):
             self.filter_item(self.logs.topLevelItem(index))
+        self.follow.reveal()
 
     def update_mappings(self):
         for index in range(self.logs.topLevelItemCount()):
             item = self.logs.topLevelItem(index)
             item.update_mapping(self.history.mappings)
             self.filter_item(item)
+        self.follow.reveal()
 
     def context_menu(self, point):
         item = self.logs.itemAt(point)
@@ -256,7 +258,7 @@ class TaskLogPanel(LogPanel):
     def insert_tasks(self, entries):
         items = []
         for time, job, added, task, message in entries:
-            item = LogItem([timestamp(time), job, task, message], self.history.mappings)
+            item = LogItem([time, job, task, message], self.history.mappings)
             item.run = job, added
             items.append(item)
         self.insert_items(0, items)
@@ -891,6 +893,8 @@ class Window(QMainWindow):
         for tree in (self.history.table, self.stash_output.logs, self.task_output.logs):
             tree.itemSelectionChanged.connect(self.select_activity_details)
             tree.itemClicked.connect(self.select_activity_details)
+        for page in activity_pages.values():
+            page.follow.refreshed.connect(self.select_activity_details)
         self.activity_tabs.currentChanged.connect(self.select_activity_details)
         self.paths.mappings.changed.connect(self.refresh_mappings)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.activity)
@@ -1511,7 +1515,8 @@ class Window(QMainWindow):
         self.activity_tabs.setCurrentWidget(panel)
         self.activity.show()
         self.activity.raise_()
-        panel.logs.scrollToTop()
+        if not panel.follow.isChecked():
+            panel.logs.scrollToTop()
         panel.logs.setFocus()
 
     def load_task_logs(self):
@@ -1521,6 +1526,7 @@ class Window(QMainWindow):
         logs.clear()
         self.task_output.insert_tasks(self.history.store.task_logs())
         scroll.setValue(position)
+        self.task_output.follow.reveal()
 
     def reload_task_logs(self):
         self.load_task_logs()
@@ -1559,6 +1565,7 @@ class Window(QMainWindow):
             logs.model().removeRows(keep, logs.topLevelItemCount() - keep)
         self.task_output.insert_tasks(reversed(entries))
         scroll.setValue(position)
+        self.task_output.follow.reveal()
         if self.activity_selection:
             self.update_details()
 
@@ -1721,7 +1728,7 @@ class Window(QMainWindow):
     def select_activity_details(self):
         page = self.activity_tabs.currentWidget()
         tree = self.history.table if page == self.history else page.logs
-        if self.sender() not in (tree, self.activity_tabs):
+        if self.sender() not in (tree, page.follow, self.activity_tabs):
             return
         self.activity_selection = tree if tree.selectedItems() else None
         self.update_details()
@@ -1740,6 +1747,11 @@ class Window(QMainWindow):
                     (kind, path, item.text(0)),
                 )
                 return
+            header = self.activity_selection.headerItem()
+            self.details.show_details(
+                [(header.text(i), item.text(i)) for i in range(item.server_column)]
+            )
+            return
         page = self.tabs.currentWidget()
         if page == self.performers and self.performers.grid.selectedItems():
             item = self.performers.grid.currentItem()

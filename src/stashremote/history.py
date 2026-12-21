@@ -123,6 +123,56 @@ def matches_performer(paths, names):
     return any(name in path.casefold() for path in paths for name in names)
 
 
+class Follow(QPushButton):
+    refreshed = Signal()
+
+    def __init__(self, tree, menu, refresh=None):
+        super().__init__("Follow")
+        self.tree = tree
+        self.moving = False
+        self.setCheckable(True)
+        self.action = menu.addAction(self.text())
+        self.action.setCheckable(True)
+        self.action.toggled.connect(self.setChecked)
+        self.toggled.connect(self.action.setChecked)
+        self.refresh = self.reveal if refresh is None else refresh
+        self.toggled.connect(self.start)
+        tree.verticalScrollBar().valueChanged.connect(self.scrolled)
+
+    def start(self, checked):
+        if checked:
+            self.refresh()
+
+    def scrolled(self):
+        if self.isChecked() and not self.moving and self.tree.selectedItems():
+            self.setChecked(False)
+
+    def reveal(self):
+        if not self.isChecked():
+            return
+        self.moving = True
+        tree = self.tree
+        tree.doItemsLayout()
+        items = (tree.topLevelItem(i) for i in range(tree.topLevelItemCount()))
+        newest = max(
+            (item for item in items if not item.isHidden()),
+            key=lambda item: (
+                item.seen,
+                item.text(1) if isinstance(item, HistoryItem) else "",
+            ),
+            default=None,
+        )
+        if newest is None:
+            tree.setCurrentItem(None)
+        else:
+            selected = newest.isSelected()
+            tree.setCurrentItem(newest)
+            tree.scrollToItem(newest)
+            if selected:
+                self.refreshed.emit()
+        self.moving = False
+
+
 class HistoryItem(QTreeWidgetItem):
     def set_seen(self, seen):
         self.seen = seen
@@ -234,7 +284,7 @@ class HistoryStore:
         )
         return {key: datetime.fromisoformat(t) for key, t in cutoffs}, self.page(
             3, True, 0, None, False
-        )
+        )[1]
 
     def was_cleared(self, path, seen):
         if not self.has_cleared_paths:
@@ -268,14 +318,28 @@ class HistoryStore:
             where += f" AND matches_performer(path, {self.local_expression()})"
         return where, args
 
-    def page(self, column, descending, offset, kind, performer):
+    def page(self, column, descending, offset, kind, performer, *, follow=False):
         where, args = self.conditions(kind, performer)
         field = ("kind", "path", self.local_expression(), "seen")[column]
         direction = "DESC" if descending else "ASC"
         order = f"{field} {direction}"
         if field != "path":
             order += f", path {direction}"
-        return self.db.execute(
+        if follow:
+            offset = 0
+            if column != 3 or not descending:
+                # Locate the newest match in the user's sort order without
+                # materializing the rest of the history in Qt.
+                rank = self.db.execute(
+                    f"""SELECT row_number() OVER (ORDER BY {order}) - 1
+                        FROM history WHERE {where}
+                        ORDER BY seen DESC, path DESC LIMIT 1""",
+                    args,
+                ).fetchone()
+                if rank:
+                    step = HISTORY_WINDOW // 2
+                    offset = max(0, (rank[0] // step - 1) * step)
+        return offset, self.db.execute(
             f"""SELECT path, kind, seen FROM history WHERE {where}
                 ORDER BY {order} LIMIT ? OFFSET ?""",
             (*args, HISTORY_WINDOW + 1, offset),
@@ -462,8 +526,8 @@ class History(QWidget):
         self.store.db.create_function("matches_performer", 2, self.matches_path)
         self.index_timer = QTimer(self)
         self.index_timer.timeout.connect(self.index_batch)
-        self.table.verticalScrollBar().valueChanged.connect(self.browse)
-        header.sortIndicatorChanged.connect(self.sort_changed)
+
+        header.sortIndicatorChanged.connect(self.follow_latest)
         self.filter.currentIndexChanged.connect(self.apply_filter)
         self.performer_filter.changed.connect(self.apply_filter)
         self.menu = QMenu(self)
@@ -472,6 +536,9 @@ class History(QWidget):
         self.quick_tag_menu.triggered.connect(
             lambda action: self.quick_tag_requested.emit(action.data())
         )
+        self.follow = Follow(self.table, self.menu, self.follow_latest)
+        controls.addWidget(self.follow)
+        self.table.verticalScrollBar().valueChanged.connect(self.browse)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.context_menu)
 
@@ -520,11 +587,15 @@ class History(QWidget):
             header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder,
         )
 
-    def sort_changed(self):
+    def follow_latest(self):
         if self.paged:
             self.show_page(0, 0)
+        else:
+            self.follow.reveal()
 
     def browse(self, value):
+        if self.follow.moving:
+            return
         scroll = self.table.verticalScrollBar()
         step = HISTORY_WINDOW // 2
         if value == scroll.maximum() and self.more:
@@ -543,11 +614,12 @@ class History(QWidget):
                 self.index_timer.start(1)
             return
         self.index_timer.stop()
-        rows = self.store.page(
+        offset, rows = self.store.page(
             *self.order(),
             offset,
             self.filter.currentData(),
             bool(self.performer_filter.names),
+            follow=self.follow.isChecked(),
         )
         self.display(rows, offset, position)
 
@@ -578,6 +650,7 @@ class History(QWidget):
             self.table.setSortingEnabled(True)
             self.table.doItemsLayout()
             scroll.setValue(position)
+        self.follow.reveal()
         self.clear_button.setEnabled(
             any(not item.isHidden() for item in self.rows.values())
         )
@@ -668,6 +741,8 @@ class History(QWidget):
             self.pending.clear()
             if self.paged:
                 self.show_page(self.offset, self.table.verticalScrollBar().value())
+            else:
+                self.follow.reveal()
 
     def matches(self, item):
         if self.filter.currentData() not in (None, item.text(0)):
@@ -683,6 +758,7 @@ class History(QWidget):
             if hidden and item.isSelected():
                 item.setSelected(False)
             item.setHidden(hidden)
+        self.follow.reveal()
         self.clear_button.setEnabled(
             any(not item.isHidden() for item in self.rows.values())
         )
@@ -692,7 +768,9 @@ class History(QWidget):
         if item is not None:
             self.table.setCurrentItem(item)
             self.prepare_path_actions({item.text(1): item.text(0)})
-            self.menu.popup(self.table.viewport().mapToGlobal(point))
+        else:
+            self.prepare_path_actions({})
+        self.menu.popup(self.table.viewport().mapToGlobal(point))
 
     def prepare_path_actions(self, paths):
         local = self.path_actions.prepare(paths, self.mappings)

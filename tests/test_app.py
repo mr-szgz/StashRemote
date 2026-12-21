@@ -2487,7 +2487,7 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
         "Refresh",
         "Copy Output",
         "Clear Output",
-        "Scroll to Top",
+        "Follow",
     ]
     assert actions["Quick Tag"].menu().actions()[0].data() == alex
     server_copy, mapped_copy = actions["Copy Path…"].menu().actions()
@@ -2561,7 +2561,7 @@ def test_task_log_scroll(qtbot, settings, server):
     panel.refresh_output.click()
     qtbot.waitUntil(window.poll.isActive)
     assert scroll.value() == 10
-    panel.scroll_to_top.click()
+    panel.follow.click()
     assert scroll.value() == 0
 
 
@@ -2579,7 +2579,7 @@ def test_activity_actions(qtbot, settings, monkeypatch):
     qtbot.waitUntil(lambda: scroll.maximum() > 0)
     window.stash_output.logs.scrollToBottom()
     assert scroll.value() > scroll.minimum()
-    window.stash_output.scroll_to_top.click()
+    window.stash_output.follow.click()
     assert scroll.value() == scroll.minimum()
 
     clipboard = Mock()
@@ -4775,3 +4775,99 @@ def test_notification_native(qtbot, monkeypatch):
     qtbot.waitUntil(lambda: helper.poll() == 0)
     clicked.assert_called_once_with(first)
     bus.server.close()
+
+
+@pytest.mark.parametrize("source", ["stash_output", "task_output"])
+def test_follow_logs(qtbot, settings, source):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    window.history.load("local", "http://localhost")
+    panel = getattr(window, source)
+    window.activity_tabs.setCurrentWidget(panel)
+
+    def send(messages):
+        if source == "stash_output":
+            window.show_logs(
+                [
+                    {"time": TIME, "message": m, "level": "Info"}
+                    for m in reversed(messages)
+                ]
+            )
+        else:
+            window.observe_tasks([job("5", "RUNNING") | {"subTasks": messages}])
+
+    panel.follow.action.trigger()
+    assert panel.follow.isChecked()
+    messages = [f"Line {i}" for i in range(100)]
+    send(messages)
+    assert panel.logs.selectedItems() == [panel.logs.topLevelItem(0)]
+    assert dict(window.details.rows)["Message"] == "Line 99"
+    panel.performer_filter.refresh(
+        [{"name": "Alex", "alias_list": [], "disambiguation": None, "id": "7"}]
+    )
+    panel.performer_filter.setCurrentIndex(1)
+    assert not panel.logs.selectedItems()
+    messages += ["Reading /Alex/a.mp4", "Reading /Sam/b.mp4"]
+    send(messages)
+    assert panel.logs.selectedItems() == [panel.logs.topLevelItem(1)]
+    assert panel.follow.isChecked()
+    panel.performer_filter.setCurrentIndex(0)
+    assert panel.logs.selectedItems() == [panel.logs.topLevelItem(0)]
+    panel.logs.scrollToBottom()
+    assert not panel.follow.action.isChecked()
+    selected = panel.logs.selectedItems()
+    send([*messages, "Latest"])
+    assert panel.logs.selectedItems() == selected
+    panel.follow.click()
+    assert dict(window.details.rows)["Message"] == "Latest"
+    window.activity_tabs.setCurrentWidget(window.history)
+    window.select_main_details()
+    send([*messages, "Latest", "Background"])
+    assert window.activity_selection is None
+    assert panel.logs.selectedItems() == [panel.logs.topLevelItem(0)]
+
+
+def test_follow_history(qtbot, settings, monkeypatch):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    history = window.history
+    history.load("local", "http://localhost")
+    window.activity_tabs.setCurrentWidget(history)
+    details = Mock()
+    monkeypatch.setattr(window.details, "show_history", details)
+    history.table.sortByColumn(1, Qt.SortOrder.AscendingOrder)
+    history.filter.setCurrentText("Videos")
+    history.follow.click()
+    assert history.follow.action.isChecked()
+    for i in range(700):
+        history.observe(TIME, f"Reading /media/{i:04}.mp4")
+    history.flush()
+
+    def selected(path):
+        item = history.rows[folder_path(path)]
+        assert history.table.selectedItems() == [item]
+        assert (
+            history.table.viewport()
+            .rect()
+            .intersects(history.table.visualItemRect(item))
+        )
+        details.assert_called_with(item)
+
+    selected("/media/0699.mp4")
+    history.observe("2026-12-18T10:20:00Z", "Reading /media/0010.mp4")
+    history.flush()
+    selected("/media/0010.mp4")
+    history.observe("2026-12-19T10:20:00Z", "Reading /media/other.jpg")
+    history.flush()
+    selected("/media/0010.mp4")
+    history.filter.setCurrentText("Images")
+    selected("/media/other.jpg")
+    history.filter.setCurrentText("Videos")
+    history.table.scrollToBottom()
+    assert not history.follow.isChecked()
+    history.follow.action.trigger()
+    selected("/media/0010.mp4")
