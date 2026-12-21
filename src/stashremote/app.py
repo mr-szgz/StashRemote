@@ -1,7 +1,8 @@
 import sys
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import replace
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from importlib.metadata import distribution, version
 from pathlib import Path
 
@@ -105,6 +106,9 @@ class LogItem(QTreeWidgetItem):
         self.set_paths(self.server_column + 1, local)
 
 
+STASH_LOG_LIMIT = 1000
+
+
 class LogPanel(QWidget):
     def __init__(self, history, labels, reload, clear):
         super().__init__()
@@ -153,10 +157,39 @@ class LogPanel(QWidget):
         self.logs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.logs.customContextMenuRequested.connect(self.context_menu)
 
-    def insert_log(self, index, time, *values):
-        item = LogItem([timestamp(time), *values], self.history.mappings)
-        self.logs.insertTopLevelItem(index, item)
-        self.filter_item(item)
+    def insert_log(self, index, *entry):
+        self.insert_logs(index, [entry])
+
+    def insert_logs(self, index, entries):
+        items = [
+            LogItem([timestamp(time), *values], self.history.mappings)
+            for time, *values in entries
+        ]
+        self.logs.insertTopLevelItems(index, items)
+        for item in items:
+            self.filter_item(item)
+
+    def update_logs(self, previous, current):
+        if previous == current:
+            return
+        scroll = self.logs.verticalScrollBar()
+        position = scroll.value()
+        # Occurrence numbers distinguish identical messages. Work backwards
+        # so each edit uses the original row offsets.
+        selected = self.logs.selectedItems()
+        if selected:
+            identity = previous[self.logs.indexOfTopLevelItem(selected[0])]
+        changes = SequenceMatcher(None, previous, current, autojunk=False)
+        for op, start, end, first, last in reversed(changes.get_opcodes()):
+            if op == "equal":
+                continue
+            if end > start:
+                self.logs.model().removeRows(start, end - start)
+            if last > first:
+                self.insert_logs(start, (key for key, _ in current[first:last]))
+        if selected and identity in current:
+            self.logs.setCurrentItem(self.logs.topLevelItem(current.index(identity)))
+        scroll.setValue(position)
 
     def filter_item(self, item):
         hidden = not self.performer_filter.matches(item, item.server_column)
@@ -1169,6 +1202,7 @@ class Window(QMainWindow):
         self.show_queue([])
         self.log_snapshot = ()
         self.log_entries = Counter()
+        self.task_snapshot = {}
         self.cleared_logs = Counter()
         self.stash_output.logs.clear()
         self.task_output.logs.clear()
@@ -1198,7 +1232,10 @@ class Window(QMainWindow):
             self.key = credentials(self.settings, uid)
             self.paths.mappings.load(uid)
             self.history.load(uid, self.instances.currentText())
-            self.task_snapshot = self.history.store.task_snapshot()
+            self.task_snapshot = {
+                key: dict(Counter(messages))
+                for key, messages in self.history.store.task_snapshot().items()
+            }
             self.load_task_logs()
             self.tasks.load(uid)
             self.tasks.templates.load(uid)
@@ -1255,8 +1292,7 @@ class Window(QMainWindow):
         self.update_details()
 
     def reload_logs(self):
-        self.log_snapshot = None
-        self.cleared_logs.clear()
+        self.cleared_logs = Counter()
         self.refresh_logs()
 
     def refresh_logs(self):
@@ -1334,8 +1370,7 @@ class Window(QMainWindow):
         scroll = logs.verticalScrollBar()
         position = scroll.value()
         logs.clear()
-        for row in self.history.store.task_logs():
-            self.task_output.insert_log(logs.topLevelItemCount(), *row)
+        self.task_output.insert_logs(0, self.history.store.task_logs())
         scroll.setValue(position)
 
     def reload_task_logs(self):
@@ -1343,32 +1378,37 @@ class Window(QMainWindow):
         self.refresh_queue()
 
     def observe_tasks(self, jobs):
-        snapshot = {
-            (job["id"], job["addTime"]): job["subTasks"].copy()
+        messages = {
+            (job["id"], job["addTime"]): job["subTasks"]
             for job in jobs
             if job["subTasks"]
         }
+        snapshot = {key: dict(Counter(values)) for key, values in messages.items()}
         if snapshot == self.task_snapshot:
             return
         time = datetime.now(UTC).isoformat()
-        entries = []
+        entries = deque(maxlen=TASK_LOG_LIMIT)
         for job in jobs:
             key = job["id"], job["addTime"]
-            added = Counter(snapshot.get(key)) - Counter(self.task_snapshot.get(key))
-            for message in added.elements():
-                if message.strip():
+            if key not in snapshot or snapshot[key] == self.task_snapshot.get(key):
+                continue
+            previous = self.task_snapshot.get(key, {})
+            for message in messages[key]:
+                if previous.get(message):
+                    previous[message] -= 1
+                elif message.strip():
                     entries.append((time, job["id"], job["description"], message))
                     self.history.observe(time, message)
         self.task_snapshot = snapshot
-        self.history.store.save_tasks(snapshot, entries)
+        self.history.store.save_tasks(messages, entries)
         self.history.flush()
         logs = self.task_output.logs
         scroll = logs.verticalScrollBar()
         position = scroll.value()
-        for entry in entries:
-            self.task_output.insert_log(0, *entry)
-            if logs.topLevelItemCount() > TASK_LOG_LIMIT:
-                logs.takeTopLevelItem(TASK_LOG_LIMIT)
+        keep = TASK_LOG_LIMIT - len(entries)
+        if logs.topLevelItemCount() > keep:
+            logs.model().removeRows(keep, logs.topLevelItemCount() - keep)
+        self.task_output.insert_logs(0, reversed(entries))
         scroll.setValue(position)
         if self.activity_selection:
             self.update_details()
@@ -1623,31 +1663,29 @@ class Window(QMainWindow):
         self.selection()
 
     def clear_logs(self):
-        self.cleared_logs = self.log_entries.copy()
+        self.cleared_logs = self.log_entries
+        self.log_snapshot = ()
         self.stash_output.logs.clear()
 
     def show_logs(self, entries):
-        snapshot = tuple((e["time"], e["level"], e["message"]) for e in entries)
-        if snapshot == self.log_snapshot:
-            return
-        self.log_snapshot = snapshot
-        scroll = self.stash_output.logs.verticalScrollBar()
-        position = scroll.value()
-        self.stash_output.logs.clear()
-        previous = self.log_entries
-        self.log_entries = Counter()
-        for key in snapshot:
-            time, _, message = key
-            self.log_entries[key] += 1
-            if key not in previous and self.log_entries[key] == 1:
-                self.history.observe(time, message)
-            if self.log_entries[key] <= self.cleared_logs[key]:
-                continue
-            self.stash_output.insert_log(
-                self.stash_output.logs.topLevelItemCount(), *key
-            )
+        counts = Counter()
+        visible = []
+        for entry in entries:
+            key = entry["time"], entry["level"], entry["message"]
+            counts[key] += 1
+            if counts[key] == 1 and key not in self.log_entries:
+                self.history.observe(key[0], key[2])
+            if len(visible) < STASH_LOG_LIMIT and counts[key] > self.cleared_logs[key]:
+                visible.append((key, counts[key]))
+        if self.cleared_logs:
+            self.cleared_logs = self.cleared_logs & counts
+        self.log_entries = counts
         self.history.flush()
-        scroll.setValue(position)
+        snapshot = tuple(visible)
+        if self.log_snapshot == snapshot:
+            return
+        self.stash_output.update_logs(self.log_snapshot, snapshot)
+        self.log_snapshot = snapshot
         if self.activity_selection:
             self.update_details()
 

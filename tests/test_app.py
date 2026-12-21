@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from stashremote import api, date_store, dates, profiles, windows_files
-from stashremote.app import AboutDialog, Window, timestamp
+from stashremote.app import STASH_LOG_LIMIT, AboutDialog, Window, timestamp
 from stashremote.dates import ModificationDates
 from stashremote.history import TASK_LOG_LIMIT, HistoryStore, log_paths
 from stashremote.instance import Instance
@@ -4506,3 +4506,55 @@ def test_path_browser(qtbot, settings, server, monkeypatch):
     reopened.paths_action.trigger()
     qtbot.waitUntil(lambda: "/media" in reopened.paths.folder_stats)
     assert reopened.paths.paths["/media"].text(0) == "★"
+
+
+def test_log_rotation(qtbot, settings, monkeypatch):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.history.load("local", "http://test")
+    observe = Mock()
+    monkeypatch.setattr(window.history, "observe", observe)
+    logs = window.stash_output.logs
+    entries = [{"time": TIME, "level": "Info", "message": str(i)} for i in range(3000)]
+    window.show_logs(entries)
+    window.show_logs(entries)
+    assert logs.topLevelItemCount() == STASH_LOG_LIMIT
+    row = logs.topLevelItem(5)
+    logs.setCurrentItem(row)
+    extra = entries[0] | {"message": "new"}
+    window.show_logs([extra, *entries[:-1]])
+    assert logs.topLevelItem(6) is row
+    assert logs.selectedItems() == [row]
+    assert observe.call_count == 3001
+    window.show_logs(entries[3:-1])
+    assert logs.topLevelItem(2) is row
+    assert observe.call_count == 3001
+    window.clear_logs()
+    window.show_logs([*entries[3:-1], extra, extra])
+    assert logs.topLevelItemCount() == 2
+    assert not logs.selectedItems()
+
+
+def test_task_log_bursts(qtbot, settings):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.history.load("local", "http://test")
+    logs = window.task_output.logs
+    for j in range(3):
+        messages = [f"Reading /media/{j}.mp4", *map(str, range(3000)), "A", "B", "A"]
+        jobs = [job(str(j), "RUNNING") | {"subTasks": messages}]
+        window.observe_tasks(jobs)
+        window.observe_tasks(jobs)
+        assert folder_path(f"/media/{j}.mp4") in window.history.rows
+        row = logs.topLevelItem(3)
+        logs.setCurrentItem(row)
+        messages.extend(["A", "C", "A"])
+        window.observe_tasks(jobs)
+        assert logs.selectedItems() == [row]
+        assert logs.topLevelItemCount() == TASK_LOG_LIMIT
+        expected = messages[-TASK_LOG_LIMIT:][::-1]
+        assert [logs.topLevelItem(i).text(3) for i in range(TASK_LOG_LIMIT)] == expected
+        window.observe_tasks([])
+        assert not window.task_snapshot
+        assert not window.history.store.task_snapshot()
+        assert [entry[-1] for entry in window.history.store.task_logs()] == expected
