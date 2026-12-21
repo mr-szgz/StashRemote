@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-21
+
 ### Added
 
 - Added **Follow** to History and replaced **Scroll to Top** in Stash Logs and Task Logs. Each view independently selects the newest matching entry and updates Details when active. Scrolling away turns Follow off.
