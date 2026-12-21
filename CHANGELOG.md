@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Activity History loads saved paths in batches as you scroll. Sorting, filters and Clear History apply to all matching records in the current instance.
+- History updates individual paths as activity arrives and keeps selected previews available while browsing. Mapped paths are indexed in small batches when needed.
+
 ## [0.38.0] - 2026-12-21
 
 ### Changed

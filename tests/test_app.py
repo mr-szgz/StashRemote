@@ -4558,3 +4558,92 @@ def test_task_log_bursts(qtbot, settings):
         assert not window.task_snapshot
         assert not window.history.store.task_snapshot()
         assert [entry[-1] for entry in window.history.store.task_logs()] == expected
+
+
+def test_paged_history(qtbot, settings, monkeypatch):
+    alex = {
+        "id": "7",
+        "name": "Alex",
+        "alias_list": ["A Smith"],
+        "disambiguation": None,
+    }
+    profiles.save_recent_performers(settings, "demo", [alex])
+    window = Window(settings)
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window.details, "show_history", Mock())
+    history = window.history
+    history.load("demo", "http://localhost")
+    seen = datetime.fromisoformat(TIME)
+    history.store.save((f"/media/{i:04}.mp4", "Video", seen) for i in range(800))
+    history.store.save([("/other/pic.jpg", "Image", seen)])
+    history.reset()
+    history.load("demo", "http://localhost")
+    history.set_mappings({"/media": "C:/Alex"})
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    window.activity_tabs.setCurrentWidget(history)
+    table = history.table
+    qtbot.waitUntil(lambda: table.verticalScrollBar().maximum() > 0)
+    assert len(history.rows) == 256
+    table.sortByColumn(1, Qt.SortOrder.AscendingOrder)
+    assert table.topLevelItem(0).text(1) == "/media/0000.mp4"
+    row = table.topLevelItem(200)
+    table.setCurrentItem(row)
+    for _ in range(5):
+        table.scrollToBottom()
+        assert len(history.rows) <= 257
+        assert table.selectedItems() == [row]
+    assert folder_path("/other/pic.jpg") in history.rows
+    for _ in range(5):
+        table.scrollToTop()
+    assert table.topLevelItem(0).text(1) == "/media/0000.mp4"
+    table.sortByColumn(2, Qt.SortOrder.DescendingOrder)
+    qtbot.waitUntil(lambda: history.store.indexed)
+    assert table.topLevelItem(0).text(1) == "/media/0799.mp4"
+    table.sortByColumn(3, Qt.SortOrder.DescendingOrder)
+    history.observe("2026-12-18T12:00:00Z", "Reading /media/0030.mp4")
+    history.flush()
+    assert table.topLevelItem(0).text(1) == "/media/0030.mp4"
+    assert table.selectedItems() == [row]
+    history.filter.setCurrentText("Images")
+    assert len(history.rows) == 1
+    assert not table.selectedItems()
+    history.filter.setCurrentText("Videos")
+    history.performer_filter.setCurrentIndex(1)
+    assert len(history.rows) == 256
+    history.clear_button.click()
+    assert not history.rows
+    history.reset()
+    history.load("demo", "http://localhost")
+    history.observe(TIME, "Reading /media/0001.mp4")
+    history.flush()
+    assert set(history.rows) == {folder_path("/other/pic.jpg"), folder_path("/media")}
+    history.reset()
+    history.load("other", "http://localhost")
+    assert not history.rows
+    history.observe(TIME, "Reading /media/0001.mp4")
+    assert folder_path("/media/0001.mp4") in history.rows
+
+
+def test_live_history_window(qtbot, settings):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    history = window.history
+    history.load("demo", "http://localhost")
+    for i in range(600):
+        history.observe(TIME, f"Reading C:/Media/{i:04}.mp4")
+    history.flush()
+    assert len(history.rows) == 256
+    assert folder_path("C:/Media/0001.mp4") not in history.rows
+    item = history.table.topLevelItem(0)
+    history.observe("2026-12-18T12:00:00Z", r"Reading c:\media\0001.MP4")
+    history.flush()
+    assert history.rows[folder_path("C:/Media/0001.mp4")].text(1) == "C:/Media/0001.mp4"
+    assert history.rows[folder_path(item.text(1))] is item
+    history.filter.setCurrentText("Videos")
+    history.clear_button.click()
+    history.filter.setCurrentIndex(0)
+    assert set(history.rows) == {folder_path("C:/Media")}
+    history.observe(TIME, "Reading C:/Media/0001.mp4")
+    history.flush()
+    assert set(history.rows) == {folder_path("C:/Media")}

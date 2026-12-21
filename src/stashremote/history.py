@@ -3,9 +3,10 @@ import re
 import sqlite3
 from datetime import UTC, datetime
 from hashlib import sha256
+from itertools import batched
 from pathlib import Path, PureWindowsPath
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -22,6 +23,7 @@ from .performers import performer_label
 from .profiles import SessionSettings, recent_performers
 
 TASK_LOG_LIMIT = 1000
+HISTORY_WINDOW = 256
 IMAGES = [
     "jpg",
     "jpeg",
@@ -127,9 +129,10 @@ class HistoryItem(QTreeWidgetItem):
         self.setText(3, seen.astimezone().strftime("%x %X"))
 
     def __lt__(self, other):
-        if self.treeWidget().sortColumn() == 3:
-            return self.seen < other.seen
-        return super().__lt__(other)
+        column = self.treeWidget().sortColumn()
+        left = self.seen if column == 3 else self.text(column)
+        right = other.seen if column == 3 else other.text(column)
+        return (left, self.text(1)) < (right, other.text(1))
 
 
 class HistoryStore:
@@ -153,6 +156,13 @@ class HistoryStore:
                 instance TEXT, server BLOB, path TEXT, kind TEXT, seen TEXT,
                 PRIMARY KEY (instance, server, path)
             );
+            CREATE INDEX IF NOT EXISTS history_seen ON history(instance, server, seen, path);
+            CREATE INDEX IF NOT EXISTS history_kind ON history(instance, server, kind, path);
+            CREATE INDEX IF NOT EXISTS history_kind_seen ON history(instance, server, kind, seen, path);
+            CREATE INDEX IF NOT EXISTS history_path ON history(
+                instance, server, lower(rtrim(replace(path, char(92), '/'), '/'))
+            );
+            CREATE TEMP TABLE mapped_paths (server_path TEXT PRIMARY KEY, local TEXT);
             CREATE TABLE IF NOT EXISTS cleared (
                 instance TEXT, server BLOB, through TEXT,
                 PRIMARY KEY (instance, server)
@@ -167,21 +177,104 @@ class HistoryStore:
             );
         """)
 
+        self.mapped_through = ""
+        self.indexed = False
+        self.has_cleared_paths = False
+        self.db.create_function(
+            "digest", 1, lambda path: path_digest(folder_path(path))
+        )
+
+    def reset_index(self):
+        self.db.execute("DELETE FROM mapped_paths")
+        self.db.commit()
+        self.mapped_through = ""
+        self.indexed = False
+
+    def index_batch(self):
+        paths = self.db.execute(
+            """SELECT path FROM history WHERE instance=? AND server=? AND path>?
+               ORDER BY path LIMIT ?""",
+            (*self.scope, self.mapped_through, HISTORY_WINDOW),
+        ).fetchall()
+        self.index_paths(paths)
+        self.db.commit()
+        if paths:
+            self.mapped_through = paths[-1][0]
+        self.indexed = len(paths) < HISTORY_WINDOW
+
+    def index_paths(self, paths):
+        self.db.executemany(
+            "INSERT OR REPLACE INTO mapped_paths VALUES (?1, mapped(?1))", paths
+        )
+
+    def local_expression(self):
+        if self.indexed:
+            return "(SELECT local FROM mapped_paths WHERE server_path=history.path)"
+        return "mapped(path)"
+
     def load(self, uid, url):
         self.scope = (uid, sha256(url.encode()).digest())
         cutoffs = self.db.execute(
             """SELECT NULL, through FROM cleared WHERE instance=? AND server=?
                UNION ALL
-               SELECT kind, through FROM cleared_types WHERE instance=? AND server=?
-               UNION ALL
-               SELECT digest, through FROM cleared_paths WHERE instance=? AND server=?""",
-            self.scope * 3,
+               SELECT kind, through FROM cleared_types WHERE instance=? AND server=?""",
+            self.scope * 2,
         )
+        self.has_cleared_paths = (
+            self.db.execute(
+                "SELECT 1 FROM cleared_paths WHERE instance=? AND server=? LIMIT 1",
+                self.scope,
+            ).fetchone()
+            is not None
+        )
+        return {key: datetime.fromisoformat(t) for key, t in cutoffs}, self.page(
+            3, True, 0, None, False
+        )
+
+    def was_cleared(self, path, seen):
+        if not self.has_cleared_paths:
+            return False
+        row = self.db.execute(
+            "SELECT through FROM cleared_paths WHERE instance=? AND server=? AND digest=?",
+            (*self.scope, path_digest(path)),
+        ).fetchone()
+        return row is not None and seen <= datetime.fromisoformat(row[0])
+
+    def stored_path(self, path, server):
+        # Reuse the original spelling even if that row is outside the window.
         rows = self.db.execute(
-            "SELECT path, kind, seen FROM history WHERE instance=? AND server=?",
-            self.scope,
+            """SELECT path FROM history WHERE instance=? AND server=?
+               AND lower(rtrim(replace(path, char(92), '/'), '/')) =
+                   lower(rtrim(replace(?, char(92), '/'), '/'))""",
+            (*self.scope, server),
         )
-        return {key: datetime.fromisoformat(t) for key, t in cutoffs}, rows
+        for (stored,) in rows:
+            if folder_path(stored) == path:
+                return stored
+        return server
+
+    def conditions(self, kind, performer):
+        where = "instance=? AND server=?"
+        args = self.scope
+        if kind:
+            where += " AND kind=?"
+            args += (kind,)
+        if performer:
+            where += f" AND matches_performer(path, {self.local_expression()})"
+        return where, args
+
+    def page(self, column, descending, offset, kind, performer):
+        where, args = self.conditions(kind, performer)
+        field = ("kind", "path", self.local_expression(), "seen")[column]
+        direction = "DESC" if descending else "ASC"
+        order = f"{field} {direction}"
+        if field != "path":
+            order += f", path {direction}"
+        return self.db.execute(
+            f"""SELECT path, kind, seen FROM history WHERE {where}
+                ORDER BY {order} LIMIT ? OFFSET ?""",
+            (*args, HISTORY_WINDOW + 1, offset),
+        ).fetchall()
 
     def task_snapshot(self):
         rows = self.db.execute(
@@ -221,18 +314,27 @@ class HistoryStore:
         self.db.commit()
 
     def save(self, rows):
-        self.db.executemany(
-            """INSERT INTO history VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(instance, server, path) DO UPDATE SET seen=excluded.seen
-               WHERE excluded.seen > history.seen""",
-            (
-                (*self.scope, path, kind, seen.astimezone(UTC).isoformat())
-                for path, kind, seen in rows
-            ),
-        )
+        for batch in batched(rows, HISTORY_WINDOW):
+            self.db.executemany(
+                """INSERT INTO history VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(instance, server, path) DO UPDATE SET seen=excluded.seen
+                   WHERE excluded.seen > history.seen""",
+                (
+                    (*self.scope, path, kind, seen.astimezone(UTC).isoformat())
+                    for path, kind, seen in batch
+                ),
+            )
+            if self.indexed or self.mapped_through:
+                self.index_paths((path,) for path, _, _ in batch)
         self.db.commit()
 
-    def clear(self, kind, through):
+    def clear(self, kind):
+        where, args = self.conditions(kind, False)
+        through = datetime.fromisoformat(
+            self.db.execute(
+                f"SELECT MAX(seen) FROM history WHERE {where}", args
+            ).fetchone()[0]
+        )
         self.db.execute(
             "DELETE FROM history WHERE instance=? AND server=? AND (? IS NULL OR kind=?)",
             (*self.scope, kind, kind),
@@ -249,16 +351,18 @@ class HistoryStore:
             )
         self.db.commit()
 
-    def clear_paths(self, paths, cutoffs):
-        self.db.executemany(
-            "DELETE FROM history WHERE instance=? AND server=? AND path=?",
-            ((*self.scope, str(path)) for path in paths),
+        return through
+
+    def clear_paths(self, kind):
+        where, args = self.conditions(kind, True)
+        self.db.execute(
+            f"""INSERT OR REPLACE INTO cleared_paths
+                SELECT instance, server, digest(path), seen FROM history WHERE {where}""",
+            args,
         )
-        self.db.executemany(
-            "INSERT OR REPLACE INTO cleared_paths VALUES (?, ?, ?, ?)",
-            ((*self.scope, key, seen.isoformat()) for key, seen in cutoffs.items()),
-        )
+        self.db.execute(f"DELETE FROM history WHERE {where}", args)
         self.db.commit()
+        self.has_cleared_paths = True
 
     def remove(self, uid):
         self.db.execute("DELETE FROM task_logs WHERE instance=?", (uid,))
@@ -346,6 +450,15 @@ class History(QWidget):
         layout.addWidget(self.table)
         self.rows = {}
         self.mappings = {}
+        self.paged = False
+        self.offset = 0
+        self.more = False
+        self.store.db.create_function("mapped", 1, self.local_path)
+        self.store.db.create_function("matches_performer", 2, self.matches_path)
+        self.index_timer = QTimer(self)
+        self.index_timer.timeout.connect(self.index_batch)
+        self.table.verticalScrollBar().valueChanged.connect(self.browse)
+        header.sortIndicatorChanged.connect(self.sort_changed)
         self.filter.currentIndexChanged.connect(self.apply_filter)
         self.performer_filter.changed.connect(self.apply_filter)
         self.menu = QMenu(self)
@@ -358,6 +471,11 @@ class History(QWidget):
         self.table.customContextMenuRequested.connect(self.context_menu)
 
     def reset(self):
+        self.index_timer.stop()
+        self.store.reset_index()
+        self.paged = False
+        self.offset = 0
+        self.more = False
         self.table.clear()
         self.rows.clear()
         self.pending.clear()
@@ -372,10 +490,92 @@ class History(QWidget):
         self.uid = uid
         self.refresh_performers()
         self.cleared_through, rows = self.store.load(uid, url)
-        self.table.setSortingEnabled(False)
-        for path, kind, seen in rows:
-            self.add_row(kind, path, datetime.fromisoformat(seen))
-        self.table.setSortingEnabled(True)
+        self.paged = len(rows) > HISTORY_WINDOW
+        if self.paged and self.order() != (3, True):
+            self.show_page(0, 0)
+        else:
+            self.display(rows, 0, 0)
+
+    def local_path(self, server):
+        return mapped_path(folder_path(server), self.mappings) if self.mappings else ""
+
+    def matches_path(self, server, local):
+        return matches_performer((server, local), self.performer_filter.names)
+
+    def index_batch(self):
+        self.store.index_batch()
+        if self.store.indexed:
+            self.index_timer.stop()
+            self.show_page(0, 0)
+
+    def order(self):
+        header = self.table.header()
+        return (
+            header.sortIndicatorSection(),
+            header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder,
+        )
+
+    def sort_changed(self):
+        if self.paged:
+            self.show_page(0, 0)
+
+    def browse(self, value):
+        scroll = self.table.verticalScrollBar()
+        step = HISTORY_WINDOW // 2
+        if value == scroll.maximum() and self.more:
+            self.show_page(self.offset + step, value - step)
+        elif value == 0 and self.offset:
+            self.show_page(self.offset - step, step)
+
+    def show_page(self, offset, position):
+        if (
+            self.mappings
+            and not self.store.indexed
+            and (self.order()[0] == 2 or self.performer_filter.names)
+        ):
+            self.clear_button.setEnabled(False)
+            if not self.index_timer.isActive():
+                self.index_timer.start(1)
+            return
+        self.index_timer.stop()
+        rows = self.store.page(
+            *self.order(),
+            offset,
+            self.filter.currentData(),
+            bool(self.performer_filter.names),
+        )
+        self.display(rows, offset, position)
+
+    def display(self, rows, offset, position):
+        self.offset = offset
+        self.more = len(rows) > HISTORY_WINDOW
+        page = {
+            folder_path(server): (kind, server, datetime.fromisoformat(seen))
+            for server, kind, seen in rows[:HISTORY_WINDOW]
+        }
+        scroll = self.table.verticalScrollBar()
+        with QSignalBlocker(scroll):
+            selected = self.table.selectedItems()
+            if selected and not self.matches(selected[0]):
+                self.table.setCurrentItem(None)
+            self.table.setSortingEnabled(False)
+            for path in self.rows.keys() - page.keys():
+                item = self.rows[path]
+                if item.isSelected() and self.matches(item):
+                    continue
+                self.table.takeTopLevelItem(self.table.indexOfTopLevelItem(item))
+                del self.rows[path]
+            for path, (kind, server, seen) in page.items():
+                if path not in self.rows:
+                    self.add_row(kind, server, seen)
+                elif self.rows[path].seen != seen:
+                    self.rows[path].set_seen(seen)
+            self.table.setSortingEnabled(True)
+            self.table.doItemsLayout()
+            scroll.setValue(position)
+        self.clear_button.setEnabled(
+            any(not item.isHidden() for item in self.rows.values())
+        )
 
     def refresh_performers(self):
         self.performers_changed.emit(
@@ -384,35 +584,31 @@ class History(QWidget):
 
     def clear_history(self):
         # Stash replays recent log entries on each poll, including after a restart.
+        self.flush()
         kind = self.filter.currentData()
-        visible = [path for path, item in self.rows.items() if not item.isHidden()]
         if self.performer_filter.names:
-            cutoffs = {path_digest(path): self.rows[path].seen for path in visible}
-            self.store.clear_paths(
-                (self.rows[path].text(1) for path in visible), cutoffs
-            )
-            self.cleared_through.update(cutoffs)
+            self.store.clear_paths(kind)
         else:
-            through = max(self.rows[path].seen for path in visible)
-            self.store.clear(kind, through)
-            self.cleared_through[kind] = through
-        if kind is None and not self.performer_filter.names:
-            self.pending.clear()
-            self.table.clear()
-            self.rows.clear()
+            self.cleared_through[kind] = self.store.clear(kind)
+        self.table.setCurrentItem(None)
+        if self.paged:
+            self.show_page(0, 0)
         else:
+            visible = [path for path, item in self.rows.items() if not item.isHidden()]
             for path in visible:
-                self.pending.pop(path, None)
                 item = self.rows.pop(path)
                 self.table.takeTopLevelItem(self.table.indexOfTopLevelItem(item))
+        self.store.reset_index()
         self.clear_button.setEnabled(False)
 
     def set_mappings(self, mappings):
+        self.index_timer.stop()
+        self.store.reset_index()
         self.mappings = normalized_mappings(mappings)
         for path, item in self.rows.items():
             self.update_mapping(path, item)
         self.mappings_changed.emit()
-        if self.performer_filter.names:
+        if self.performer_filter.names or self.table.sortColumn() == 2:
             self.apply_filter()
 
     def update_mapping(self, path, item):
@@ -443,11 +639,16 @@ class History(QWidget):
                 continue
             item = self.rows.get(path)
             if item is None:
-                digest = path_digest(path)
-                if (
-                    digest in self.cleared_through
-                    and seen <= self.cleared_through[digest]
-                ):
+                if self.store.was_cleared(path, seen):
+                    continue
+                if self.paged or len(self.rows) >= HISTORY_WINDOW:
+                    self.paged = True
+                    if path not in self.pending:
+                        stored = self.store.stored_path(path, server)
+                        self.pending[path] = (stored, kind, seen)
+                    elif seen > self.pending[path][2]:
+                        stored, kind, _ = self.pending[path]
+                        self.pending[path] = (stored, kind, seen)
                     continue
                 item = self.add_row(kind, server, seen)
             elif seen > item.seen:
@@ -460,6 +661,8 @@ class History(QWidget):
         if self.pending:
             self.store.save(self.pending.values())
             self.pending.clear()
+            if self.paged:
+                self.show_page(self.offset, self.table.verticalScrollBar().value())
 
     def matches(self, item):
         if self.filter.currentData() not in (None, item.text(0)):
@@ -467,6 +670,9 @@ class History(QWidget):
         return self.performer_filter.matches(item, 1)
 
     def apply_filter(self):
+        if self.paged:
+            self.show_page(0, 0)
+            return
         for item in self.rows.values():
             hidden = not self.matches(item)
             if hidden and item.isSelected():
