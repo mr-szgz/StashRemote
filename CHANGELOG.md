@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-21
+
 ### Changed
 
 - Stash Logs displays up to 1,000 rows and updates changed rows while preserving selection and scroll position. History still receives the full feed.
