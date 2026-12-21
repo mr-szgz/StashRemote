@@ -6,6 +6,7 @@ from PySide6.QtCore import (
     QDateTime,
     QEvent,
     QModelIndex,
+    QSignalBlocker,
     QSize,
     QStringListModel,
     Qt,
@@ -382,6 +383,25 @@ class QuickTagScenes(QWidget):
         query_layout.setContentsMargins(0, 0, 0, 0)
         self.search = search_field(query_layout, "Search scenes", self.refresh)
         self.search.textChanged.connect(self.clear_results)
+        self.filter_key = f"instances/{host.instances.currentData()}/recentPathFilters"
+        self.path_filter = PerformerPicker()
+        self.path_filter.setPlaceholderText("Filter by path")
+        self.path_filter.setClearButtonEnabled(True)
+        self.fragments = QStringListModel(self)
+        self.suggestions = QCompleter(self.fragments, self)
+        self.suggestions.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.suggestions.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.path_filter.setCompleter(self.suggestions)
+        self.path_filter.clicked.connect(self.suggest_paths)
+        self.path_filter.textEdited.connect(self.suggest_paths)
+        self.path_filter.textChanged.connect(self.filter_paths)
+        # Enter can finish editing before the completer inserts its selection.
+        self.path_filter.editingFinished.connect(
+            self.remember_path, Qt.ConnectionType.QueuedConnection
+        )
+        self.suggestions.activated[str].connect(self.path_filter.setText)
+        self.suggestions.activated[str].connect(self.remember_path)
+        query_layout.addWidget(self.path_filter)
         layout.addWidget(self.query_panel)
         self.progress = QProgressBar()
         layout.addWidget(self.progress)
@@ -535,16 +555,56 @@ class QuickTagScenes(QWidget):
 
     def clear_results(self):
         self.serial += 1
+        self.visible_count = 0
         self.progress.hide()
         self.scenes.clear()
         self.status.clear()
         self.select_all.setEnabled(False)
         self.add.setEnabled(False)
 
+    def suggest_paths(self):
+        self.fragments.setStringList(
+            self.host.settings.value(self.filter_key, type=list)
+        )
+        self.suggestions.setCompletionPrefix(self.path_filter.text())
+        self.suggestions.complete()
+
+    def remember_path(self):
+        text = self.path_filter.text().strip()
+        if text:
+            settings = self.host.settings
+            recent = settings.value(self.filter_key, type=list)
+            limit = self.host.app_settings.recent_limit.value()
+            entries = [text, *(p for p in recent if p.casefold() != text.casefold())]
+            settings.setValue(self.filter_key, entries[:limit])
+
+    def filter_items(self, items):
+        needle = self.path_filter.text().casefold()
+        with QSignalBlocker(self.scenes):
+            for item in items:
+                visible = not needle or any(needle in p.casefold() for p in item.paths)
+                if not visible:
+                    item.setSelected(False)
+                item.setHidden(not visible)
+                self.visible_count += visible
+
+    def filter_paths(self):
+        current = self.scenes.currentItem()
+        selected = current and current.isSelected()
+        self.visible_count = 0
+        self.filter_items(
+            self.scenes.topLevelItem(i) for i in range(self.scenes.topLevelItemCount())
+        )
+        if selected and current.isHidden() and self.host.tabs.currentWidget() == self:
+            self.host.details.show_details([])
+        if self.progress.isHidden():
+            self.update_selection()
+
     def update_selection(self):
         selected = len(self.scenes.selectedItems())
         self.add.setEnabled(selected > 0)
-        total = self.scenes.topLevelItemCount()
+        total = self.visible_count
+        self.select_all.setEnabled(bool(total))
         self.status.setText(
             f"{selected} of {total} scenes selected" if total else "No matching scenes"
         )
@@ -581,6 +641,7 @@ class QuickTagScenes(QWidget):
                 item.setData(0, Qt.ItemDataRole.UserRole, scene["id"])
                 items.append(item)
             self.scenes.addTopLevelItems(items)
+            self.filter_items(items)
             loaded = self.scenes.topLevelItemCount()
             self.progress.setMaximum(result["count"])
             self.progress.setValue(loaded)
@@ -589,7 +650,6 @@ class QuickTagScenes(QWidget):
                 return
             self.progress.hide()
             self.scenes.setEnabled(True)
-            self.select_all.setEnabled(bool(loaded))
             self.update_selection()
 
         self.host.client.send(
@@ -604,6 +664,7 @@ class QuickTagScenes(QWidget):
         ids = [
             item.data(0, Qt.ItemDataRole.UserRole)
             for item in self.scenes.selectedItems()
+            if not item.isHidden()
         ]
         progress = self.progress
         progress.setRange(0, len(ids))

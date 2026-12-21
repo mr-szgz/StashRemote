@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import api
-from .profiles import MAX_RECENT_PERFORMERS, trim_recent_performers
+from .profiles import MAX_RECENT_PERFORMERS, trim_path_filters, trim_recent_performers
 from .tasks import SCAN_OPTIONS
 
 NOTIFICATION_SOUNDS = {"System beep": ""}
@@ -110,11 +110,12 @@ class ApplicationSettings(QWidget):
         self.recent_limit.setValue(
             settings.value("recentPerformerLimit", MAX_RECENT_PERFORMERS, type=int)
         )
-        form.addRow("Recent performer limit", self.recent_limit)
+        form.addRow("Recent performers and path filters limit", self.recent_limit)
 
         def set_limit(limit):
             settings.setValue("recentPerformerLimit", limit)
             trim_recent_performers(settings, limit)
+            trim_path_filters(settings, limit)
 
         self.recent_limit.valueChanged.connect(set_limit)
         self.clear_recent = QPushButton("Clear Recent Performers")

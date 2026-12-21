@@ -1126,6 +1126,99 @@ def test_independent_quick_tag_tabs(qtbot, task_window, monkeypatch):
     assert not window.quick_tags
 
 
+def test_quick_tag_path_filter(qtbot, task_window, monkeypatch, settings):
+    window, _, _ = task_window
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    pending = []
+    monkeypatch.setattr(window.client, "send", lambda *args: pending.append(args))
+    sam = {
+        "id": "8",
+        "name": "Sam",
+        "alias_list": [],
+        "disambiguation": None,
+        "image_path": None,
+    }
+    window.open_quick_tag(sam)
+    tag = window.tabs.currentWidget()
+    field = tag.path_filter
+    query = tag.search.text()
+
+    def deliver(uid, paths):
+        scene = {
+            "id": uid,
+            "created_at": TIME,
+            "files": [{"path": p} for p in paths],
+            "tags": [],
+            "performers": [],
+        }
+        pending.pop()[-1]({"findScenes": {"count": 2, "scenes": [scene]}})
+
+    deliver("1", ["/media/no.mp4"])
+    field.setText("/archive/2025")
+    assert tag.scenes.topLevelItem(0).isHidden()
+    deliver("2", ["/media/main.mp4", "/Archive/2025/second.mp4"])
+    tag.select_all.click()
+    assert len(tag.scenes.selectedItems()) == 1
+    assert tag.status.text() == "1 of 1 scenes selected"
+    field.clear()
+    tag.select_all.click()
+    assert len(tag.scenes.selectedItems()) == 2
+    qtbot.keyClicks(field, "/Archive/2025")
+    assert not settings.value(tag.filter_key, type=list)
+    field.editingFinished.emit()
+    qtbot.waitUntil(
+        lambda: settings.value(tag.filter_key, type=list) == ["/Archive/2025"]
+    )
+    assert not pending and tag.search.text() == query
+    tag.add.click()
+    assert pending.pop()[3]["ids"] == ("2",)
+
+
+def test_path_filter_recents(qtbot, task_window, settings):
+    window, _, _ = task_window
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    window.open_quick_tag(
+        {
+            "id": "8",
+            "name": "Sam",
+            "alias_list": [],
+            "disambiguation": None,
+            "image_path": None,
+        }
+    )
+    first = window.tabs.currentWidget()
+    qtbot.waitUntil(first.select_all.isEnabled)
+    window.app_settings.recent_limit.setValue(2)
+    for text in ("old", "/21", "/22"):
+        first.path_filter.setText(text)
+        first.path_filter.editingFinished.emit()
+        qtbot.waitUntil(
+            lambda text=text: settings.value(first.filter_key, type=list)[:1] == [text]
+        )
+    window.open_quick_tag(first.performer)
+    second = window.tabs.currentWidget()
+    qtbot.waitUntil(second.select_all.isEnabled)
+    field = second.path_filter
+    qtbot.mouseClick(field, Qt.MouseButton.LeftButton)
+    popup = second.suggestions.popup()
+    qtbot.waitUntil(popup.isVisible)
+    assert second.fragments.stringList() == ["/22", "/21"]
+    qtbot.keyClicks(field, "21")
+    assert popup.model().rowCount() == 1
+    popup.setCurrentIndex(popup.model().index(0, 0))
+    qtbot.keyClick(popup, Qt.Key.Key_Return)
+    assert field.text() == "/21"
+    assert first.path_filter.text() == "/22"
+    assert second.visible_count == 1
+    settings.sync()
+    reopened = QSettings(settings.fileName(), QSettings.Format.IniFormat)
+    assert reopened.value(first.filter_key, type=list) == ["/21", "/22"]
+    window.app_settings.clear_recent.click()
+    assert settings.value(first.filter_key, type=list) == ["/21", "/22"]
+
+
 def test_quick_tag_pending_search_on_close(qtbot, task_window, monkeypatch):
     window, _, _ = task_window
     performer = {

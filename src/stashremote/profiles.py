@@ -42,6 +42,16 @@ def trim_recent_performers(settings, limit):
         save_recent_performers(settings, uid, recent_performers(settings, uid)[:limit])
 
 
+def trim_path_filters(settings, limit):
+    settings.beginGroup("instances")
+    instances = settings.childGroups()
+    settings.endGroup()
+    for uid in instances:
+        key = f"instances/{uid}/recentPathFilters"
+        if settings.contains(key):
+            settings.setValue(key, settings.value(key, type=list)[:limit])
+
+
 class SessionSettings:
     """Keep this launch's settings and API keys in memory."""
 
@@ -123,6 +133,7 @@ def save_instance(settings, uid, url, key):
         settings.remove(path + "/credential")
     if settings.value(path + "/url") != url:
         settings.remove(path + "/recentPerformers")
+        settings.remove(path + "/recentPathFilters")
     settings.setValue(path + "/url", url)
     settings.setValue("current", uid)
 
