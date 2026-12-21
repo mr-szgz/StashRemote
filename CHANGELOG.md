@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-21
+
 ### Added
 
 - Added **Filter by path** to each **Quick Tag Scenes** tab. It checks every file in each scene locally and limits selection and tagging to visible results.
