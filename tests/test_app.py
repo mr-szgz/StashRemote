@@ -222,7 +222,8 @@ def server(request, directories, server_logs, file_delay):
                         if performers
                         else [],
                         "performers": [
-                            {"name": "Sam", "disambiguation": "UK"} for _ in performers
+                            {"id": pid, "name": "Sam", "disambiguation": "UK"}
+                            for pid in performers
                         ],
                     }
                     for uid, performers in cast.items()
@@ -1060,10 +1061,12 @@ def test_history_quick_tag(qtbot, settings, server, monkeypatch):
     assert [a.text() for a in menu.actions()] == ["Sam"]
     right_click("/media/Other")
     assert not menu.menuAction().isVisible()
+    assert not history.open_performer_menu.menuAction().isVisible()
     history.performer_filter.setCurrentIndex(1)
     right_click("/media/SAM and a smith")
     assert menu.menuAction().isVisible()
     assert menu.title() == "Quick Tag"
+    assert [a.data() for a in history.open_performer_menu.actions()] == [sam, alex]
     assert [a.text() for a in menu.actions()] == ["Sam", "Alex (UK)"]
     menu.actions()[1].trigger()
     tag = window.tabs.currentWidget()
@@ -2419,7 +2422,8 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
         "alias_list": ["A Smith"],
         "disambiguation": None,
     }
-    profiles.save_recent_performers(settings, "local", [alex])
+    sam = {"id": "8", "name": "Sam", "alias_list": [], "disambiguation": None}
+    profiles.save_recent_performers(settings, "local", [alex, sam])
     window = Window(settings)
     qtbot.addWidget(window)
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -2492,12 +2496,14 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
         "Copy Path…",
         "Open in Explorer",
         "Quick Tag",
+        "Open in Performers",
         "Refresh",
         "Copy Output",
         "Clear Output",
         "Follow",
     ]
     assert actions["Quick Tag"].menu().actions()[0].data() == alex
+    assert actions["Open in Performers"].menu().actions()[0].data() == alex
     server_copy, mapped_copy = actions["Copy Path…"].menu().actions()
     assert server_copy.text() == "Copy Server Path"
     assert mapped_copy.text() == "Copy Mapped Path"
@@ -2509,6 +2515,7 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
     )
     actions = right_click(1)
     assert "Quick Tag" not in actions
+    assert "Open in Performers" not in actions
     choices = actions["Open in Explorer"].menu().actions()
     assert len(choices) == 2
     choices[1].trigger()
@@ -2537,6 +2544,12 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
     assert not logs.topLevelItem(1).isHidden()
     assert first.text(local_column) == r"D:\Alex\A Smith.mp4"
     assert right_click(1)["Quick Tag"].menu().actions()[0].data() == alex
+    history.set_mappings({"/media": "D:/Sam"})
+    for action in ("Quick Tag", "Open in Performers"):
+        assert [a.data() for a in right_click(0)[action].menu().actions()] == [
+            alex,
+            sam,
+        ]
     history.set_mappings({})
     assert logs.topLevelItem(1).isHidden()
     window.app_settings.clear_recent.click()
@@ -4981,3 +4994,66 @@ def test_draft_batch_selection(qtbot, task_window, navigate, indices):
         row = tree.topLevelItem(i)
         assert row.text(2) == str(11 + n)
         assert tasks.config_for(row.task | {"id": str(11 + n)})["paths"] == paths[n]
+
+
+def test_details_performer_links(qtbot, settings, server, monkeypatch):
+    profiles.save_instance(settings, "local", server[0], "")
+    people = [
+        {
+            "id": "82",
+            "name": "Sam",
+            "alias_list": ["Samuel", "Sammy"],
+            "disambiguation": None,
+        },
+        {"id": "7", "name": "Alex", "alias_list": ["Lex"], "disambiguation": "UK"},
+    ]
+    profiles.save_recent_performers(settings, "local", people)
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.log_poll.isActive)
+    dock = window.details
+    tree = dock.properties
+    monkeypatch.setattr(dock.performer_menu, "popup", Mock())
+
+    def preview():
+        dock.show_details([("Server Path", "/Samuel/SAMMY-Lex.mp4")])
+        assert [tree.topLevelItem(i).text(1) for i in (1, 2, 3)] == [
+            "2",
+            "Sam",
+            "Alex (UK)",
+        ]
+
+    preview()
+    tree.setCurrentItem(tree.topLevelItem(2))
+    dock.path_context_menu(tree.visualItemRect(tree.topLevelItem(1)).center())
+    assert [a.text() for a in dock.performer_menu.actions()] == [
+        "Quick Tag",
+        "Open in Performers",
+    ]
+    assert [a.text() for a in dock.performer_menu.actions()[1].menu().actions()] == [
+        "Sam",
+        "Alex (UK)",
+    ]
+    dock.path_context_menu(tree.visualItemRect(tree.topLevelItem(3)).center())
+    dock.performer_menu.actions()[0].trigger()
+    tag = window.tabs.currentWidget()
+    assert tag.performer == people[1]
+    qtbot.waitUntil(tag.select_all.isEnabled)
+    page = window.performers
+    for person in people:
+        page.search.setText("Excluded")
+        preview_rows = [("File", "/Samuel/SAMMY-Lex.mp4")]
+        dock.show_details(preview_rows, cast=[people[0]])
+        assert tree.topLevelItemCount() == 4
+        tree.itemClicked.emit(tree.topLevelItem(2 + people.index(person)), 1)
+        assert window.tabs.currentWidget() == page
+        qtbot.waitUntil(lambda: bool(page.grid.selectedItems()))
+        assert (
+            page.grid.currentItem().data(Qt.ItemDataRole.UserRole)["id"] == person["id"]
+        )
+    dock.show_details([("File", "/sam.mp4")])
+    assert tree.topLevelItem(1).text(0) == "Performer"
+    dock.show_details([("File", "/other.mp4")])
+    assert tree.topLevelItemCount() == 1

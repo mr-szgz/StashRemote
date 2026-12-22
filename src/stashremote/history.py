@@ -480,6 +480,7 @@ class History(QWidget):
     performers_changed = Signal(list)
     mappings_changed = Signal()
     quick_tag_requested = Signal(dict)
+    open_performer_requested = Signal(dict)
 
     def __init__(self, settings):
         super().__init__()
@@ -535,6 +536,10 @@ class History(QWidget):
         self.quick_tag_menu = self.menu.addMenu("Quick Tag")
         self.quick_tag_menu.triggered.connect(
             lambda action: self.quick_tag_requested.emit(action.data())
+        )
+        self.open_performer_menu = self.menu.addMenu("Open in Performers")
+        self.open_performer_menu.triggered.connect(
+            lambda action: self.open_performer_requested.emit(action.data())
         )
         self.follow = Follow(self.table, self.menu, self.follow_latest)
         controls.addWidget(self.follow)
@@ -774,12 +779,19 @@ class History(QWidget):
 
     def prepare_path_actions(self, paths):
         local = self.path_actions.prepare(paths, self.mappings)
-        names = [*paths, *local]
-        menu = self.quick_tag_menu
-        menu.clear()
+        matches = self.matching_performers([*paths, *local])
+        for menu in (self.quick_tag_menu, self.open_performer_menu):
+            menu.clear()
+            for performer in matches.values():
+                menu.addAction(performer_label(performer).replace("&", "&&")).setData(
+                    performer
+                )
+            menu.menuAction().setVisible(bool(matches))
+
+    def matching_performers(self, names):
+        matches = {}
         for index in range(1, self.performer_filter.count()):
             performer = self.performer_filter.itemData(index)
             if matches_performer(names, performer_names(performer)):
-                label = performer_label(performer).replace("&", "&&")
-                menu.addAction(label).setData(performer)
-        menu.menuAction().setVisible(not menu.isEmpty())
+                matches[performer["id"]] = performer
+        return matches

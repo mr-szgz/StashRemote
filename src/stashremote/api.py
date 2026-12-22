@@ -54,7 +54,7 @@ query UntaggedScenes($q: String!, $performer: ID!, $page: Int!) {
       created_at
       files { path }
       tags { name }
-      performers { name disambiguation }
+      performers { id name disambiguation }
     }
   }
 }

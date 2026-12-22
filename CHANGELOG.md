@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Details links matching recent performers by name or alias across server and mapped paths. Click a name to select the performer or right-click to open Quick Tag.
+- Stash Logs, Task Logs and History now offer **Open in Performers** alongside **Quick Tag** for each match.
+
 ## [0.42.0] - 2026-12-22
 
 ### Added

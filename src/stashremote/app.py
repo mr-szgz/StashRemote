@@ -144,6 +144,7 @@ class LogPanel(QWidget):
         self.menu.addMenu(history.path_actions.copy)
         self.menu.addAction(history.path_actions.open)
         self.menu.addMenu(history.quick_tag_menu)
+        self.menu.addMenu(history.open_performer_menu)
         for button in (
             self.refresh_output,
             self.copy_output,
@@ -467,6 +468,8 @@ class DetailsDock(QDockWidget):
         self.worker.setMaxThreadCount(1)
         self.preview_ready.connect(self.show_preview)
         self.properties = PropertyList()
+        self.performer_menu = QMenu(self.properties)
+        self.properties.itemClicked.connect(self.follow_performer)
         self.path_menu = QMenu(self.properties)
         self.path_actions = PathActions(self.path_menu)
         self.properties.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -476,11 +479,37 @@ class DetailsDock(QDockWidget):
         splitter.setSizes([200, 300])
         self.media.hide()
 
+    def follow_performer(self, item, column):
+        performer = item.data(1, Qt.ItemDataRole.UserRole)
+        if column == 1 and performer:
+            self.host.open_performer(performer)
+
     def path_context_menu(self, point):
         item = self.properties.itemAt(point)
         if item is None:
             return
         label, value = item.text(0), item.text(1)
+        performer = item.data(1, Qt.ItemDataRole.UserRole)
+        if performer or (label == "Performers" and self.matches):
+            menu = self.performer_menu
+            menu.clear()
+            for title, callback in (
+                ("Quick Tag", self.host.open_quick_tag),
+                ("Open in Performers", self.host.open_performer),
+            ):
+                if performer:
+                    menu.addAction(
+                        title, lambda checked=False, fn=callback: fn(performer)
+                    )
+                else:
+                    choices = menu.addMenu(title)
+                    for match in self.matches.values():
+                        choices.addAction(
+                            performer_label(match).replace("&", "&&"),
+                            lambda checked=False, fn=callback, p=match: fn(p),
+                        )
+            menu.popup(self.properties.viewport().mapToGlobal(point))
+            return
         field, _, number = label.partition(" ")
         paths = {}
         if label in ("Server Path", "Mapped Path"):
@@ -568,14 +597,62 @@ class DetailsDock(QDockWidget):
                 lambda data: load(data["findPerformer"]["image_path"]),
             )
 
-    def show_details(self, rows, local="", history=None, *, group=None, performer=None):
+    def show_details(
+        self,
+        rows,
+        local="",
+        history=None,
+        *,
+        group=None,
+        performer=None,
+        paths=(),
+        cast=None,
+    ):
         self.property_group = group
-        self.rows = rows
+        self.links = {}
+        self.rows = list(rows)
         self.server_paths = (
             {history[1]: history[0]}
             if history
             else {path: "Folder" for label, path in rows if label == "Server Path"}
         )
+        sources = set(paths) | set(self.server_paths)
+        for label, value in rows:
+            field, _, number = label.partition(" ")
+            if field in ("Path", "File") and (not number or number.isdecimal()):
+                sources.add(value)
+        if group:
+            sources.update(
+                path
+                for message in group[2]
+                for _, path in log_paths(message, include_parents=False)
+            )
+        names = [
+            *sources,
+            local,
+            *(
+                mapped_path(folder_path(path), self.host.history.mappings)
+                for path in sources
+            ),
+        ]
+        self.matches = (
+            self.host.history.matching_performers(names) if sources or local else {}
+        )
+        if self.matches or cast is not None:
+            people = (
+                {p["id"]: performer_label(p) for p in cast} if cast is not None else {}
+            )
+            for uid, match in self.matches.items():
+                people.setdefault(uid, performer_label(match))
+            start = len(rows) + int(len(people) > 1)
+            self.links = {
+                start + i: self.matches[uid]
+                for i, uid in enumerate(people)
+                if uid in self.matches
+            }
+            self.rows.extend(
+                list_rows("Performer", "Performers", list(people.values()))
+            )
         key = (local, history, self.host.dates if local else None, performer)
         if self.selection_key != key:
             self.selection_key = key
@@ -672,6 +749,14 @@ class DetailsDock(QDockWidget):
             rows.append(("Mapped Path", self.local_path))
             rows.extend(self.local_rows)
         self.properties.set_rows(rows, self.property_group)
+        for i in range(len(rows)):
+            item = self.properties.topLevelItem(i)
+            link = self.links.get(i)
+            item.setData(1, Qt.ItemDataRole.UserRole, link)
+            font = item.font(1)
+            if font.underline() != bool(link):
+                font.setUnderline(bool(link))
+                item.setFont(1, font)
 
     def show_job(self, item, task):
         job = item.job
@@ -900,6 +985,7 @@ class Window(QMainWindow):
                 source = self.activity_tabs.indexOf(activity_pages[title])
                 self.activity_tabs.tabBar().moveTab(source, index)
         self.history.quick_tag_requested.connect(self.open_quick_tag)
+        self.history.open_performer_requested.connect(self.open_performer)
         self.activity_selection = None
         for tree in (
             self.queue,
@@ -1078,6 +1164,11 @@ class Window(QMainWindow):
                 self.refresh()
 
         advance()
+
+    def open_performer(self, performer):
+        self.performers.search.clear()
+        self.performers.refresh(select_id=performer["id"])
+        self.performers_action.trigger()
 
     def open_quick_tag(self, performer=None):
         page = QuickTagScenes(self)
@@ -1767,11 +1858,13 @@ class Window(QMainWindow):
                     [("Type", kind), ("Server Path", path)],
                     local,
                     (kind, path, item.text(0)),
+                    paths=item.paths,
                 )
                 return
             header = self.activity_selection.headerItem()
             self.details.show_details(
-                [(header.text(i), item.text(i)) for i in range(item.server_column)]
+                [(header.text(i), item.text(i)) for i in range(item.server_column)],
+                paths=item.paths,
             )
             return
         page = self.tabs.currentWidget()
@@ -1794,8 +1887,8 @@ class Window(QMainWindow):
                         ),
                         *list_rows("File", "Files", item.paths),
                         *list_rows("Tag", "Tags", item.tags),
-                        *list_rows("Performer", "Performers", item.performers),
-                    ]
+                    ],
+                    cast=item.performers,
                 )
                 return
             if page.performer is not None:

@@ -117,6 +117,7 @@ def set_controls_enabled(page, enabled):
         host.menuBar(),
         host.performers.menu,
         host.history.quick_tag_menu,
+        host.history.open_performer_menu,
     )
 
     for control in controls:
@@ -633,7 +634,11 @@ class QuickTagScenes(QWidget):
                 tags = [tag["name"] for tag in scene["tags"]]
                 performers = [performer_label(p) for p in scene["performers"]]
                 item = QTreeWidgetItem()
-                item.paths, item.tags, item.performers = paths, tags, performers
+                item.paths, item.tags, item.performers = (
+                    paths,
+                    tags,
+                    scene["performers"],
+                )
                 item.setData(1, Qt.ItemDataRole.DisplayRole, added.toLocalTime())
                 for column, values in ((0, paths), (2, tags), (3, performers)):
                     item.setText(column, list_summary(values))
