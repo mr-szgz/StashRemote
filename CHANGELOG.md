@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-22
+
 ### Added
 
 - Select multiple ready drafts with Ctrl or Shift and queue them together in display order. Each draft keeps its settings and job ID.
