@@ -358,7 +358,8 @@ class Tasks(QWidget):
         item = self.drafts.itemAt(position)
         if item is None:
             return
-        self.drafts.setCurrentItem(item)
+        if not item.isSelected():
+            self.drafts.setCurrentItem(item)
         self.menu.clear()
         for button in (self.edit_button, self.duplicate_button, self.delete_button):
             action = self.menu.addAction(button.text(), button.click)

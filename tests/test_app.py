@@ -4953,7 +4953,7 @@ def test_details_only_fetches_latest_selection(qtbot, settings, monkeypatch):
 
 @pytest.mark.parametrize("navigate", [True, False])
 @pytest.mark.parametrize("indices", [(2,), (0, 2, 3)])
-def test_queue_selection(qtbot, task_window, navigate, indices):
+def test_draft_batch_selection(qtbot, task_window, navigate, indices):
     window, requests, open_dialog = task_window
     tasks = window.tasks
     for path in ("/media", "/archive", "/other", "/media/subfolder"):
