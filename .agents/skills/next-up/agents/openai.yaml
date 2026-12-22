@@ -1,0 +1,4 @@
+interface:
+  display_name: "Next Up"
+  short_description: "Find Linear issues to implement together next"
+  default_prompt: "$next-up ok. go check linear for the next set of issues we can implement together."
