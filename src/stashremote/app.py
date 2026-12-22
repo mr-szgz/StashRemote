@@ -275,6 +275,8 @@ def elapsed_text(seconds):
 
 
 class RunningTask(QWidget):
+    clicked = Signal()
+
     def __init__(self):
         super().__init__()
         row = QHBoxLayout(self)
@@ -284,17 +286,40 @@ class RunningTask(QWidget):
         self.log.setTextFormat(Qt.TextFormat.PlainText)
         self.log.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.elapsed = QLabel()
+        row.setSpacing(0)
         row.addWidget(self.bar, 1)
-        row.addWidget(self.log, 2)
-        row.addWidget(self.elapsed)
+        right = QHBoxLayout()
+        right.setContentsMargins(
+            self.style().pixelMetric(QStyle.PixelMetric.PM_LayoutHorizontalSpacing),
+            0,
+            0,
+            0,
+        )
+        right.addWidget(self.log, 1)
+        right.addWidget(self.elapsed)
+        row.addLayout(right, 1)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        for widget in (self.bar, self.log, self.elapsed):
+            widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.started = None
         self.hide()
 
-    def track(self, jobs):
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
+            self.clicked.emit()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def track(self, jobs, *, stash_entry=None):
         running = [job for job in jobs if job["status"] == "RUNNING"]
         if not running:
             self.hide()
             self.started = None
+            self.run = None
+            self.stash_entry = None
+            self.message = ""
             self.bar.reset()
             self.log.clear()
             self.elapsed.clear()
@@ -309,7 +334,14 @@ class RunningTask(QWidget):
             self.bar.setRange(0, 1000)
             self.bar.setValue(round(progress * 1000))
             self.bar.setFormat(f"{progress:.1%}")
-        self.log.setText(job["subTasks"][-1] if job["subTasks"] else "")
+        self.run = job["id"], job["addTime"]
+        self.stash_entry = stash_entry
+        if stash_entry is None:
+            self.message = job["subTasks"][-1] if job["subTasks"] else ""
+        else:
+            entry, _ = stash_entry
+            self.message = entry[2]
+        self.log.setText(" ".join(self.message.splitlines()))
         self.tick(datetime.now(UTC))
         self.show()
 
@@ -894,6 +926,7 @@ class Window(QMainWindow):
         self.settings_button.clicked.connect(self.open_settings)
         row.addWidget(self.settings_button)
         self.running_task = RunningTask()
+        self.running_task.clicked.connect(self.reveal_running_task)
         controls.addWidget(self.running_task)
         self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.instance_dock)
         self.instances_page = Instances(self)
@@ -1621,10 +1654,39 @@ class Window(QMainWindow):
                 self.queue.setFocus()
                 return
         self.queue.setCurrentItem(None)
+        self.show_task_run(run)
+
+    def reveal_running_task(self):
+        tracker = self.running_task
+        if tracker.stash_entry is not None:
+            panel = self.stash_output
+            panel.performer_filter.setCurrentIndex(0)
+            self.show_activity_log(panel)
+            for index, entry in enumerate(self.log_snapshot):
+                if entry == tracker.stash_entry:
+                    self.select_log_entry(panel.logs, panel.logs.topLevelItem(index))
+                    break
+        else:
+            self.show_task_run(tracker.run)
+            logs = self.task_output.logs
+            for index in range(logs.topLevelItemCount()):
+                item = logs.topLevelItem(index)
+                if item.run == tracker.run and item.text(3) == tracker.message:
+                    self.select_log_entry(logs, item)
+                    break
+
+    def select_log_entry(self, logs, item):
+        logs.setCurrentItem(item, item.server_column - 1)
+        logs.scrollToItem(item)
+
+    def show_task_run(self, run):
         panel = self.task_output
         panel.performer_filter.setCurrentIndex(0)
         panel.filter_run(run)
         self.load_task_logs()
+        self.show_activity_log(panel)
+
+    def show_activity_log(self, panel):
         self.activity_tabs.setCurrentWidget(panel)
         self.activity.show()
         self.activity.raise_()

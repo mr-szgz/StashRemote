@@ -5057,3 +5057,59 @@ def test_details_performer_links(qtbot, settings, server, monkeypatch):
     assert tree.topLevelItem(1).text(0) == "Performer"
     dock.show_details([("File", "/other.mp4")])
     assert tree.topLevelItemCount() == 1
+
+
+def test_running_task_width(task_window, qtbot):
+    window, _, _ = task_window
+    tracker = window.running_task
+    tracker.setParent(None)
+    qtbot.addWidget(tracker)
+    tracker.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    current = job("44", "RUNNING")
+    for width in (280, 501, 1200):
+        tracker.resize(width, 32)
+        geometry = []
+        for message in (
+            "",
+            "Short",
+            "Reading /media/" + "large folder/" * 150 + "file.mp4",
+        ):
+            tracker.track([current | {"subTasks": [message]}])
+            tracker.layout().activate()
+            assert tracker.width() == width
+            assert tracker.bar.width() * 2 >= width
+            assert tracker.elapsed.width() >= tracker.elapsed.sizeHint().width()
+            assert tracker.elapsed.geometry().right() == width - 1
+            geometry.append((tracker.bar.geometry(), tracker.elapsed.geometry()))
+        assert geometry[0] == geometry[1] == geometry[2]
+
+
+def test_running_task_click(task_window, qtbot):
+    window, _, _ = task_window
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    window.log_poll.stop()
+    tracker = window.running_task
+    message = "Reading /media/" + "long folder/" * 70 + "file.mp4"
+    jobs = [
+        job(uid, "RUNNING") | {"subTasks": ["prior", message]} for uid in ("41", "42")
+    ]
+    previous = jobs[0] | {"addTime": "2025-12-31T10:20:00Z", "status": "FINISHED"}
+    window.observe_tasks([*jobs, previous])
+    for target in (tracker.log, tracker.bar):
+        window.update_running_tasks(jobs)
+        window.activity.hide()
+        qtbot.mouseClick(target, Qt.MouseButton.LeftButton)
+        panel = window.task_output
+        assert window.activity.isVisible()
+        assert window.activity_tabs.currentWidget() == panel
+        assert panel.run == (jobs[0]["id"], TIME)
+        item = panel.logs.currentItem()
+        assert item.isSelected() and item.run == panel.run
+        assert item.text(3) == message
+        jobs.pop(0)
+    window.show_logs([{"time": TIME, "level": "Info", "message": message}] * 2)
+    tracker.track([job("42", "RUNNING")], stash_entry=window.log_snapshot[1])
+    qtbot.mouseClick(tracker, Qt.MouseButton.LeftButton)
+    assert window.activity_tabs.currentWidget() == window.stash_output
+    assert window.stash_output.logs.topLevelItem(1).isSelected()

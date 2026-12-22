@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Click the running task in the Instance dock to show Activity and select the matching log entry for that run.
+
+### Changed
+
+- The progress bar uses at least half the running task row. Long messages stay on one line and leave the elapsed time visible.
+
 ## [0.43.0] - 2026-12-22
 
 ### Added
