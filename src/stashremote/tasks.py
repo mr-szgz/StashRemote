@@ -278,7 +278,7 @@ class Tasks(QWidget):
         self.host = window
         self.settings = window.settings
         self.sent = {}
-        self.pending = None
+        self.pending = {}
         layout = QVBoxLayout(self)
         grid = QGridLayout()
         layout.addLayout(grid)
@@ -304,6 +304,7 @@ class Tasks(QWidget):
         )
         layout.addWidget(self.show_server)
         self.drafts = QTreeWidget()
+        self.drafts.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.drafts.setRootIsDecorated(False)
         self.drafts.setHeaderLabels(["Task", "Paths"])
         self.drafts.itemDoubleClicked.connect(self.edit)
@@ -322,6 +323,9 @@ class Tasks(QWidget):
         self.queue_button = QPushButton("Queue")
         self.queue_button.clicked.connect(self.queue_selected)
         actions = QHBoxLayout()
+        self.auto_queue = QCheckBox("Automatically move to the Queue tab")
+        self.auto_queue.setChecked(True)
+        actions.addWidget(self.auto_queue)
         actions.addStretch()
         actions.addWidget(self.edit_button)
         actions.addWidget(self.duplicate_button)
@@ -335,15 +339,19 @@ class Tasks(QWidget):
 
     def selection(self):
         items = self.drafts.selectedItems()
-        sent = bool(items and items[0].text(2))
+        sent = bool(len(items) == 1 and items[0].text(2))
         self.edit_button.setText("View task settings..." if sent else "Edit")
         self.duplicate_button.setEnabled(len(items) == 1)
         self.delete_button.setEnabled(len(items) == 1)
         self.edit_button.setEnabled(
-            sent or bool(items and items[0].text(0) not in api.TASKS)
+            sent or bool(len(items) == 1 and items[0].text(0) not in api.TASKS)
         )
         self.queue_button.setEnabled(
-            bool(items) and not sent and items[0].data(1, Qt.ItemDataRole.UserRole)
+            bool(items)
+            and all(
+                not item.text(2) and item.data(1, Qt.ItemDataRole.UserRole)
+                for item in items
+            )
         )
 
     def task_menu(self, position):
@@ -382,47 +390,69 @@ class Tasks(QWidget):
             else f"Delete the {item.text(0)} draft?"
         )
         if self.confirm_delete("Delete task", question):
-            if self.pending and self.pending[0] == path:
-                self.pending = None
+            if "jobId" in item.task and item.task["jobId"] in self.pending:
+                del self.pending[item.task["jobId"]]
             self.settings.remove(path)
             self.settings.sync()
             self.load(self.host.instances.currentData())
 
     def queue_selected(self):
-        item = self.drafts.currentItem()
-        path = f"{self.group}/{item.data(0, Qt.ItemDataRole.UserRole)}"
-        draft = json.loads(self.settings.value(path))
-        title = draft["title"]
-        operation = TASKS[title]
-        if (
-            operation == api.CLEAN_GENERATED
-            and not draft["checks"]["dryRun"]
-            and not self.confirm_delete(title, "Delete orphaned generated files?")
+        batch = []
+        for item in sorted(
+            self.drafts.selectedItems(), key=self.drafts.indexOfTopLevelItem
         ):
-            return
-        variables = {} if title in api.TASKS else {"input": task_options(draft)}
-        self.host.mutate(operation, variables, draft_path=path)
+            draft = item.task
+            title = draft["title"]
+            operation = TASKS[title]
+            if (
+                operation == api.CLEAN_GENERATED
+                and not draft["checks"]["dryRun"]
+                and not self.confirm_delete(title, "Delete orphaned generated files?")
+            ):
+                return
+            variables = {} if title in api.TASKS else {"input": task_options(draft)}
+            batch.append((item, operation, variables))
 
-    def mark_sent(self, path, job_id):
-        task = json.loads(self.settings.value(path))
+        def submit():
+            item, operation, variables = batch.pop(0)
+
+            def received(data):
+                job_id = next(iter(data.values()))
+                if job_id:
+                    self.mark_sent(item, job_id)
+                if batch:
+                    submit()
+                elif self.auto_queue.isChecked() and job_id:
+                    self.host.task_type.setCurrentIndex(0)
+                    self.host.tabs.setCurrentWidget(self.host.queue_page)
+                else:
+                    self.host.refresh_queue()
+
+            self.host.mutate(operation, variables, on_result=received)
+
+        submit()
+
+    def mark_sent(self, item, job_id):
+        path = f"{self.group}/{item.data(0, Qt.ItemDataRole.UserRole)}"
+        task = item.task
         task["jobId"] = job_id
-        self.pending = path, task
+        self.pending[job_id] = path, task
         self.settings.setValue(path, json.dumps(task))
         self.settings.sync()
-        self.load(self.host.instances.currentData())
+        if self.show_server.isChecked():
+            item.setText(2, job_id)
+            self.selection()
+        else:
+            self.drafts.takeTopLevelItem(self.drafts.indexOfTopLevelItem(item))
 
     def match_queue(self, jobs):
-        if self.pending is None:
-            return
-        path, task = self.pending
-        self.pending = None
         for job in jobs:
-            if job["id"] == task["jobId"]:
+            if job["id"] in self.pending:
+                path, task = self.pending.pop(job["id"])
                 task["addTime"] = job["addTime"]
                 self.settings.setValue(path, json.dumps(task))
                 self.settings.sync()
                 self.sent[job["id"], job["addTime"]] = task
-                break
 
     def config_for(self, job):
         return self.sent.get((job["id"], job["addTime"]))
@@ -472,6 +502,9 @@ class Tasks(QWidget):
         return draft
 
     def load(self, uid, selected=None):
+        keys = {
+            i.data(0, Qt.ItemDataRole.UserRole) for i in self.drafts.selectedItems()
+        }
         self.group = f"instances/{uid}/drafts"
         self.sent.clear()
         self.drafts.clear()
@@ -508,6 +541,8 @@ class Tasks(QWidget):
             item.setData(1, Qt.ItemDataRole.UserRole, ready)
             if key == selected:
                 self.drafts.setCurrentItem(item)
+            elif selected is None and key in keys:
+                item.setSelected(True)
         self.settings.endGroup()
         self.drafts.resizeColumnToContents(0)
         if show:
@@ -515,8 +550,8 @@ class Tasks(QWidget):
         self.selection()
 
     def edit(self):
-        item = self.drafts.currentItem()
         if self.edit_button.isEnabled():
+            item = self.drafts.selectedItems()[0]
             key = item.data(0, Qt.ItemDataRole.UserRole)
             if item.text(2):
                 self.view(json.loads(self.settings.value(f"{self.group}/{key}")))

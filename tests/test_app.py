@@ -314,8 +314,9 @@ def server(request, directories, server_logs, file_delay):
                     data[f"folder{i}"] = {"folders": [] if path == "/new" else [folder]}
                     data[f"files{i}"] = {"count": 3 if path == "/media" else 0}
             elif query == api.CLEAN:
-                data = {"metadataClean": "11"}
-                jobs.append(job("11", "READY") | {"description": "Cleaning..."})
+                jid = str(11 + sum(j["description"] == "Cleaning..." for j in jobs))
+                data = {"metadataClean": jid}
+                jobs.append(job(jid, "READY") | {"description": "Cleaning..."})
             elif query == api.CLEAN_GENERATED:
                 data = {"metadataCleanGenerated": "12"}
             elif query == api.LOGS:
@@ -4948,3 +4949,35 @@ def test_details_only_fetches_latest_selection(qtbot, settings, monkeypatch):
     assert not dock.server_rows
     assert not dock.loading_details
     assert send.call_count == 3
+
+
+@pytest.mark.parametrize("navigate", [True, False])
+@pytest.mark.parametrize("indices", [(2,), (0, 2, 3)])
+def test_queue_selection(qtbot, task_window, navigate, indices):
+    window, requests, open_dialog = task_window
+    tasks = window.tasks
+    for path in ("/media", "/archive", "/other", "/media/subfolder"):
+        dialog = open_dialog(1)
+        dialog.scope.setCurrentIndex(1)
+        dialog.check_path(path)
+        dialog.submit.click()
+    tasks.auto_queue.setChecked(navigate)
+    assert window.tabs.currentWidget() == tasks
+    tree = tasks.drafts
+    tree.clearSelection()
+    for i in reversed(indices):
+        tree.topLevelItem(i).setSelected(True)
+    tasks.show_server.click()
+    assert len(tree.selectedItems()) == len(indices)
+    assert tasks.delete_button.isEnabled() == (len(indices) == 1)
+    paths = [tree.topLevelItem(i).task["paths"] for i in indices]
+    tasks.queue_button.click()
+    qtbot.waitUntil(window.poll.isActive)
+    assert [v["input"]["paths"] for _, _, q, v in requests if q == api.CLEAN] == paths
+    assert window.tabs.currentWidget() == (window.queue_page if navigate else tasks)
+    assert not tasks.queue_button.isEnabled()
+    assert tree.topLevelItem(1).text(2) == ""
+    for n, i in enumerate(indices):
+        row = tree.topLevelItem(i)
+        assert row.text(2) == str(11 + n)
+        assert tasks.config_for(row.task | {"id": str(11 + n)})["paths"] == paths[n]

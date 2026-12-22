@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Select multiple ready drafts with Ctrl or Shift and queue them together in display order. Each draft keeps its settings and job ID.
+- Clear **Automatically move to the Queue tab** to stay on Tasks after submitting drafts.
+
 ## [0.41.1] - 2026-12-22
 
 ### Fixed

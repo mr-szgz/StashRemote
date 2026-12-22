@@ -1306,7 +1306,7 @@ class Window(QMainWindow):
         with QSignalBlocker(self.tabs):
             for page in self.quick_tags.copy():
                 self.close_quick_tag(page)
-        self.tasks.pending = None
+        self.tasks.pending.clear()
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
         self.log_snapshot = ()
@@ -1926,7 +1926,7 @@ class Window(QMainWindow):
         ):
             self.mutate(*api.cancel_jobs(ids))
 
-    def mutate(self, query, variables, *, draft_path=None, on_saved=None):
+    def mutate(self, query, variables, *, on_result=None, on_saved=None):
         self.poll.stop()
         self.queue_serial += 1
         self.serial += 1
@@ -1941,10 +1941,8 @@ class Window(QMainWindow):
             self.menuBar().setEnabled(True)
             if on_saved:
                 on_saved()
-            elif draft_path and any(data.values()):
-                self.tasks.mark_sent(draft_path, next(iter(data.values())))
-                self.task_type.setCurrentIndex(0)
-                self.tabs.setCurrentWidget(self.queue_page)
+            elif on_result:
+                on_result(data)
             else:
                 self.refresh()
 
