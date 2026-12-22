@@ -460,6 +460,7 @@ class DetailsDock(QDockWidget):
         self.local_path = ""
         self.host = parent
         self.selection_key = None
+        self.loading_details = False
         self.serial = 0
         self.local_ready.connect(self.show_local)
         self.worker = QThreadPool(self)
@@ -517,12 +518,35 @@ class DetailsDock(QDockWidget):
             performer=performer,
         )
 
+    def request_selection(self):
+        # The current selection is also the only pending lookup. A slow
+        # server must not accumulate requests for every row we pass.
+        if self.loading_details:
+            return
+        _, history, _, performer = self.selection_key
+        if history or performer:
+            self.loading_details = True
+            if history:
+                kind, path, _ = history
+                self.request_server(self.serial, kind, path)
+            else:
+                self.request_portrait(performer)
+
+    def finish_lookup(self, serial):
+        self.loading_details = False
+        if serial != self.serial:
+            self.request_selection()
+            return False
+        return True
+
     def request_portrait(self, performer):
         serial = self.serial
         client = self.host.client
         url, key = self.host.instances.currentText(), self.host.key
 
         def display(data):
+            if not self.finish_lookup(serial):
+                return
             image = QImage.fromData(data)
             if not image.isNull():
                 self.show_preview(serial, image)
@@ -530,6 +554,8 @@ class DetailsDock(QDockWidget):
         def load(path):
             if serial == self.serial and path:
                 client.portrait(url, key, path, display)
+            else:
+                self.finish_lookup(serial)
 
         if "image_path" in performer:
             load(performer["image_path"])
@@ -567,11 +593,7 @@ class DetailsDock(QDockWidget):
             if self.video is None or self.video.isHidden():
                 self.media.hide()
             self.worker.clear()
-            if performer:
-                self.request_portrait(performer)
-            if history:
-                kind, path, _ = history
-                self.request_server(self.serial, kind, path)
+            self.request_selection()
             if local:
                 serial = self.serial
                 dates = self.host.dates
@@ -620,7 +642,7 @@ class DetailsDock(QDockWidget):
             query, variables = api.FILE_DETAILS, {"path": path}
 
         def receive(data):
-            if serial != self.serial:
+            if not self.finish_lookup(serial):
                 return
             if kind == "Folder":
                 stats = folder_stats(data, 0)

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Prevented Details from queuing a server request for every selection when browsing faster than the server could respond. After the active lookup finishes, Details fetches the latest selection.
+
 ## [0.41.0] - 2026-12-21
 
 ### Added

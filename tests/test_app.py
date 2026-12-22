@@ -119,7 +119,12 @@ def server_logs():
 
 
 @pytest.fixture
-def server(request, directories, server_logs):
+def file_delay():
+    return 0
+
+
+@pytest.fixture
+def server(request, directories, server_logs, file_delay):
     requests = []
     general = {"parallelTasks": 0}
     scan = DEFAULTS.copy()
@@ -258,6 +263,8 @@ def server(request, directories, server_logs):
                     "directory": {"directories": directories[body["variables"]["path"]]}
                 }
             elif query == api.FILE_DETAILS:
+                if file_delay:
+                    sleep(file_delay)
                 data = {
                     "findFiles": {
                         "files": [
@@ -4871,3 +4878,73 @@ def test_follow_history(qtbot, settings, monkeypatch):
     assert not history.follow.isChecked()
     history.follow.action.trigger()
     selected("/media/0010.mp4")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows private bytes and handles")
+@pytest.mark.parametrize("file_delay", [0.15])
+def test_session_resources(server, server_logs):
+    from time import monotonic
+
+    import psutil
+
+    server_logs[:] = [
+        {"time": TIME, "level": "Info", "message": f"Reading /media/{i}.mp4"}
+        for i in range(100)
+    ]
+    # Monitor the interpreter itself, not the Windows venv redirector.
+    worker = psutil.Popen(
+        [
+            psutil.Process().exe(),
+            str(Path(__file__).with_name("session_worker.py")),
+            server[0],
+        ],
+        env={**os.environ, "__PYVENV_LAUNCHER__": sys.executable},
+    )
+    start = monotonic()
+    while worker.poll() is None:
+        memory = worker.memory_info().private
+        pressure = psutil.virtual_memory().percent
+        elapsed = monotonic() - start
+        times = worker.cpu_times()
+        cpu_seconds = times.user + times.system
+        if memory > 384 * 1024**2 or pressure > 92 or elapsed > 35 or cpu_seconds > 15:
+            worker.kill()
+            worker.wait()
+            pytest.fail(
+                f"Stopped session after {elapsed:.1f}s ({cpu_seconds:.1f}s CPU) at {memory} private bytes, {pressure}% RAM"
+            )
+        sleep(0.1)
+    assert worker.returncode == 0
+
+
+def test_details_only_fetches_latest_selection(qtbot, settings, monkeypatch):
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.key = ""
+    dock = window.details
+    send = Mock()
+    portrait = Mock()
+    monkeypatch.setattr(window.client, "send", send)
+    monkeypatch.setattr(window.client, "portrait", portrait)
+    dock.show_details([], history=("Video", "/first.mp4", TIME))
+    first = send.call_args.args[-1]
+    for i in range(100):
+        dock.show_details([], history=("Image", f"/{i}.jpg", TIME))
+    performer = {"name": "Alex", "id": "7", "alias_list": [], "disambiguation": None}
+    dock.show_performer(performer)
+    assert send.call_count == 1
+    first({"findFiles": {"files": []}})
+    assert not dock.server_rows
+    assert send.call_count == 2
+    assert send.call_args.args[2] == api.PERFORMER_IMAGE
+    send.call_args.args[-1]({"findPerformer": {"image_path": "/portrait"}})
+    portrait.assert_called_once()
+    dock.show_details([], history=("Image", "/latest.jpg", TIME))
+    assert send.call_count == 2
+    portrait.call_args.args[-1](b"")
+    assert send.call_args.args[3] == {"path": "/latest.jpg"}
+    dock.show_details([])
+    send.call_args.args[-1]({"findFiles": {"files": []}})
+    assert not dock.server_rows
+    assert not dock.loading_details
+    assert send.call_count == 3
