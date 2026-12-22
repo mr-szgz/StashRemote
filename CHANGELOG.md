@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-22
+
 ### Added
 
 - Details links matching recent performers by name or alias across server and mapped paths. Click a name to select the performer or right-click to open Quick Tag.
