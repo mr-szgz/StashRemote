@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-22
+
 ### Added
 
 - Click the running task in the Instance dock to show Activity and select the matching log entry for that run.
