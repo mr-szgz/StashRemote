@@ -274,6 +274,14 @@ def elapsed_text(seconds):
     return f"{hours:02}:{minutes:02}:{seconds_part:02}"
 
 
+class TaskProgress(QProgressBar):
+    def text(self):
+        # Qt normally suppresses text for indeterminate progress.
+        if self.maximum() == 0:
+            return self.format()
+        return super().text()
+
+
 class RunningTask(QWidget):
     clicked = Signal()
 
@@ -281,25 +289,20 @@ class RunningTask(QWidget):
         super().__init__()
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        self.bar = QProgressBar()
+        self.bar = TaskProgress()
+        self.bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.log = QLabel()
         self.log.setTextFormat(Qt.TextFormat.PlainText)
         self.log.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.elapsed = QLabel()
+        self.log.setIndent(
+            self.style().pixelMetric(QStyle.PixelMetric.PM_LayoutHorizontalSpacing)
+        )
         row.setSpacing(0)
         row.addWidget(self.bar, 1)
-        right = QHBoxLayout()
-        right.setContentsMargins(
-            self.style().pixelMetric(QStyle.PixelMetric.PM_LayoutHorizontalSpacing),
-            0,
-            0,
-            0,
-        )
-        right.addWidget(self.log, 1)
-        right.addWidget(self.elapsed)
-        row.addLayout(right, 1)
+        row.addWidget(self.log, 1)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        for widget in (self.bar, self.log, self.elapsed):
+        for widget in (self.bar, self.log):
             widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.started = None
         self.hide()
@@ -322,18 +325,18 @@ class RunningTask(QWidget):
             self.message = ""
             self.bar.reset()
             self.log.clear()
-            self.elapsed.clear()
+            self.bar.setFormat("")
             return
         job = min(running, key=lambda job: datetime.fromisoformat(job["startTime"]))
         self.started = datetime.fromisoformat(job["startTime"])
         progress = job["progress"]
         if progress is None:
             self.bar.setRange(0, 0)
-            self.bar.resetFormat()
+            self.prefix = ""
         else:
             self.bar.setRange(0, 1000)
             self.bar.setValue(round(progress * 1000))
-            self.bar.setFormat(f"{progress:.1%}")
+            self.prefix = f"{progress:.1%} "
         self.run = job["id"], job["addTime"]
         self.stash_entry = stash_entry
         if stash_entry is None:
@@ -347,9 +350,8 @@ class RunningTask(QWidget):
 
     def tick(self, now):
         if self.started is not None:
-            self.elapsed.setText(
-                elapsed_text(int((now - self.started).total_seconds()))
-            )
+            duration = elapsed_text(int((now - self.started).total_seconds()))
+            self.bar.setFormat(self.prefix + duration)
 
 
 class QueueItem(QTreeWidgetItem):

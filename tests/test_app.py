@@ -2730,31 +2730,33 @@ def test_running_task_dock(task_window, qtbot, monkeypatch):
     monkeypatch.setattr(window.client, "send", respond)
     window.refresh_queue()
     assert not tracker.isHidden()
-    assert tracker.bar.text() == "75.0%"
+    assert tracker.bar.text().startswith("75.0% ")
     assert tracker.log.text() == "latest"
-    initial = tracker.elapsed.text()
+    initial = tracker.bar.text()
     assert initial
-    qtbot.waitUntil(lambda: tracker.elapsed.text() != initial)
+    qtbot.waitUntil(lambda: tracker.bar.text() != initial)
     first.update(progress=0.88, subTasks=["next"])
     window.refresh_queue()
-    assert tracker.bar.text() == "88.0%"
+    assert tracker.bar.text().startswith("88.0% ")
     assert tracker.log.text() == "next"
     first.update(status="FINISHED", endTime=TIME)
     window.refresh_queue()
-    assert tracker.bar.text() == "12.5%"
+    assert tracker.bar.text().startswith("12.5% ")
     assert tracker.log.text() == "Index files"
     later.update(progress=None, subTasks=[])
     window.refresh_queue()
     assert tracker.bar.maximum() == 0
+    tracker.tick(tracker.started + timedelta(seconds=198))
+    assert tracker.bar.text() == "00:03:18"
     assert tracker.log.text() == ""
     jobs.clear()
     window.refresh_queue()
     assert tracker.isHidden()
-    assert tracker.elapsed.text() == ""
+    assert tracker.bar.text() == ""
     assert not window.duration_timer.isActive()
     jobs.append(job("3", "RUNNING"))
     window.refresh_queue()
-    assert tracker.bar.text() == "12.5%"
+    assert tracker.bar.text().startswith("12.5% ")
     window.instances.setCurrentIndex(-1)
     assert tracker.isHidden()
     assert tracker.log.text() == ""
@@ -5065,7 +5067,7 @@ def test_running_task_width(task_window, qtbot):
     tracker.setParent(None)
     qtbot.addWidget(tracker)
     tracker.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
-    current = job("44", "RUNNING")
+    current = job("44", "RUNNING") | {"progress": 0.425}
     for width in (280, 501, 1200):
         tracker.resize(width, 32)
         geometry = []
@@ -5075,13 +5077,20 @@ def test_running_task_width(task_window, qtbot):
             "Reading /media/" + "large folder/" * 150 + "file.mp4",
         ):
             tracker.track([current | {"subTasks": [message]}])
-            tracker.layout().activate()
-            assert tracker.width() == width
-            assert tracker.bar.width() * 2 >= width
-            assert tracker.elapsed.width() >= tracker.elapsed.sizeHint().width()
-            assert tracker.elapsed.geometry().right() == width - 1
-            geometry.append((tracker.bar.geometry(), tracker.elapsed.geometry()))
-        assert geometry[0] == geometry[1] == geometry[2]
+            for seconds, duration in ((198, "00:03:18"), (360000, "100:00:00")):
+                tracker.tick(tracker.started + timedelta(seconds=seconds))
+                tracker.layout().activate()
+                assert tracker.bar.text() == f"42.5% {duration}"
+                assert tracker.width() == width
+                assert tracker.bar.width() == (width + 1) // 2
+                assert tracker.log.width() == width // 2
+                assert tracker.log.x() == tracker.bar.width()
+                assert (
+                    tracker.bar.fontMetrics().horizontalAdvance(tracker.bar.text())
+                    <= tracker.bar.width()
+                )
+                geometry.append((tracker.bar.geometry(), tracker.log.geometry()))
+        assert all(pair == geometry[0] for pair in geometry)
 
 
 def test_running_task_click(task_window, qtbot):
