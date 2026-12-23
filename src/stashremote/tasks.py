@@ -1,7 +1,8 @@
 import json
-from datetime import UTC, date, datetime
+from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime, timedelta
 from threading import Condition, Event
-from time import monotonic, time_ns
+from time import monotonic, time, time_ns
 
 from PySide6.QtCore import (
     QDate,
@@ -10,6 +11,7 @@ from PySide6.QtCore import (
     QSignalBlocker,
     Qt,
     QThreadPool,
+    QTime,
     QTimer,
     Signal,
 )
@@ -36,6 +38,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSpinBox,
+    QTimeEdit,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -156,6 +159,31 @@ def task_properties(task):
     return rows
 
 
+@dataclass
+class Automation:
+    enabled: bool = False
+    scheduled: bool = False
+    minutes: int = 30
+    hours: int = 1
+    daily: str = "00:00"
+    due: float | None = None
+    idle_fired: bool = False
+
+    def advance(self, now):
+        if self.hours:
+            interval = self.hours * 3600
+            anchor = now if self.due is None else self.due
+            self.due = anchor + ((now - anchor) // interval + 1) * interval
+        else:
+            today = datetime.fromtimestamp(now).date()
+            local = datetime.combine(
+                today, datetime.strptime(self.daily, "%H:%M").time()
+            )
+            if local.timestamp() <= now:
+                local += timedelta(days=1)
+            self.due = local.timestamp()
+
+
 class TaskTemplates(QDockWidget):
     def __init__(self, tasks):
         super().__init__("Task Templates", tasks.host)
@@ -167,11 +195,18 @@ class TaskTemplates(QDockWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.listing = QTreeWidget()
         self.listing.setRootIsDecorated(False)
-        self.listing.setHeaderLabels(["Task"])
+        self.listing.setHeaderLabels(["Task", "Auto"])
+        self.listing.header().setStretchLastSection(False)
+        self.listing.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.listing.header().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.ResizeToContents
+        )
         self.listing.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.listing.customContextMenuRequested.connect(self.template_menu)
-        self.listing.itemDoubleClicked.connect(self.edit)
+        self.listing.itemDoubleClicked.connect(
+            lambda item, column: self.edit(item) if column == 0 else None
+        )
         layout.addWidget(self.listing, 1)
         actions = QHBoxLayout()
         layout.addLayout(actions)
@@ -188,6 +223,31 @@ class TaskTemplates(QDockWidget):
         for button in self.buttons:
             actions.addWidget(button)
             self.menu.addAction(button.text(), button.click)
+        self.controls = QWidget()
+        layout.addWidget(self.controls)
+        self.form = QFormLayout(self.controls)
+        self.form.setContentsMargins(0, 0, 0, 0)
+        self.trigger = QComboBox()
+        self.trigger.addItems(["Queue idle", "Schedule"])
+        self.minutes = QSpinBox()
+        self.minutes.setRange(1, 2_147_483_647)
+        self.minutes.setSuffix(" min")
+        self.cadence = QComboBox()
+        for label, hours in (("Hourly", 1), ("Every 6 hours", 6), ("Daily", 0)):
+            self.cadence.addItem(label, hours)
+        self.daily = QTimeEdit()
+        self.daily.setDisplayFormat("HH:mm")
+        self.form.addRow("Trigger", self.trigger)
+        self.form.addRow("Idle for", self.minutes)
+        self.form.addRow("Repeat", self.cadence)
+        self.form.addRow("Local time", self.daily)
+        self.timer = QTimer(self, interval=1000)
+        self.timer.timeout.connect(self.check_schedule)
+        self.trigger.currentIndexChanged.connect(self.configure)
+        self.minutes.valueChanged.connect(self.configure)
+        self.cadence.currentIndexChanged.connect(self.configure)
+        self.daily.timeChanged.connect(self.configure)
+        self.listing.itemChanged.connect(self.toggle)
         self.listing.itemSelectionChanged.connect(self.selection)
         self.selection()
 
@@ -198,6 +258,96 @@ class TaskTemplates(QDockWidget):
         self.delete_button.setEnabled(count > 0)
         for action, button in zip(self.menu.actions(), self.buttons):
             action.setEnabled(button.isEnabled())
+
+        self.controls.setVisible(count == 1)
+        if count == 1:
+            rule = self.listing.selectedItems()[0].rule
+            with (
+                QSignalBlocker(self.trigger),
+                QSignalBlocker(self.minutes),
+                QSignalBlocker(self.cadence),
+                QSignalBlocker(self.daily),
+            ):
+                self.trigger.setCurrentIndex(int(rule.scheduled))
+                self.minutes.setValue(rule.minutes)
+                self.cadence.setCurrentIndex(self.cadence.findData(rule.hours))
+                self.daily.setTime(QTime.fromString(rule.daily, "HH:mm"))
+            self.show_timing(rule)
+
+    def show_timing(self, rule):
+        self.form.setRowVisible(self.minutes, not rule.scheduled)
+        self.form.setRowVisible(self.cadence, rule.scheduled)
+        self.form.setRowVisible(self.daily, rule.scheduled and not rule.hours)
+
+    def configure(self):
+        item = self.listing.selectedItems()[0]
+        rule = item.rule
+        rule.scheduled = self.trigger.currentIndex() == 1
+        rule.minutes = self.minutes.value()
+        rule.hours = self.cadence.currentData()
+        rule.daily = self.daily.time().toString("HH:mm")
+        self.show_timing(rule)
+        self.restart(item)
+
+    def toggle(self, item, column):
+        if column == 1:
+            item.rule.enabled = item.checkState(1) == Qt.CheckState.Checked
+            self.restart(item)
+
+    def restart(self, item):
+        item.idle_since = None
+        rule = item.rule
+        rule.idle_fired = False
+        rule.due = None
+        if rule.enabled and rule.scheduled:
+            rule.advance(time())
+        self.persist(item)
+        self.update_timer()
+
+    def persist(self, item):
+        data = dict(item.template, automation=asdict(item.rule))
+        self.settings.setValue(item.path, json.dumps(data))
+        self.settings.sync()
+
+    def enabled_items(self):
+        for index in range(self.listing.topLevelItemCount()):
+            item = self.listing.topLevelItem(index)
+            if item.rule.enabled:
+                yield item
+
+    def update_timer(self):
+        if any(item.rule.scheduled for item in self.enabled_items()):
+            self.timer.start()
+        else:
+            self.timer.stop()
+
+    def check_schedule(self):
+        now = time()
+        for item in self.enabled_items():
+            rule = item.rule
+            if rule.scheduled and now >= rule.due:
+                rule.advance(now)
+                self.persist(item)
+                self.tasks.submit_template(item.template)
+
+    def observe_queue(self, jobs):
+        busy = any(job["status"] in {"RUNNING", "STOPPING"} for job in jobs)
+        now = monotonic()
+        for item in self.enabled_items():
+            rule = item.rule
+            if rule.scheduled:
+                continue
+            if busy:
+                item.idle_since = None
+                if rule.idle_fired:
+                    rule.idle_fired = False
+                    self.persist(item)
+            elif item.idle_since is None:
+                item.idle_since = now
+            elif not rule.idle_fired and now - item.idle_since >= rule.minutes * 60:
+                rule.idle_fired = True
+                self.persist(item)
+                self.tasks.submit_template(item.template)
 
     def template_menu(self, position):
         item = self.listing.itemAt(position)
@@ -214,11 +364,19 @@ class TaskTemplates(QDockWidget):
         for key in sorted(self.settings.childKeys(), key=int):
             self.add_item(key, json.loads(self.settings.value(key)))
         self.settings.endGroup()
+        self.update_timer()
 
     def add_item(self, key, template):
         item = QTreeWidgetItem(self.listing, [template["name"]])
         item.path = f"{self.group}/{key}"
+        item.rule = Automation(**template.pop("automation", {}))
+        item.idle_since = None
         item.template = template
+        with QSignalBlocker(self.listing):
+            item.setCheckState(
+                1,
+                Qt.CheckState.Checked if item.rule.enabled else Qt.CheckState.Unchecked,
+            )
         return item
 
     def save_template(self, task):
@@ -230,8 +388,7 @@ class TaskTemplates(QDockWidget):
             name = f"{base} {number}"
         template = dict(task_settings(task), name=name)
         item = self.add_item(str(time_ns()), template)
-        self.settings.setValue(item.path, json.dumps(template))
-        self.settings.sync()
+        self.persist(item)
         self.show()
         self.raise_()
         self.listing.setFocus()
@@ -254,8 +411,7 @@ class TaskTemplates(QDockWidget):
         def save():
             item.template = dialog.snapshot()
             item.setText(0, item.template["name"])
-            self.settings.setValue(item.path, json.dumps(item.template))
-            self.settings.sync()
+            self.persist(item)
 
         dialog.accepted.connect(save)
         dialog.open()
@@ -278,6 +434,7 @@ class TaskTemplates(QDockWidget):
                 self.settings.remove(item.path)
                 self.listing.takeTopLevelItem(self.listing.indexOfTopLevelItem(item))
             self.settings.sync()
+            self.update_timer()
 
 
 class Tasks(QWidget):
@@ -398,28 +555,59 @@ class Tasks(QWidget):
             else f"Delete the {item.text(0)} draft?"
         )
         if self.confirm_delete("Delete task", question):
-            if "jobId" in item.task and item.task["jobId"] in self.pending:
-                del self.pending[item.task["jobId"]]
+            if (
+                "jobId" in item.task
+                and (self.group, item.task["jobId"]) in self.pending
+            ):
+                del self.pending[self.group, item.task["jobId"]]
             self.settings.remove(path)
             self.settings.sync()
             self.load(self.host.instances.currentData())
+
+    def submission(self, draft):
+        title = draft["title"]
+        operation = TASKS[title]
+        if (
+            operation == api.CLEAN_GENERATED
+            and not draft["checks"]["dryRun"]
+            and not self.confirm_delete(title, "Delete orphaned generated files?")
+        ):
+            return None
+        variables = {} if title in api.TASKS else {"input": task_options(draft)}
+        return operation, variables
+
+    def submit_template(self, template):
+        draft = task_settings(template)
+        group = self.group
+        url = self.host.instances.currentText()
+        token = self.host.key
+        request = self.submission(draft)
+        if request is None:
+            return
+        draft_key = self.new_key()
+
+        def received(data):
+            job_id = next(iter(data.values()))
+            self.record_job(group, draft_key, draft, job_id)
+            if (
+                group == self.group
+                and self.host.instances.currentIndex() >= 0
+                and self.show_server.isChecked()
+            ):
+                self.add_draft(draft_key, draft)
+                self.drafts.resizeColumnToContents(2)
+
+        self.host.client.send(url, token, *request, received)
 
     def queue_selected(self):
         batch = []
         for item in sorted(
             self.drafts.selectedItems(), key=self.drafts.indexOfTopLevelItem
         ):
-            draft = item.task
-            title = draft["title"]
-            operation = TASKS[title]
-            if (
-                operation == api.CLEAN_GENERATED
-                and not draft["checks"]["dryRun"]
-                and not self.confirm_delete(title, "Delete orphaned generated files?")
-            ):
+            request = self.submission(item.task)
+            if request is None:
                 return
-            variables = {} if title in api.TASKS else {"input": task_options(draft)}
-            batch.append((item, operation, variables))
+            batch.append((item, *request))
 
         def submit():
             item, operation, variables = batch.pop(0)
@@ -440,13 +628,17 @@ class Tasks(QWidget):
 
         submit()
 
-    def mark_sent(self, item, job_id):
-        path = f"{self.group}/{item.data(0, Qt.ItemDataRole.UserRole)}"
-        task = item.task
+    def record_job(self, group, key, task, job_id):
+        path = f"{group}/{key}"
         task["jobId"] = job_id
-        self.pending[job_id] = path, task
+        self.pending[group, job_id] = path, task
         self.settings.setValue(path, json.dumps(task))
         self.settings.sync()
+
+    def mark_sent(self, item, job_id):
+        self.record_job(
+            self.group, item.data(0, Qt.ItemDataRole.UserRole), item.task, job_id
+        )
         if self.show_server.isChecked():
             item.setText(2, job_id)
             self.selection()
@@ -455,8 +647,8 @@ class Tasks(QWidget):
 
     def match_queue(self, jobs):
         for job in jobs:
-            if job["id"] in self.pending:
-                path, task = self.pending.pop(job["id"])
+            if (self.group, job["id"]) in self.pending:
+                path, task = self.pending.pop((self.group, job["id"]))
                 task["addTime"] = job["addTime"]
                 self.settings.setValue(path, json.dumps(task))
                 self.settings.sync()
@@ -509,6 +701,22 @@ class Tasks(QWidget):
             draft["checks"] = dict.fromkeys([*GENERATED_OPTIONS, "dryRun"], False)
         return draft
 
+    def add_draft(self, key, draft):
+        columns = [draft["title"], ""]
+        if "jobId" in draft:
+            columns.append(draft["jobId"])
+        item = QTreeWidgetItem(self.drafts, columns)
+        if "paths" in draft:
+            item.setText(1, list_summary(draft["paths"]))
+            item.setToolTip(1, "\n".join(draft["paths"]))
+        item.task = draft
+        item.setData(0, Qt.ItemDataRole.UserRole, key)
+        ready = TASKS[draft["title"]] != api.CLEAN_GENERATED or any(
+            draft["checks"][field] for field in GENERATED_OPTIONS
+        )
+        item.setData(1, Qt.ItemDataRole.UserRole, ready)
+        return item
+
     def load(self, uid, selected=None):
         keys = {
             i.data(0, Qt.ItemDataRole.UserRole) for i in self.drafts.selectedItems()
@@ -534,19 +742,7 @@ class Tasks(QWidget):
                     self.sent[draft["jobId"], draft["addTime"]] = draft
                 if not show:
                     continue
-            columns = [draft["title"], ""]
-            if "jobId" in draft:
-                columns.append(draft["jobId"])
-            item = QTreeWidgetItem(self.drafts, columns)
-            if "paths" in draft:
-                item.setText(1, list_summary(draft["paths"]))
-                item.setToolTip(1, "\n".join(draft["paths"]))
-            item.task = draft
-            item.setData(0, Qt.ItemDataRole.UserRole, key)
-            ready = TASKS[draft["title"]] != api.CLEAN_GENERATED or any(
-                draft["checks"][field] for field in GENERATED_OPTIONS
-            )
-            item.setData(1, Qt.ItemDataRole.UserRole, ready)
+            item = self.add_draft(key, draft)
             if key == selected:
                 self.drafts.setCurrentItem(item)
             elif selected is None and key in keys:
@@ -578,9 +774,13 @@ class Tasks(QWidget):
         )
         dialog.open()
 
+    def new_key(self):
+        self.last_draft_key = max(time_ns(), self.last_draft_key + 1)
+        return str(self.last_draft_key)
+
     def save(self, draft, key=None):
         if key is None:
-            key = str(max(time_ns(), self.last_draft_key + 1))
+            key = self.new_key()
         self.settings.setValue(f"{self.group}/{key}", json.dumps(draft))
         self.settings.sync()
         self.load(self.host.instances.currentData(), key)

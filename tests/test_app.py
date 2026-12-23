@@ -124,11 +124,16 @@ def file_delay():
 
 
 @pytest.fixture
-def server(request, directories, server_logs, file_delay):
+def queue_state():
+    return [job("8", "RUNNING"), job("9", "READY")], Event()
+
+
+@pytest.fixture
+def server(request, directories, server_logs, file_delay, queue_state):
     requests = []
     general = {"parallelTasks": 0}
     scan = DEFAULTS.copy()
-    jobs = [job("8", "RUNNING"), job("9", "READY")]
+    jobs, slow_queue = queue_state
     cast = {"21": {"5"}, "22": set(), "23": {"7"}}
     performer_names = ["Jane Doe Smith", "Alex"]
     created_performers = {}
@@ -157,6 +162,8 @@ def server(request, directories, server_logs, file_delay):
                 (self.path, self.headers.get("ApiKey"), query, body["variables"])
             )
             if query == api.QUEUE:
+                if slow_queue.is_set():
+                    sleep(0.3)
                 data = {
                     "jobQueue": jobs,
                 }
@@ -5131,3 +5138,216 @@ def test_running_task_click(task_window, qtbot):
     qtbot.mouseClick(tracker, Qt.MouseButton.LeftButton)
     assert window.activity_tabs.currentWidget() == window.stash_output
     assert window.stash_output.logs.topLevelItem(1).isSelected()
+
+
+def clean_template(path):
+    return {
+        "title": "Clean library",
+        "checks": {"ignoreZipFileContents": False, "dryRun": True},
+        "paths": [path],
+    }
+
+
+def test_template_controls(task_window, qtbot, monkeypatch):
+    window, _, _ = task_window
+    dock = window.tasks.templates
+    tree = dock.listing
+    assert tree.headerItem().text(1) == "Auto"
+    dock.save_template(clean_template("/media"))
+    first = tree.currentItem()
+    assert first.checkState(1) == Qt.CheckState.Unchecked
+    assert dock.minutes.value() == 30 and dock.cadence.isHidden()
+    dock.minutes.setValue(17)
+    dock.save_template(clean_template("/other"))
+    second = tree.currentItem()
+    assert dock.minutes.value() == 30
+    dock.trigger.setCurrentText("Schedule")
+    assert dock.minutes.isHidden() and dock.daily.isHidden()
+    dock.cadence.setCurrentText("Daily")
+    assert not dock.daily.isHidden()
+    dock.daily.setTime(dock.daily.time().addSecs(43200))
+    second.setCheckState(1, Qt.CheckState.Checked)
+    due = second.rule.due
+    tree.setCurrentItem(first)
+    assert dock.minutes.value() == 17
+    tree.setCurrentItem(second)
+    dock.edit_button.click()
+    editor = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
+    qtbot.waitUntil(editor.isEnabled)
+    editor.template_name.setText("Midday")
+    editor.submit.click()
+    dock.load("local")
+    second = tree.topLevelItem(1)
+    tree.setCurrentItem(second)
+    assert second.text(0) == "Midday" and second.rule.due == due
+    assert second.checkState(1) == Qt.CheckState.Checked
+    assert dock.daily.time().hour() == 12
+    assert dock.create_button.isEnabled()
+    tree.selectAll()
+    assert dock.controls.isHidden()
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes
+    )
+    dock.delete_button.click()
+    assert not dock.timer.isActive()
+    dock.load("local")
+    assert not tree.topLevelItemCount()
+
+
+@pytest.mark.parametrize(
+    "cadence,hours", [("Hourly", 1), ("Every 6 hours", 6), ("Daily", 24)]
+)
+def test_template_schedule(
+    task_window, qtbot, monkeypatch, queue_state, cadence, hours
+):
+    window, requests, _ = task_window
+    tasks = window.tasks
+    dock = tasks.templates
+    start = datetime(2026, 1, 15, 9).timestamp()
+    now = start
+    monkeypatch.setattr("stashremote.tasks.time", lambda: now)
+    tasks.save(clean_template("/unchanged"))
+    window.tabs.setCurrentWidget(tasks)
+    tasks.show_server.click()
+    selected = tasks.drafts.selectedItems()[0]
+    for path in ("/media", "/other"):
+        dock.save_template(clean_template(path))
+        dock.trigger.setCurrentText("Schedule")
+        dock.cadence.setCurrentText(cadence)
+        if hours == 24:
+            dock.daily.setTime(dock.daily.time().addSecs(9 * 3600))
+        dock.listing.currentItem().setCheckState(1, Qt.CheckState.Checked)
+    dock.hide()
+    dock.load("local")
+    now += hours * 3600 - 1
+    dock.check_schedule()
+    assert not tasks.pending
+    assert all(i.rule.due == now + 1 for i in dock.enabled_items())
+    queue_state[1].set()
+    window.refresh_queue()
+    now += 6
+    dock.timer.timeout.emit()
+    dock.check_schedule()
+    qtbot.waitUntil(lambda: tasks.drafts.topLevelItemCount() == 3)
+    assert window.tabs.currentWidget() == tasks
+    assert tasks.drafts.selectedItems() == [selected]
+    assert all(i.rule.due == start + hours * 7200 for i in dock.enabled_items())
+    assert sorted(
+        v["input"]["paths"][0] for _, _, q, v in requests if q == api.CLEAN
+    ) == ["/media", "/other"]
+    queue_state[1].clear()
+    window.refresh_queue()
+    qtbot.waitUntil(window.poll.isActive)
+    assert not tasks.pending
+    assert {tasks.config_for(job(j, "READY"))["paths"][0] for j in ("11", "12")} == {
+        "/media",
+        "/other",
+    }
+    dock.load("local")
+    dock.check_schedule()
+    for i in dock.enabled_items():
+        i.setCheckState(1, Qt.CheckState.Unchecked)
+    now += hours * 3600
+    dock.check_schedule()
+    assert tasks.drafts.topLevelItemCount() == 3
+    assert not dock.timer.isActive()
+
+
+def test_template_idle(task_window, qtbot, monkeypatch, queue_state):
+    window, requests, _ = task_window
+    jobs, _ = queue_state
+    tasks = window.tasks
+    window.tabs.setCurrentWidget(tasks)
+    dock = tasks.templates
+    now = 0
+    monkeypatch.setattr("stashremote.tasks.monotonic", lambda: now)
+    dock.save_template(clean_template("/media"))
+    item = dock.listing.currentItem()
+    item.setCheckState(1, Qt.CheckState.Checked)
+    dock.hide()
+    jobs.clear()
+
+    def poll(minutes):
+        nonlocal now
+        now = minutes * 60
+        window.poll.timeout.emit()
+        qtbot.waitUntil(window.poll.isActive)
+        window.poll.stop()
+
+    poll(60)
+    assert item.idle_since == 3600
+    jobs.append(job("52", "RUNNING"))
+    poll(89)
+    jobs.clear()
+    poll(90)
+    poll(119)
+    assert not any(q == api.CLEAN for _, _, q, _ in requests)
+    poll(120)
+    qtbot.waitUntil(lambda: len(tasks.pending) == 1)
+    poll(121)
+    poll(170)
+    assert sum(q == api.CLEAN for _, _, q, _ in requests) == 1
+    assert tasks.config_for(job("11", "READY"))["paths"] == ["/media"]
+    jobs.append(job("53", "RUNNING"))
+    poll(171)
+    jobs.clear()
+    poll(172)
+    poll(202)
+    qtbot.waitUntil(lambda: len(tasks.pending) == 1)
+    assert sum(q == api.CLEAN for _, _, q, _ in requests) == 2
+
+
+def test_automation_pending_instance(task_window, monkeypatch):
+    window, _, _ = task_window
+    tasks = window.tasks
+    sent = []
+    monkeypatch.setattr(window.client, "send", lambda *args: sent.append(args))
+    tasks.submit_template(clean_template("/media"))
+    tasks.load("second")
+    tasks.show_server.setChecked(False)
+    sent[0][-1]({"metadataClean": "19"})
+    tasks.match_queue([job("19", "READY")])
+    assert tasks.config_for(job("19", "READY")) is None
+    tasks.load("local")
+    tasks.match_queue([job("19", "READY")])
+    assert tasks.config_for(job("19", "READY"))["paths"] == ["/media"]
+    confirm = Mock(return_value=QMessageBox.StandardButton.No)
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    tasks.submit_template(tasks.default_task("Clean generated files", []))
+    confirm.assert_called_once()
+    assert len(sent) == 1
+
+
+def test_template_restart(qtbot, settings, server, monkeypatch):
+    url, requests = server
+    profiles.save_instance(settings, "local", url, "")
+    now = datetime(2026, 1, 15, 10, 30).timestamp()
+    monkeypatch.setattr("stashremote.tasks.time", lambda: now)
+
+    def launch():
+        window = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+        qtbot.addWidget(window)
+        qtbot.waitUntil(window.poll.isActive)
+        qtbot.waitUntil(window.log_poll.isActive)
+        return window
+
+    first = launch()
+    dock = first.tasks.templates
+    dock.save_template(clean_template("/media"))
+    dock.trigger.setCurrentText("Schedule")
+    dock.listing.currentItem().setCheckState(1, Qt.CheckState.Checked)
+    due = now + 3600
+    first.close()
+    assert not dock.timer.isActive()
+    now = due + 2 * 3600 + 5
+    second = launch()
+    dock = second.tasks.templates
+    dock.check_schedule()
+    qtbot.waitUntil(lambda: len(second.tasks.pending) == 1)
+    assert dock.listing.topLevelItem(0).rule.due == due + 3 * 3600
+    second.close()
+    third = launch()
+    dock = third.tasks.templates
+    dock.check_schedule()
+    assert dock.listing.topLevelItem(0).rule.due == due + 3 * 3600
+    assert sum(q == api.CLEAN for _, _, q, _ in requests) == 1

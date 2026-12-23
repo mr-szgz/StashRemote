@@ -1268,6 +1268,9 @@ class Window(QMainWindow):
         if not self.confirm_settings(self.close):
             event.ignore()
             return
+        self.tasks.templates.timer.stop()
+        self.poll.stop()
+        self.queue_serial += 1
         self.tray.hide()
         self.settings.setValue("layout/geometry", self.saveGeometry())
         self.settings.setValue("layout/preview", self.details.widget().saveState())
@@ -1434,7 +1437,7 @@ class Window(QMainWindow):
         with QSignalBlocker(self.tabs):
             for page in self.quick_tags.copy():
                 self.close_quick_tag(page)
-        self.tasks.pending.clear()
+        self.tasks.templates.timer.stop()
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
         self.log_snapshot = ()
@@ -1769,6 +1772,7 @@ class Window(QMainWindow):
                     self.reveal_run(run)
             else:
                 self.update_running_tasks(jobs)
+            self.tasks.templates.observe_queue(jobs)
             self.poll.start()
 
         self.client.send(self.instances.currentText(), self.key, api.QUEUE, {}, receive)
