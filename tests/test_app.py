@@ -3379,6 +3379,7 @@ def test_task_templates(qtbot, task_window, monkeypatch):
     assert templates.isHidden()
     templates.toggleViewAction().trigger()
     assert templates.isVisible()
+    assert not templates.grab().isNull()
     dialog.scope.setCurrentIndex(1)
     dialog.path.setText("/media/subfolder")
     dialog.add_path()

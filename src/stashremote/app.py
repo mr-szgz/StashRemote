@@ -414,7 +414,8 @@ class ImagePreview(QLabel):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.scale_image()
+        if self.isVisible():
+            self.scale_image()
 
     def scale_image(self):
         self.setPixmap(
