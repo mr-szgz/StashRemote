@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
+    QDockWidget,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -29,8 +30,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMenu,
     QMessageBox,
     QProgressBar,
@@ -157,19 +156,25 @@ def task_properties(task):
     return rows
 
 
-class TaskTemplates(QGroupBox):
+class TaskTemplates(QDockWidget):
     def __init__(self, tasks):
-        super().__init__("Task Templates", tasks)
+        super().__init__("Task Templates", tasks.host)
+        self.setObjectName("taskTemplates")
+        self.setWidget(QWidget())
         self.tasks = tasks
         self.settings = tasks.settings
-        layout = QHBoxLayout(self)
-        self.listing = QListWidget()
-        self.listing.setMaximumHeight(5 * self.listing.fontMetrics().lineSpacing())
+        layout = QVBoxLayout(self.widget())
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.listing = QTreeWidget()
+        self.listing.setRootIsDecorated(False)
+        self.listing.setHeaderLabels(["Task"])
         self.listing.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.listing.customContextMenuRequested.connect(self.template_menu)
         self.listing.itemDoubleClicked.connect(self.edit)
-        layout.addWidget(self.listing)
+        layout.addWidget(self.listing, 1)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
         self.menu = QMenu(self)
         self.create_button = QPushButton("Create Task")
         self.edit_button = QPushButton("Edit")
@@ -181,7 +186,7 @@ class TaskTemplates(QGroupBox):
         self.delete_button.clicked.connect(self.delete_selected)
         self.buttons = (self.create_button, self.edit_button, self.delete_button)
         for button in self.buttons:
-            layout.addWidget(button)
+            actions.addWidget(button)
             self.menu.addAction(button.text(), button.click)
         self.listing.itemSelectionChanged.connect(self.selection)
         self.selection()
@@ -211,7 +216,7 @@ class TaskTemplates(QGroupBox):
         self.settings.endGroup()
 
     def add_item(self, key, template):
-        item = QListWidgetItem(template["name"], self.listing)
+        item = QTreeWidgetItem(self.listing, [template["name"]])
         item.path = f"{self.group}/{key}"
         item.template = template
         return item
@@ -227,6 +232,8 @@ class TaskTemplates(QGroupBox):
         item = self.add_item(str(time_ns()), template)
         self.settings.setValue(item.path, json.dumps(template))
         self.settings.sync()
+        self.show()
+        self.raise_()
         self.listing.setFocus()
         self.listing.setCurrentItem(item)
         self.listing.scrollToItem(item)
@@ -246,7 +253,7 @@ class TaskTemplates(QGroupBox):
 
         def save():
             item.template = dialog.snapshot()
-            item.setText(item.template["name"])
+            item.setText(0, item.template["name"])
             self.settings.setValue(item.path, json.dumps(item.template))
             self.settings.sync()
 
@@ -256,19 +263,20 @@ class TaskTemplates(QGroupBox):
     def create_task(self):
         template = self.listing.selectedItems()[0].template
         self.tasks.duplicate_task(template)
+        self.tasks.host.tabs.setCurrentWidget(self.tasks)
         self.tasks.focus_draft()
 
     def delete_selected(self):
         items = self.listing.selectedItems()
         question = (
-            f"Delete {items[0].text()}?"
+            f"Delete {items[0].text(0)}?"
             if len(items) == 1
             else f"Delete {len(items)} selected templates?"
         )
         if self.tasks.confirm_delete("Delete task templates", question):
             for item in items:
                 self.settings.remove(item.path)
-                self.listing.takeItem(self.listing.row(item))
+                self.listing.takeTopLevelItem(self.listing.indexOfTopLevelItem(item))
             self.settings.sync()
 
 
@@ -333,7 +341,6 @@ class Tasks(QWidget):
         actions.addWidget(self.queue_button)
         layout.addLayout(actions)
         self.templates = TaskTemplates(self)
-        layout.addWidget(self.templates)
         self.drafts.itemSelectionChanged.connect(self.selection)
         self.selection()
 

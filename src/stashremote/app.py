@@ -1073,6 +1073,8 @@ class Window(QMainWindow):
         view.addAction(self.activity.toggleViewAction())
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.details)
         view.addAction(self.details.toggleViewAction())
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.tasks.templates)
+        view.addAction(self.tasks.templates.toggleViewAction())
         self.resizeDocks([self.details], [340], Qt.Orientation.Horizontal)
         self.tools = self.menuBar().addMenu("&Tools")
         self.instances_action = self.add_tab_action(
@@ -2088,12 +2090,14 @@ class Window(QMainWindow):
         self.queue_serial += 1
         self.serial += 1
         self.instance_dock.setEnabled(False)
+        self.tasks.templates.setEnabled(False)
         self.centralWidget().setEnabled(False)
         self.menuBar().setEnabled(False)
 
         def complete(data):
             self.poll.start()
             self.instance_dock.setEnabled(True)
+            self.tasks.templates.setEnabled(True)
             self.centralWidget().setEnabled(True)
             self.menuBar().setEnabled(True)
             if on_saved:

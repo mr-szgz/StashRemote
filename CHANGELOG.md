@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Moved Task Templates into a resizable dock beside Details. Reopen it from View or create a draft from any tab.
+
 ## [0.44.1] - 2026-12-22
 
 ### Changed

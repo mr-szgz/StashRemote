@@ -2889,9 +2889,14 @@ def test_instances_tab(qtbot, server):
     assert page.add.isEnabled()
     qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
     window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+    window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, window.tasks.templates)
     window.close()
     reopened = Window(settings)
     qtbot.addWidget(reopened)
+    assert (
+        reopened.dockWidgetArea(reopened.tasks.templates)
+        == Qt.DockWidgetArea.LeftDockWidgetArea
+    )
     assert (
         reopened.dockWidgetArea(reopened.instance_dock)
         == Qt.DockWidgetArea.LeftDockWidgetArea
@@ -3344,7 +3349,7 @@ def test_template_round_trip(task_window, index):
     templates = window.tasks.templates
     templates.save_template(dict(original, jobId="123", addTime=TIME))
     templates.load("local")
-    templates.listing.setCurrentRow(0)
+    templates.listing.setCurrentItem(templates.listing.topLevelItem(0))
     templates.create_button.click()
     assert window.tasks.drafts.currentItem().task == original
     editor = open_dialog(None)
@@ -3358,9 +3363,15 @@ def test_task_templates(qtbot, task_window, monkeypatch):
     templates = tasks.templates
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.show()
-    assert templates.title() == "Task Templates"
+    assert templates.windowTitle() == "Task Templates"
     dialog = open_dialog(0)
-    assert templates.y() > tasks.queue_button.geometry().bottom()
+    assert window.dockWidgetArea(templates) == Qt.DockWidgetArea.RightDockWidgetArea
+    assert templates.listing.headerItem().text(0) == "Task"
+    assert templates.create_button.y() > templates.listing.geometry().bottom()
+    templates.close()
+    assert templates.isHidden()
+    templates.toggleViewAction().trigger()
+    assert templates.isVisible()
     dialog.scope.setCurrentIndex(1)
     dialog.path.setText("/media/subfolder")
     dialog.add_path()
@@ -3375,9 +3386,9 @@ def test_task_templates(qtbot, task_window, monkeypatch):
     assert window.focusWidget() == listing
     item = listing.currentItem()
     name = f"Scan library - {date.today()}"
-    assert item.text() == name
+    assert item.text(0) == name
     assert item.template == dict(original, name=name)
-    listing.itemDoubleClicked.emit(item)
+    listing.itemDoubleClicked.emit(item, 0)
     editor = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
     qtbot.waitUntil(editor.isEnabled)
     assert editor.snapshot() == item.template
@@ -3387,14 +3398,12 @@ def test_task_templates(qtbot, task_window, monkeypatch):
     editor.checks["rescan"].click()
     editor.submit.click()
     templates.load("other")
-    assert listing.count() == 0
+    assert listing.topLevelItemCount() == 0
     templates.load("local")
-    assert listing.item(0).text() == "Recent scans"
+    assert listing.topLevelItem(0).text(0) == "Recent scans"
     window.tabs.setCurrentWidget(window.queue_page)
-    assert not listing.isVisibleTo(window)
-    window.tabs.setCurrentWidget(tasks)
     assert listing.isVisibleTo(window)
-    templates.template_menu(listing.visualItemRect(listing.item(0)).center())
+    templates.template_menu(listing.visualItemRect(listing.topLevelItem(0)).center())
     create, edit, delete = templates.menu.actions()
     edit.trigger()
     editor = next(d for d in window.findChildren(TaskDialog) if d.isVisible())
@@ -3415,20 +3424,20 @@ def test_task_templates(qtbot, task_window, monkeypatch):
     assert "jobId" not in listing.currentItem().template
     assert "addTime" not in listing.currentItem().template
     templates.save_template(original)
-    assert listing.currentItem().text() == f"{name} 2"
+    assert listing.currentItem().text(0) == f"{name} 2"
     listing.selectAll()
-    templates.template_menu(listing.visualItemRect(listing.item(0)).center())
+    templates.template_menu(listing.visualItemRect(listing.topLevelItem(0)).center())
     assert not create.isEnabled() and not edit.isEnabled()
     confirm = Mock(
         side_effect=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
     )
     monkeypatch.setattr(QMessageBox, "question", confirm)
     templates.delete_button.click()
-    assert listing.count() == 3
+    assert listing.topLevelItemCount() == 3
     delete.trigger()
-    assert listing.count() == 0
+    assert listing.topLevelItemCount() == 0
     templates.load("local")
-    assert listing.count() == 0
+    assert listing.topLevelItemCount() == 0
     assert tasks.drafts.topLevelItemCount() == 2
 
 
