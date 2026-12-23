@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.44.1] - 2026-12-22
+
 ### Changed
 
 - Moved elapsed time beside the percentage inside the Instance progress bar. The bar and latest task message each occupy half the row.
