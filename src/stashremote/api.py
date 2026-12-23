@@ -198,6 +198,8 @@ class Stash:
 
     def send(self, url, key, query, variables, receive):
         request = QNetworkRequest(QUrl(url.rstrip("/") + "/graphql"))
+        if query == QUEUE:
+            request.setTransferTimeout(30_000)
         request.setRawHeader(b"Content-Type", b"application/json")
         if key:
             request.setRawHeader(b"ApiKey", key.encode())

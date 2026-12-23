@@ -953,7 +953,12 @@ class Window(QMainWindow):
         self.task_type.addItem("No Server Tasks", True)
         self.first_task_type = self.task_type.count()
         self.task_type.currentIndexChanged.connect(self.filter_queue)
-        layout.addWidget(self.task_type)
+        filters = QHBoxLayout()
+        filters.addWidget(self.task_type, 1)
+        self.queue_refresh = QPushButton("Refresh")
+        self.queue_refresh.clicked.connect(self.refresh_queue)
+        filters.addWidget(self.queue_refresh)
+        layout.addLayout(filters)
         self.queue = table(
             ["ID", "Task", "Status", "Progress", "Paths", "Recent Log", "Duration"]
         )
@@ -1774,9 +1779,15 @@ class Window(QMainWindow):
             else:
                 self.update_running_tasks(jobs)
             self.tasks.templates.observe_queue(jobs)
-            self.poll.start()
 
-        self.client.send(self.instances.currentText(), self.key, api.QUEUE, {}, receive)
+        def schedule_poll():
+            if request == self.queue_serial:
+                self.poll.start()
+
+        reply = self.client.send(
+            self.instances.currentText(), self.key, api.QUEUE, {}, receive
+        )
+        reply.finished.connect(schedule_poll)
 
     def refresh(self, *, force_queue=False):
         self.serial += 1

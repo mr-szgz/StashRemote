@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 import qt_themes
-from PySide6.QtCore import QDate, QEvent, QPoint, QSettings, Qt, QUrl
+from PySide6.QtCore import QDate, QEvent, QObject, QPoint, QSettings, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtNetwork import QNetworkReply
 from PySide6.QtWidgets import (
@@ -649,6 +649,21 @@ def test_notification_sounds(qtbot, settings, monkeypatch):
         assert Path(play.call_args.args[0]).name == f"Windows Notify {name}.wav"
 
 
+class QueueReply(QObject):
+    finished = Signal()
+
+
+def mock_queue(monkeypatch, window, jobs):
+    def respond(url, key, query, variables, receive):
+        assert query == api.QUEUE
+        receive({"jobQueue": jobs})
+        reply = Mock()
+        reply.finished.connect.side_effect = lambda slot: slot()
+        return reply
+
+    monkeypatch.setattr(window.client, "send", respond)
+
+
 def test_task_notifications(qtbot, settings, server, monkeypatch):
     profiles.save_instance(settings, "local", server[0], "")
     window = Window(settings)
@@ -669,11 +684,7 @@ def test_task_notifications(qtbot, settings, server, monkeypatch):
     message.assert_not_called()
     jobs = [job("8", "RUNNING"), job("9", "RUNNING")]
 
-    def respond(url, key, query, variables, receive):
-        assert query == api.QUEUE
-        receive({"jobQueue": jobs})
-
-    monkeypatch.setattr(window.client, "send", respond)
+    mock_queue(monkeypatch, window, jobs)
     window.tabs.setCurrentWidget(window.tasks)
     message.assert_called_once_with(
         ("local", server[0], "9", TIME), "Scan library started", server[0]
@@ -2353,12 +2364,13 @@ def test_task_poll_survives_tab_change(qtbot, settings, server, monkeypatch):
     qtbot.addWidget(window)
     qtbot.waitUntil(window.poll.isActive)
     qtbot.waitUntil(window.log_poll.isActive)
-    send = Mock()
+    send = Mock(return_value=QueueReply())
     monkeypatch.setattr(window.client, "send", send)
     window.refresh_queue()
     receive = send.call_args.args[-1]
     window.tabs.setCurrentWidget(window.tasks)
     receive({"jobQueue": [job("8", "RUNNING") | {"subTasks": ["Short update"]}]})
+    send.return_value.finished.emit()
     assert window.task_output.logs.topLevelItem(0).text(3) == "Short update"
     assert window.poll.isActive()
 
@@ -2381,11 +2393,7 @@ def test_task_logs(qtbot, settings, server, monkeypatch):
     message = "Reading /media/quiet.mp4"
     jobs[0]["subTasks"].append(message)
 
-    def respond(url, key, query, variables, receive):
-        assert query == api.QUEUE
-        receive({"jobQueue": jobs})
-
-    monkeypatch.setattr(window.client, "send", respond)
+    mock_queue(monkeypatch, window, jobs)
     window.poll.timeout.emit()
     window.poll.timeout.emit()
     assert logs.topLevelItemCount() == 3
@@ -2731,10 +2739,7 @@ def test_running_task_dock(task_window, qtbot, monkeypatch):
     }
     jobs = [later, first]
 
-    def respond(url, key, query, variables, receive):
-        receive({"jobQueue": jobs})
-
-    monkeypatch.setattr(window.client, "send", respond)
+    mock_queue(monkeypatch, window, jobs)
     window.refresh_queue()
     assert not tracker.isHidden()
     assert tracker.bar.text().startswith("75.0% ")
@@ -4722,11 +4727,7 @@ def test_notification_routes(qtbot, settings, server, monkeypatch):
     first = job("77", "RUNNING") | {"subTasks": ["first"]}
     jobs = [first, job("78", "RUNNING")]
 
-    def respond(url, key, query, variables, receive):
-        assert query == api.QUEUE
-        receive({"jobQueue": jobs})
-
-    monkeypatch.setattr(window.client, "send", respond)
+    mock_queue(monkeypatch, window, jobs)
     window.tabs.setCurrentWidget(window.tasks)
     window.hide()
     clicked = window.notifications.clicked
@@ -5352,3 +5353,81 @@ def test_template_restart(qtbot, settings, server, monkeypatch):
     dock.check_schedule()
     assert dock.listing.topLevelItem(0).rule.due == due + 3 * 3600
     assert sum(q == api.CLEAN for _, _, q, _ in requests) == 1
+
+
+def test_queue_poll_completion(task_window, monkeypatch):
+    window, _, _ = task_window
+    dock = window.tasks.templates
+    dock.save_template(clean_template("/media"))
+    template = dock.listing.currentItem()
+    template.setCheckState(1, Qt.CheckState.Checked)
+    empty, older_reply, newer_reply = QueueReply(), QueueReply(), QueueReply()
+    send = Mock(side_effect=[empty, older_reply, newer_reply])
+    monkeypatch.setattr(window.client, "send", send)
+    assert window.poll.interval() == 3000
+    window.refresh_queue()
+    assert not window.poll.isActive()
+    empty.finished.emit()
+    assert window.poll.isActive()
+    assert template.idle_since is None
+    window.poll.timeout.emit()
+    older = send.call_args.args[-1]
+    window.queue_refresh.click()
+    newer = send.call_args.args[-1]
+    newer({"jobQueue": []})
+    newer_reply.finished.emit()
+    since = template.idle_since
+    assert since is not None
+    older({"jobQueue": [job("8", "RUNNING")]})
+    older_reply.finished.emit()
+    assert template.idle_since == since
+    assert window.queue.topLevelItemCount() == 0
+    window.poll.stop()
+    older_reply.finished.emit()
+    assert not window.poll.isActive()
+
+
+@pytest.mark.parametrize("description", ["Cleaning...", "Scanning..."])
+def test_queue_completion_and_idle(
+    task_window, queue_state, qtbot, monkeypatch, description
+):
+    window, requests, _ = task_window
+    jobs, _ = queue_state
+    dock = window.tasks.templates
+    dock.save_template(clean_template("/media"))
+    template = dock.listing.currentItem()
+    dock.minutes.setValue(1)
+    template.setCheckState(1, Qt.CheckState.Checked)
+    now = 100
+    monkeypatch.setattr("stashremote.tasks.monotonic", lambda: now)
+    jobs[:] = [job("8", "RUNNING") | {"description": description, "progress": 1.0}]
+    window.poll.setInterval(100)
+    window.poll.start()
+    qtbot.waitUntil(lambda: window.queue.topLevelItem(0).text(3) == "100.0%")
+    assert template.idle_since is None
+    assert not window.running_task.isHidden()
+    jobs.clear()
+    qtbot.waitUntil(lambda: window.queue.topLevelItemCount() == 0)
+    assert window.running_task.isHidden()
+    assert template.idle_since == 100
+    now += 60
+    qtbot.waitUntil(lambda: any(q == api.CLEAN for _, _, q, _ in requests))
+    qtbot.waitUntil(lambda: window.queue.topLevelItemCount() == 1)
+    assert window.queue.topLevelItem(0).text(2) == "Ready"
+    assert sum(q == api.CLEAN for _, _, q, _ in requests) == 1
+
+
+def test_manual_queue_refresh(task_window, queue_state, qtbot):
+    window, requests, _ = task_window
+    jobs, _ = queue_state
+    window.poll.setInterval(60000)
+    window.queue.setCurrentItem(window.queue.topLevelItem(1))
+    jobs.pop(0)
+    before = sum(q == api.QUEUE for _, _, q, _ in requests)
+    assert window.queue_refresh.text() == "Refresh"
+    window.queue_refresh.click()
+    qtbot.waitUntil(window.poll.isActive)
+    assert sum(q == api.QUEUE for _, _, q, _ in requests) == before + 1
+    assert [row.text(0) for row in window.rows()] == ["9"]
+    assert window.queue.selectedItems()[0].text(0) == "9"
+    assert window.running_task.isHidden()

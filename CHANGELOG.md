@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added a Refresh button beside the Queue filter to check the active server immediately.
+
+### Fixed
+
+- Kept queue polling and idle detection from stalling after a queue request finished without an update.
+
 ## [0.46.0] - 2026-12-23
 
 ### Added
