@@ -568,7 +568,7 @@ wheels = [
 
 [[package]]
 name = "stashremote"
-version = "0.44.1"
+version = "0.45.0"
 source = { editable = "." }
 dependencies = [
     { name = "desktop-notifier", marker = "sys_platform != 'win32'" },
