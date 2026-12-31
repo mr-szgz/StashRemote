@@ -113,6 +113,7 @@ def set_controls_enabled(page, enabled):
     host = page.host
     controls = (
         host.performers,
+        host.recent_dock,
         *host.quick_tags,
         page.close_button,
         host.instances,
@@ -695,6 +696,19 @@ class QuickTagScenes(QWidget):
             else ("No matches" if self.recent else "No matching scenes")
         )
 
+    def keep_recent(self, people):
+        if self not in self.host.quick_tags:
+            return
+        self.recent_ids = {p["id"] for p in people}
+        tree = self.scenes
+        count = tree.topLevelItemCount()
+        with QSignalBlocker(tree):
+            for i in reversed(range(count)):
+                if tree.topLevelItem(i).pair[1] not in self.recent_ids:
+                    tree.takeTopLevelItem(i)
+        if tree.topLevelItemCount() != count:
+            self.filter_paths()
+
     def refresh(self, *, background=False):
         if not self.recent and (
             self.performer is None or not self.search.text().strip()
@@ -707,6 +721,7 @@ class QuickTagScenes(QWidget):
             performers = recent_performers(
                 self.host.settings, self.host.instances.currentData()
             )
+            self.recent_ids = {p["id"] for p in performers}
             self.searches = [(person, scene_search(person)) for person in performers]
             if not self.searches:
                 self.clear_results()
@@ -774,7 +789,9 @@ class QuickTagScenes(QWidget):
             items = []
             for scene in result["scenes"]:
                 pair = scene["id"], person["id"]
-                if pair in self.seen_pairs:
+                if pair in self.seen_pairs or (
+                    self.recent and person["id"] not in self.recent_ids
+                ):
                     continue
                 self.seen_pairs.add(pair)
                 paths = [file["path"] for file in scene["files"]]
@@ -816,6 +833,10 @@ class QuickTagScenes(QWidget):
                 return
             self.seen_pairs.clear()
             if replacement is not None:
+                if self.recent:
+                    replacement[:] = [
+                        item for item in replacement if item.pair[1] in self.recent_ids
+                    ]
                 self.replace_results(replacement)
             self.loading = None
             self.update_title()

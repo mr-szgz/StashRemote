@@ -9,7 +9,16 @@ from pathlib import Path
 import keyring
 import qt_themes
 from platformdirs import user_runtime_path
-from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QCollator,
+    QEvent,
+    QSignalBlocker,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -59,7 +68,14 @@ from .paths import (
     path_mappings,
 )
 from .performers import Performers, QuickTagScenes, performer_label
-from .profiles import APP, Instances, SessionSettings, credentials, preferences
+from .profiles import (
+    APP,
+    Instances,
+    SessionSettings,
+    credentials,
+    preferences,
+    save_recent_performers,
+)
 from .properties import PropertyList, list_rows, list_summary
 from .tasks import Tasks, task_properties
 from .updates import UpdateDialog
@@ -72,6 +88,110 @@ def table(labels):
     view.setHeaderLabels(labels)
     view.header().setStretchLastSection(False)
     return view
+
+
+class RecentPerformerItem(QTreeWidgetItem):
+    def __lt__(self, other):
+        tree = self.treeWidget()
+        column = tree.sortColumn()
+        return tree.collator.compare(self.text(column), other.text(column)) < 0
+
+
+class RecentPerformersDock(QDockWidget):
+    def __init__(self, host):
+        super().__init__("Recent Performers", host)
+        self.setObjectName("recentPerformers")
+        self.host = host
+        self.setWidget(QWidget())
+        layout = QVBoxLayout(self.widget())
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.listing = table(["#", "Performer", "Aliases", "ID"])
+        self.listing.collator = QCollator()
+        self.listing.collator.setNumericMode(True)
+        self.listing.collator.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.listing.headerItem().setToolTip(0, "Recency rank")
+        self.listing.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        header = self.listing.header()
+        header.setSectionsMovable(True)
+        header.setFirstSectionMovable(True)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for column, width in enumerate((44, 135, 110, 55)):
+            header.resizeSection(column, width)
+        self.listing.sortItems(0, Qt.SortOrder.AscendingOrder)
+        self.listing.setSortingEnabled(True)
+        layout.addWidget(self.listing, 1)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        self.remove_button = QPushButton("Remove Selected")
+        self.clear_button = QPushButton("Clear All")
+        self.remove_button.clicked.connect(self.remove_selected)
+        self.clear_button.clicked.connect(self.clear_all)
+        self.menu = QMenu(self.listing)
+        for button in (self.remove_button, self.clear_button):
+            buttons.addWidget(button)
+            self.menu.addAction(button.text(), button.click)
+        self.listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.listing.customContextMenuRequested.connect(self.context_menu)
+        self.listing.itemSelectionChanged.connect(self.selection)
+        host.history.performers_changed.connect(self.refresh)
+
+    def selection(self):
+        self.remove_button.setEnabled(bool(self.listing.selectedItems()))
+        self.clear_button.setEnabled(bool(self.listing.topLevelItemCount()))
+        remove, clear = self.menu.actions()
+        remove.setEnabled(self.remove_button.isEnabled())
+        clear.setEnabled(self.clear_button.isEnabled())
+
+    def context_menu(self, point):
+        item = self.listing.itemAt(point)
+        if item is None:
+            return
+        if not item.isSelected():
+            self.listing.setCurrentItem(item)
+        self.menu.popup(self.listing.viewport().mapToGlobal(point))
+
+    def refresh(self, people):
+        self.people = people
+        selected = {item.text(3) for item in self.listing.selectedItems()}
+        with QSignalBlocker(self.listing):
+            self.listing.setSortingEnabled(False)
+            self.listing.clear()
+            for rank, person in enumerate(people, 1):
+                name = performer_label(person)
+                aliases = person["alias_list"]
+                item = RecentPerformerItem(
+                    self.listing, ["", name, ", ".join(aliases), person["id"]]
+                )
+                item.setData(0, Qt.ItemDataRole.DisplayRole, rank)
+                item.setToolTip(1, name)
+                item.setToolTip(2, "\n".join(aliases))
+                item.setSelected(person["id"] in selected)
+            self.listing.setSortingEnabled(True)
+        self.selection()
+
+    def save(self, people):
+        save_recent_performers(self.host.settings, self.host.history.uid, people)
+        self.host.settings.sync()
+        self.host.history.refresh_performers()
+        self.host.update_details()
+
+    def remove_selected(self):
+        ids = {item.text(3) for item in self.listing.selectedItems()}
+        self.save([p for p in self.people if p["id"] not in ids])
+
+    def clear_all(self):
+        button = QMessageBox.StandardButton
+        if (
+            QMessageBox.question(
+                self,
+                "Clear Recent Performers",
+                "Clear all recent performers for this instance?",
+                button.Yes | button.No,
+                button.No,
+            )
+            == button.Yes
+        ):
+            self.save([])
 
 
 class LogItem(QTreeWidgetItem):
@@ -1081,7 +1201,10 @@ class Window(QMainWindow):
         view.addAction(self.details.toggleViewAction())
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.tasks.templates)
         view.addAction(self.tasks.templates.toggleViewAction())
-        self.resizeDocks([self.details], [340], Qt.Orientation.Horizontal)
+        self.recent_dock = RecentPerformersDock(self)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.recent_dock)
+        view.addAction(self.recent_dock.toggleViewAction())
+        self.resizeDocks([self.details], [360], Qt.Orientation.Horizontal)
         self.tools = self.menuBar().addMenu("&Tools")
         self.instances_action = self.add_tab_action(
             self.tools, self.instances_page, "Instances"
@@ -1111,6 +1234,7 @@ class Window(QMainWindow):
             "plugins": self.plugins.listing.header(),
             **activity_headers,
             "taskDetails": self.details.properties.header(),
+            "recentPerformers": self.recent_dock.listing.header(),
         }
         if settings.contains("layout/geometry"):
             self.restoreGeometry(settings.value("layout/geometry"))
@@ -1230,6 +1354,7 @@ class Window(QMainWindow):
         page.scenes.itemClicked.connect(select_details)
         self.open_tab(page, page.tab_title(), lambda: self.close_quick_tag(page))
         if recent:
+            self.history.performers_changed.connect(page.keep_recent)
             page.search_button.setFocus()
         elif performer is None:
             page.picker.setFocus()

@@ -5724,3 +5724,134 @@ def test_recent_timer(task_window, recent_cast, settings, monkeypatch):
     page.auto_search.click()
     page.close_button.click()
     assert not page.timer.isActive()
+
+
+def test_recent_dock(qtbot, settings, server, monkeypatch):
+    url, requests = server
+    profiles.save_instance(settings, "other", url + "/other", "")
+    profiles.save_instance(settings, "local", url, "")
+    people = [
+        {"id": i, "name": name, "alias_list": [name + " alias"], "disambiguation": None}
+        for i, name in (("10", "Zoe"), ("2", "Alex"), ("13", "Sam"), ("7", "Alex"))
+    ]
+    profiles.save_recent_performers(settings, "local", people)
+    profiles.save_recent_performers(settings, "other", people[:1])
+    window = Window(settings)
+    qtbot.addWidget(window)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    qtbot.waitUntil(window.poll.isActive)
+    dock = window.recent_dock
+    tree = dock.listing
+    header = tree.header()
+    assert window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
+    assert dock.windowTitle() == "Recent Performers"
+    assert header.sectionsMovable() and header.isFirstSectionMovable()
+    assert all(
+        header.sectionResizeMode(i) == QHeaderView.ResizeMode.Interactive
+        for i in range(4)
+    )
+    assert not dock.remove_button.isEnabled()
+    assert tree.topLevelItem(0).text(1) == "Zoe"
+    assert tree.topLevelItem(0).text(2) == "Zoe alias"
+    tree.sortItems(3, Qt.SortOrder.AscendingOrder)
+    assert [tree.topLevelItem(i).text(3) for i in range(4)] == ["2", "7", "10", "13"]
+    assert profiles.recent_performers(settings, "local") == people
+    tree.setCurrentItem(tree.topLevelItem(0))
+    monkeypatch.setattr(dock.menu, "popup", Mock())
+
+    def right_click(row):
+        item = tree.topLevelItem(row)
+        tree.scrollToItem(item)
+        tree.customContextMenuRequested.emit(tree.visualItemRect(item).center())
+        dock.menu.popup.assert_called()
+
+    right_click(1)
+    remove, clear = dock.menu.actions()
+    assert tree.selectedItems() == [tree.topLevelItem(1)]
+    remove.trigger()
+    assert profiles.recent_performers(settings, "local") == people[:3]
+    tree.topLevelItem(0).setSelected(True)
+    tree.topLevelItem(2).setSelected(True)
+    right_click(2)
+    assert len(tree.selectedItems()) == 2
+    dock.remove_button.click()
+    assert profiles.recent_performers(settings, "local") == people[:1]
+    question = Mock(
+        side_effect=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    )
+    monkeypatch.setattr(QMessageBox, "question", question)
+    dock.clear_button.click()
+    assert tree.topLevelItemCount() == 1
+    right_click(0)
+    clear.trigger()
+    assert not tree.topLevelItemCount()
+    assert not dock.clear_button.isEnabled() and not dock.remove_button.isEnabled()
+    assert not profiles.recent_performers(settings, "local")
+    assert profiles.recent_performers(settings, "other") == people[:1]
+    window.instances.setCurrentIndex(window.instances.findData("other"))
+    qtbot.waitUntil(window.poll.isActive)
+    assert tree.topLevelItemCount() == 1
+    assert not tree.selectedItems()
+    assert not any(q.startswith("mutation") for _, _, q, _ in requests)
+    header.resizeSection(1, 207)
+    header.moveSection(2, 1)
+    window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+    dock.close()
+    dock.toggleViewAction().trigger()
+    assert dock.isVisible()
+    window.close()
+    reopened = Window(settings)
+    qtbot.addWidget(reopened)
+    restored = reopened.recent_dock
+    assert reopened.dockWidgetArea(restored) == Qt.DockWidgetArea.LeftDockWidgetArea
+    assert restored.listing.columnWidth(1) == 207
+    assert restored.listing.header().visualIndex(2) == 1
+    assert restored.listing.sortColumn() == 3
+    qtbot.waitUntil(reopened.poll.isActive)
+
+
+def test_recent_dock_sync(qtbot, task_window, settings, recent_cast, monkeypatch):
+    window, requests, _ = task_window
+    dock = window.recent_dock
+    window.history.refresh_performers()
+    window.history.performer_filter.setCurrentIndex(1)
+    window.quick_recent_action.trigger()
+    page = window.tabs.currentWidget()
+    page.search_button.click()
+    qtbot.waitUntil(page.select_all.isEnabled)
+    assert page.visible_count == 5
+    page.select_all.click()
+    pending = []
+    send = window.client.send
+
+    def capture(url, key, q, variables, receive):
+        if q == api.UNTAGGED_SCENES:
+            pending.append(receive)
+        else:
+            return send(url, key, q, variables, receive)
+
+    monkeypatch.setattr(window.client, "send", capture)
+    page.auto_search.click()
+    page.timer.timeout.emit()
+    scene = {
+        "id": "21",
+        "created_at": TIME,
+        "files": [{"path": "/21.mp4"}],
+        "tags": [],
+        "performers": [],
+    }
+    result = {"findScenes": {"count": 1, "scenes": [scene]}}
+    pending.pop()(result)
+    dock.listing.setCurrentItem(dock.listing.topLevelItem(0))
+    dock.remove_button.click()
+    assert window.history.performer_filter.currentIndex() == 0
+    assert window.stash_output.performer_filter.count() == 2
+    assert page.visible_count == 3 and len(page.scenes.selectedItems()) == 3
+    pending.pop()(result)
+    assert page.visible_count == 1 and page.scenes.topLevelItem(0).pair == ("21", "8")
+    window.app_settings.clear_recent.click()
+    assert not dock.listing.topLevelItemCount() and page.visible_count == 0
+    assert not any(q == api.ADD_PERFORMER for _, _, q, _ in requests)
+    window.open_quick_tag(recent_cast[0])
+    assert dock.listing.topLevelItem(0).text(1) == "Alex (UK)"
