@@ -2248,13 +2248,13 @@ class Window(QMainWindow):
                 errors.append(occurrence)
         self.log_entries = counts
         self.history.flush()
-        for panel in self.server_panels:
-            rows = occurrences if panel == self.stash_output else errors
-            if panel.display(rows, counts) and (
-                self.activity_selection == panel.logs
-                or self.tabs.currentWidget() == panel
-            ):
-                self.update_details()
+        logs_changed = self.stash_output.display(occurrences, counts)
+        errors_changed = self.error_output.display(errors, counts)
+        tool_changed = self.errors.display(errors, counts)
+        if ((logs_changed or errors_changed) and self.activity_selection) or (
+            tool_changed and self.tabs.currentWidget() == self.errors
+        ):
+            self.update_details()
 
     def selection(self):
         for item in self.rows():
