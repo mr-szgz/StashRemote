@@ -5565,3 +5565,162 @@ def test_quick_tag_timed_search(task_window, qtbot):
     assert any(
         q == api.UNTAGGED_SCENES and v["q"] == "new query" for _, _, q, v in requests
     )
+
+
+@pytest.fixture
+def recent_cast(settings):
+    people = [
+        {
+            "id": "7",
+            "name": "Alex",
+            "alias_list": ["Lex", "A Smith"],
+            "disambiguation": "UK",
+        },
+        {"id": "8", "name": "Sam", "alias_list": [], "disambiguation": None},
+    ]
+    profiles.save_recent_performers(settings, "local", people)
+    return people
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_tag_recent_pairs(qtbot, task_window, settings, recent_cast, both):
+    window, requests, _ = task_window
+    tabs = window.tabs
+    assert window.quick_recent_action.text() == "Quick Tag Recent Performers"
+    window.quick_recent_action.trigger()
+    page = tabs.currentWidget()
+    tree = page.scenes
+
+    def title():
+        return tabs.tabText(tabs.indexOf(page))
+
+    def rows():
+        return {
+            tree.topLevelItem(i).pair: tree.topLevelItem(i)
+            for i in range(tree.topLevelItemCount())
+        }
+
+    assert title() == "Quick Tag Recent Performers (0)"
+    assert tree.headerItem().text(4) == "Matched Performer"
+    assert page.add.text() == "Add Performers to Scenes"
+    assert not page.auto_search.isChecked() and page.minutes.text() == "10 minutes"
+    page.search_button.click()
+    assert page.progress.maximum() == 2
+    qtbot.waitUntil(page.select_all.isEnabled)
+    assert title() == "Quick Tag Recent Performers (5)"
+    assert [v["q"] for _, _, q, v in requests if q == api.UNTAGGED_SCENES] == [
+        '"Alex" OR "Lex" OR "A Smith"',
+        '"Sam"',
+    ]
+    assert not any(q == api.ADD_PERFORMER for _, _, q, _ in requests)
+    assert ("23", "7") not in rows()
+    assert rows()["21", "7"].text(4) == "Alex (UK)"
+    page.select_all.click()
+    page.path_filter.setText("21.MP4")
+    assert title() == "Quick Tag Recent Performers (2)"
+    assert len(tree.selectedItems()) == 2
+    if not both:
+        rows()["21", "8"].setSelected(False)
+    assert title() == "Quick Tag Recent Performers (2)"
+    page.add.click()
+    qtbot.waitUntil(page.progress.isHidden)
+    tagged = sorted(
+        (v["performer"], v["ids"]) for _, _, q, v in requests if q == api.ADD_PERFORMER
+    )
+    assert tagged == ([("7", ["21"]), ("8", ["21"])] if both else [("7", ["21"])])
+    assert ("21", "7") not in rows()
+    assert title() == f"Quick Tag Recent Performers ({0 if both else 1})"
+    if not both:
+        assert {p["id"] for p in rows()["21", "8"].performers} == {"5", "7"}
+        assert not rows()["21", "8"].isHidden()
+    assert profiles.recent_performers(settings, "local") == recent_cast
+
+
+@pytest.mark.parametrize("server", [251], indirect=True)
+def test_recent_pages(qtbot, task_window, recent_cast):
+    window, requests, _ = task_window
+    window.quick_recent_action.trigger()
+    page = window.tabs.currentWidget()
+    page.search_button.click()
+    qtbot.waitUntil(page.select_all.isEnabled)
+    assert page.visible_count == 502
+    assert [
+        (v["performer"], v["page"])
+        for _, _, q, v in requests
+        if q == api.UNTAGGED_SCENES
+    ] == [("7", 1), ("7", 2), ("8", 1), ("8", 2)]
+
+
+def test_recent_timer(task_window, recent_cast, settings, monkeypatch):
+    window, _, _ = task_window
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    pending = []
+    send = window.client.send
+
+    def capture(url, key, query, variables, receive):
+        if query == api.UNTAGGED_SCENES:
+            pending.append((variables, receive))
+        else:
+            assert query != api.ADD_PERFORMER
+            return send(url, key, query, variables, receive)
+
+    def deliver(person, ids):
+        variables, receive = pending.pop(0)
+        assert variables["performer"] == person
+        scenes = [
+            {
+                "id": uid,
+                "created_at": TIME,
+                "files": [{"path": "/" + uid + ".mp4"}],
+                "tags": [],
+                "performers": [],
+            }
+            for uid in ids
+        ]
+        receive({"findScenes": {"count": len(ids), "scenes": scenes}})
+
+    monkeypatch.setattr(window.client, "send", capture)
+    window.quick_recent_action.trigger()
+    tabs = window.tabs
+    page = tabs.currentWidget()
+    page.search_button.click()
+    deliver("7", ["hit", "hit", "other"])
+    assert page.progress.value() == 1
+    deliver("8", ["hit"])
+    assert page.visible_count == 3
+    page.path_filter.setText("hit")
+    tree = page.scenes
+    tree.setCurrentItem(
+        next(
+            tree.topLevelItem(i)
+            for i in range(3)
+            if tree.topLevelItem(i).pair == ("hit", "8")
+        )
+    )
+    page.minutes.setValue(3)
+    page.auto_search.click()
+    assert page.timer.interval() == 180000
+    tabs.setCurrentWidget(window.tasks)
+    window.tasks.drafts.setFocus()
+    focus = window.focusWidget()
+    profiles.save_recent_performers(settings, "local", recent_cast[::-1])
+    page.timer.timeout.emit()
+    deliver("8", ["hit", "hit2"])
+    page.timer.timeout.emit()
+    assert len(pending) == 1
+    assert tabs.tabText(tabs.indexOf(page)) == "Quick Tag Recent Performers (2)"
+    deliver("7", ["hit"])
+    assert tabs.tabText(tabs.indexOf(page)) == "Quick Tag Recent Performers (3)"
+    assert [item.pair for item in tree.selectedItems()] == [("hit", "8")]
+    assert page.path_filter.text() == "hit"
+    assert tabs.currentWidget() == window.tasks and window.focusWidget() == focus
+    profiles.save_recent_performers(settings, "local", [])
+    page.timer.timeout.emit()
+    assert not pending and not tree.topLevelItemCount()
+    assert tabs.tabText(tabs.indexOf(page)) == "Quick Tag Recent Performers (0)"
+    page.auto_search.click()
+    assert not page.timer.isActive()
+    page.auto_search.click()
+    page.close_button.click()
+    assert not page.timer.isActive()

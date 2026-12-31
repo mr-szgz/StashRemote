@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added Quick Tag Recent Performers under Tools. Search recent names and aliases together, then add only the selected performers to each scene.
+- Added optional timed searches and a filtered match count to each Quick Tag Recent Performers tab. Background searches preserve matching selections and never apply tags.
+
 ## [0.48.0] - 2026-12-30
 
 ### Added

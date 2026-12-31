@@ -1094,6 +1094,9 @@ class Window(QMainWindow):
         self.quick_tag_action = self.tools.addAction(
             "Quick Tag Scenes", lambda: self.open_quick_tag()
         )
+        self.quick_recent_action = self.tools.addAction(
+            "Quick Tag Recent Performers", lambda: self.open_quick_tag(recent=True)
+        )
         help_menu = self.menuBar().addMenu("&Help")
         help_menu.addAction("Check for &updates…", self.show_updates)
         help_menu.addAction("&About", self.show_about)
@@ -1213,8 +1216,8 @@ class Window(QMainWindow):
         self.performers.refresh(select_id=performer["id"])
         self.performers_action.trigger()
 
-    def open_quick_tag(self, performer=None):
-        page = QuickTagScenes(self)
+    def open_quick_tag(self, performer=None, *, recent=False):
+        page = QuickTagScenes(self, recent=recent)
         self.quick_tags.append(page)
 
         def select_details():
@@ -1226,7 +1229,9 @@ class Window(QMainWindow):
         page.scenes.itemSelectionChanged.connect(select_details)
         page.scenes.itemClicked.connect(select_details)
         self.open_tab(page, page.tab_title(), lambda: self.close_quick_tag(page))
-        if performer is None:
+        if recent:
+            page.search_button.setFocus()
+        elif performer is None:
             page.picker.setFocus()
         else:
             page.select_performer(performer)
