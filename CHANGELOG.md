@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-31
+
 ### Added
 
 - Added Quick Tag Recent Performers under Tools. Search recent names and aliases together, then add only the selected performers to each scene.
