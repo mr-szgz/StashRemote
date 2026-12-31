@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.52.0] - 2026-12-31
+
 ### Added
 
 - Added Date Created, Last Modified and Added Date to Recent Performers. Added Date stays blank for older entries with no recorded date.
