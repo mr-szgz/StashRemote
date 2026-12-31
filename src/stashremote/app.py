@@ -94,7 +94,17 @@ class RecentPerformerItem(QTreeWidgetItem):
     def __lt__(self, other):
         tree = self.treeWidget()
         column = tree.sortColumn()
+        if 4 <= column <= 6:
+            left = self.data(column, Qt.ItemDataRole.UserRole)
+            right = other.data(column, Qt.ItemDataRole.UserRole)
+            return (left is not None, left) < (right is not None, right)
         return tree.collator.compare(self.text(column), other.text(column)) < 0
+
+    def set_date(self, column, value):
+        self.setData(
+            column, Qt.ItemDataRole.UserRole, datetime.fromisoformat(value).timestamp()
+        )
+        self.setText(column, timestamp(value))
 
 
 class RecentPerformersDock(QDockWidget):
@@ -105,7 +115,20 @@ class RecentPerformersDock(QDockWidget):
         self.setWidget(QWidget())
         layout = QVBoxLayout(self.widget())
         layout.setContentsMargins(0, 0, 0, 0)
-        self.listing = table(["#", "Performer", "Aliases", "ID"])
+        self.items = {}
+        self.listing = table(
+            [
+                "#",
+                "Performer",
+                "Aliases",
+                "ID",
+                "Date Created",
+                "Last Modified",
+                "Added Date",
+                "Scene Count",
+                "Image Count",
+            ]
+        )
         self.listing.collator = QCollator()
         self.listing.collator.setNumericMode(True)
         self.listing.collator.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
@@ -115,7 +138,7 @@ class RecentPerformersDock(QDockWidget):
         header.setSectionsMovable(True)
         header.setFirstSectionMovable(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for column, width in enumerate((44, 135, 110, 55)):
+        for column, width in enumerate((44, 135, 110, 55, 180, 180, 180, 110, 110)):
             header.resizeSection(column, width)
         self.listing.sortItems(0, Qt.SortOrder.AscendingOrder)
         self.listing.setSortingEnabled(True)
@@ -130,6 +153,9 @@ class RecentPerformersDock(QDockWidget):
         for button in (self.remove_button, self.clear_button):
             buttons.addWidget(button)
             self.menu.addAction(button.text(), button.click)
+        self.fetch_button = QPushButton("Fetch Data")
+        buttons.addWidget(self.fetch_button)
+        self.fetch_button.clicked.connect(lambda: self.fetch(counts=True))
         self.listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.listing.customContextMenuRequested.connect(self.context_menu)
         self.listing.itemSelectionChanged.connect(self.selection)
@@ -138,6 +164,7 @@ class RecentPerformersDock(QDockWidget):
     def selection(self):
         self.remove_button.setEnabled(bool(self.listing.selectedItems()))
         self.clear_button.setEnabled(bool(self.listing.topLevelItemCount()))
+        self.fetch_button.setEnabled(bool(self.items))
         remove, clear = self.menu.actions()
         remove.setEnabled(self.remove_button.isEnabled())
         clear.setEnabled(self.clear_button.isEnabled())
@@ -152,22 +179,60 @@ class RecentPerformersDock(QDockWidget):
 
     def refresh(self, people):
         self.people = people
+        previous = self.items
+        self.items = {}
         selected = {item.text(3) for item in self.listing.selectedItems()}
         with QSignalBlocker(self.listing):
             self.listing.setSortingEnabled(False)
-            self.listing.clear()
+            while self.listing.topLevelItemCount():
+                self.listing.takeTopLevelItem(0)
             for rank, person in enumerate(people, 1):
+                uid = person["id"]
+                item = previous[uid] if uid in previous else RecentPerformerItem()
+                self.items[uid] = item
                 name = performer_label(person)
                 aliases = person["alias_list"]
-                item = RecentPerformerItem(
-                    self.listing, ["", name, ", ".join(aliases), person["id"]]
-                )
                 item.setData(0, Qt.ItemDataRole.DisplayRole, rank)
+                item.setText(1, name)
+                item.setText(2, ", ".join(aliases))
+                item.setText(3, uid)
                 item.setToolTip(1, name)
                 item.setToolTip(2, "\n".join(aliases))
-                item.setSelected(person["id"] in selected)
+                if "added_at" in person:
+                    item.set_date(6, person["added_at"])
+                self.listing.addTopLevelItem(item)
+                item.setSelected(uid in selected)
             self.listing.setSortingEnabled(True)
         self.selection()
+        if self.items and self.host.instances.currentIndex() >= 0:
+            self.fetch(counts=False)
+
+    def fetch(self, *, counts):
+        items = self.items
+        request = self.date_request = object()
+        if counts:
+            self.count_request = request
+
+        def receive(data):
+            for person in data["findPerformers"]["performers"]:
+                uid = person["id"]
+                if items[uid] is not self.items.get(uid):
+                    continue
+                item = items[uid]
+                if request is self.date_request:
+                    item.set_date(4, person["created_at"])
+                    item.set_date(5, person["updated_at"])
+                if counts and request is self.count_request:
+                    item.setData(7, Qt.ItemDataRole.DisplayRole, person["scene_count"])
+                    item.setData(8, Qt.ItemDataRole.DisplayRole, person["image_count"])
+
+        self.host.client.send(
+            self.host.instances.currentText(),
+            self.host.key,
+            api.RECENT_PERFORMERS,
+            {"ids": list(items), "counts": counts},
+            receive,
+        )
 
     def save(self, people):
         save_recent_performers(self.host.settings, self.host.history.uid, people)

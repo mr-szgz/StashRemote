@@ -129,7 +129,12 @@ def queue_state():
 
 
 @pytest.fixture
-def server(request, directories, server_logs, file_delay, queue_state):
+def performer_data():
+    return {}
+
+
+@pytest.fixture
+def server(request, directories, server_logs, file_delay, queue_state, performer_data):
     requests = []
     general = {"parallelTasks": 0}
     scan = DEFAULTS.copy()
@@ -167,6 +172,21 @@ def server(request, directories, server_logs, file_delay, queue_state):
                 data = {
                     "jobQueue": jobs,
                 }
+            elif query == api.RECENT_PERFORMERS:
+                variables = body["variables"]
+                people = []
+                for uid in reversed(variables["ids"]):
+                    person = {
+                        "id": uid,
+                        "created_at": "2020-01-02T10:20:00Z",
+                        "updated_at": TIME,
+                    }
+                    if variables["counts"]:
+                        person.update(scene_count=int(uid), image_count=0)
+                    if uid in performer_data:
+                        person.update(performer_data[uid])
+                    people.append(person)
+                data = {"findPerformers": {"performers": people}}
             elif query == api.PERFORMERS:
                 performer = {
                     "id": "7",
@@ -1168,7 +1188,14 @@ def test_quick_tag_path_filter(qtbot, task_window, monkeypatch, settings):
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.show()
     pending = []
-    monkeypatch.setattr(window.client, "send", lambda *args: pending.append(args))
+    send = window.client.send
+
+    def capture(*args):
+        if args[2] == api.RECENT_PERFORMERS:
+            return send(*args)
+        pending.append(args)
+
+    monkeypatch.setattr(window.client, "send", capture)
     sam = {
         "id": "8",
         "name": "Sam",
@@ -5975,3 +6002,121 @@ def test_tag_preserves_timer(qtbot, task_window, recent_cast, recent):
     assert page.search_button.text() == "Stop"
     qtbot.waitUntil(lambda: page.search_button.text() == "Search")
     assert sum(r[2] == api.UNTAGGED_SCENES for r in requests) == 2 * len(searches)
+
+
+@pytest.mark.parametrize("recent", [False, True])
+@pytest.mark.parametrize("server", [251], indirect=True)
+def test_stop_tagging_second_batch(
+    qtbot, task_window, recent_cast, recent, monkeypatch
+):
+    window, requests, _ = task_window
+    if recent:
+        window.quick_recent_action.trigger()
+        window.tabs.currentWidget().search_button.click()
+    else:
+        window.open_quick_tag(recent_cast[0])
+    page = window.tabs.currentWidget()
+    qtbot.waitUntil(page.select_all.isEnabled)
+    page.path_filter.setText(".mp4")
+    page.select_all.click()
+    original = {item.pair for item in page.scenes.selectedItems()}
+    assert len(original) == (502 if recent else 251)
+    send = window.client.send
+    sent = []
+
+    def capture(url, key, query, variables, receive):
+        reply = send(url, key, query, variables, receive)
+        if query == api.ADD_PERFORMER:
+            sent.append(variables)
+            if len(sent) == 2:
+                assert (
+                    page.search_button.text() == "Stop"
+                    and page.search_button.isEnabled()
+                )
+                page.search_button.click()
+                assert not page.search_button.isEnabled()
+        return reply
+
+    monkeypatch.setattr(window.client, "send", capture)
+    page.add.click()
+    qtbot.waitUntil(page.progress.isHidden)
+    updates = [v for _, _, q, v in requests if q == api.ADD_PERFORMER]
+    assert len(updates) == 2
+    applied = {(uid, v["performer"]) for v in updates for uid in v["ids"]}
+    assert len(applied) == 200
+    assert page.visible_count == len(original) - 200
+    assert page.search_button.text() == "Search" and page.search_button.isEnabled()
+    assert page.path_filter.text() == ".mp4" and page.add.isEnabled()
+    assert sum(q == api.UNTAGGED_SCENES for _, _, q, _ in requests) == (
+        4 if recent else 2
+    )
+
+    def remaining():
+        return {
+            page.scenes.topLevelItem(i).pair
+            for i in range(page.scenes.topLevelItemCount())
+        }
+
+    assert remaining() == original - applied
+    page.search_button.click()
+    qtbot.waitUntil(page.progress.isHidden)
+    assert remaining() == original - applied
+
+
+def test_recent_metadata(qtbot, settings, server, performer_data):
+    url, requests = server
+    people = [
+        {"id": uid, "name": uid, "alias_list": [], "disambiguation": None}
+        for uid in ("10", "2", "7")
+    ]
+    for instance in ("other", "local"):
+        profiles.save_instance(settings, instance, url + "/" + instance, "")
+        profiles.save_recent_performers(settings, instance, people[:2])
+    performer_data["2"] = {"created_at": "2021-01-01T00:00:00Z"}
+    window = Window(settings)
+    qtbot.addWidget(window)
+    dock = window.recent_dock
+    tree = dock.listing
+    first = dock.items["10"]
+    qtbot.waitUntil(lambda: bool(first.text(4)))
+    assert first.text(4) == timestamp("2020-01-02T10:20:00Z")
+    assert first.text(5) == timestamp(TIME)
+    assert all(not first.text(i) for i in (6, 7, 8))
+    assert not any(v["counts"] for _, _, q, v in requests if q == api.RECENT_PERFORMERS)
+    tree.sortItems(4, Qt.SortOrder.DescendingOrder)
+    assert tree.topLevelItem(0).text(3) == "2"
+    tree.setCurrentItem(first)
+    dock.fetch_button.click()
+    tree.sortItems(7, Qt.SortOrder.AscendingOrder)
+    qtbot.waitUntil(lambda: first.text(7) == "10")
+    assert tree.topLevelItem(0).text(7) == "2"
+    assert first.text(8) == "0"
+    window.open_quick_tag(people[2])
+    new = dock.items["7"]
+    assert not new.text(7) and not new.text(8)
+    assert first.text(7) == "10"
+    added = profiles.recent_performers(settings, "local")[0]["added_at"]
+    assert new.text(6) == timestamp(added)
+    window.open_quick_tag(people[0])
+    assert not first.text(6)
+    window.open_quick_tag(people[2])
+    assert profiles.recent_performers(settings, "local")[0]["added_at"] == added
+    edited = "2026-12-18T11:20:00Z"
+    performer_data["10"] = {"updated_at": edited, "scene_count": 0, "image_count": 12}
+    performer_data["2"]["image_count"] = 3
+    dock.fetch_button.click()
+    qtbot.waitUntil(lambda: first.text(7) == "0")
+    assert first.text(4) == timestamp("2020-01-02T10:20:00Z")
+    assert first.text(5) == timestamp(edited)
+    assert new.text(6) == timestamp(added)
+    tree.sortItems(8, Qt.SortOrder.DescendingOrder)
+    assert tree.topLevelItem(0).text(8) == "12"
+    window.instances.setCurrentIndex(window.instances.findData("other"))
+    qtbot.waitUntil(lambda: bool(dock.items["10"].text(4)))
+    assert not dock.items["10"].text(7)
+    window.instances.setCurrentIndex(window.instances.findData("local"))
+    qtbot.waitUntil(window.poll.isActive)
+    window.close()
+    reopened = Window(settings)
+    qtbot.addWidget(reopened)
+    assert reopened.recent_dock.items["7"].text(6) == timestamp(added)

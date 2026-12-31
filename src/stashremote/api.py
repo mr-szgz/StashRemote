@@ -27,6 +27,17 @@ query Performers($q: String!, $page: Int!, $sort: String, $direction: SortDirect
   }
 }
 """
+RECENT_PERFORMERS = """
+query RecentPerformers($ids: [ID!]!, $counts: Boolean!) {
+  findPerformers(ids: $ids, filter: {per_page: -1}) {
+    performers {
+      id created_at updated_at
+      scene_count @include(if: $counts)
+      image_count @include(if: $counts)
+    }
+  }
+}
+"""
 PERFORMER_IMAGE = """
 query PerformerImage($id: ID!) { findPerformer(id: $id) { image_path } }
 """

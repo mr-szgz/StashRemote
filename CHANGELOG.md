@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added Date Created, Last Modified and Added Date to Recent Performers. Added Date stays blank for older entries with no recorded date.
+- Added Fetch Data to Recent Performers to load or refresh scene and image counts for everyone listed.
+
+### Changed
+
+- Extended Stop to tagging in both Quick Tag tabs. The current batch finishes, confirmed matches disappear and unprocessed matches stay available without a new search.
+
 ## [0.51.0] - 2026-12-31
 
 ### Added

@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from functools import partial
 from itertools import batched
 from secrets import randbelow
@@ -109,12 +110,12 @@ class PerformerMenu(QMenu):
 PERFORMER_EXISTS = "Performer already exists"
 
 
-def set_controls_enabled(page, enabled):
+def set_controls_enabled(page, enabled, *, tagging=False):
     host = page.host
     controls = (
         host.performers,
         host.recent_dock,
-        *host.quick_tags,
+        *(tab for tab in host.quick_tags if not tagging or tab != page),
         page.close_button,
         host.instances,
         host.instances_page,
@@ -355,6 +356,7 @@ class QuickTagScenes(QWidget):
     def __init__(self, host, *, recent=False):
         super().__init__()
         self.recent = recent
+        self.tagging = False
         self.host = host
         self.serial = 0
         self.loading = None
@@ -590,6 +592,12 @@ class QuickTagScenes(QWidget):
         entry = {
             k: performer[k] for k in ("id", "name", "disambiguation", "alias_list")
         }
+        for person in recent:
+            if person["id"] == performer["id"]:
+                entry = person | entry
+                break
+        else:
+            entry["added_at"] = datetime.now(UTC).isoformat()
         ordered = [entry] + [p for p in recent if p["id"] != performer["id"]]
         limit = self.host.app_settings.recent_limit.value()
         save_recent_performers(self.host.settings, uid, ordered[:limit])
@@ -714,7 +722,10 @@ class QuickTagScenes(QWidget):
             self.filter_paths()
 
     def toggle_search(self):
-        if self.loading == self.serial:
+        if self.tagging:
+            self.stop_after_batch = True
+            self.search_button.setEnabled(False)
+        elif self.loading == self.serial:
             self.stop_search()
         else:
             self.refresh()
@@ -733,6 +744,8 @@ class QuickTagScenes(QWidget):
         self.update_selection()
 
     def refresh(self, *, background=False):
+        if self.tagging:
+            return
         if not self.recent and (
             self.performer is None or not self.search.text().strip()
         ):
@@ -916,7 +929,25 @@ class QuickTagScenes(QWidget):
         )
         progress.setValue(0)
         progress.show()
-        set_controls_enabled(self, False)
+        self.tagging = True
+        self.stop_after_batch = False
+        self.search_button.setText("Stop")
+        set_controls_enabled(self, False, tagging=True)
+        controls = [
+            self.scenes,
+            self.select_all,
+            self.add,
+            self.path_filter,
+            self.auto_search,
+            self.minutes,
+        ]
+        if not self.recent:
+            controls.extend(
+                [self.search, self.picker, self.new, self.search_performers]
+            )
+        locked = [control for control in controls if control.isEnabled()]
+        for control in locked:
+            control.setEnabled(False)
         batches = (
             (performer, batch)
             for performer, ids in groups.items()
@@ -930,12 +961,17 @@ class QuickTagScenes(QWidget):
                 for scene in data["bulkSceneUpdate"]:
                     tagged.setdefault(scene["id"], {})[performer] = people[performer]
                 progress.setValue(progress.value() + len(batch))
-                if progress.value() < total:
+                if not self.stop_after_batch and progress.value() < total:
                     send_batch()
                     return
+                self.tagging = False
+                self.search_button.setText("Search")
+                self.search_button.setEnabled(True)
+                for control in locked:
+                    control.setEnabled(True)
                 progress.hide()
                 self.remove_tagged(tagged)
-                set_controls_enabled(self, True)
+                set_controls_enabled(self, True, tagging=True)
 
             self.host.client.send(
                 self.host.instances.currentText(),
