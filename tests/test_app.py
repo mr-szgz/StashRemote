@@ -798,10 +798,11 @@ def test_layout_persists_on_close(qtbot, settings, server):
     assert reopened.size() == size
     assert reopened.tabs.indexOf(reopened.instance_settings) == -1
     assert reopened.activity.isHidden()
-    assert [reopened.activity_tabs.widget(i) for i in range(3)] == [
+    assert [reopened.activity_tabs.widget(i) for i in range(4)] == [
         reopened.history,
         reopened.task_output,
         reopened.stash_output,
+        reopened.error_output,
     ]
     assert reopened.tabs.widget(0) == reopened.tasks
     assert reopened.tabs.currentWidget() == reopened.queue_page
@@ -1543,7 +1544,7 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
                 {"q": '"Other Name"', "performer": "7", "page": 1},
             )
         )
-        == 2
+        == 1
     )
     tabs.tabBar().tabButton(tabs.indexOf(tag), QTabBar.ButtonPosition.RightSide).click()
     assert tabs.count() == 3
@@ -1585,6 +1586,7 @@ def test_paginated_tagging(qtbot, settings, server):
     qtbot.waitUntil(lambda: tag.status.text() == "No matching scenes")
     batches = [r[3]["ids"] for r in requests if r[2] == api.ADD_PERFORMER]
     assert [len(batch) for batch in batches] == [100] * 5 + [1]
+    assert sum(r[2] == api.UNTAGGED_SCENES for r in requests) == 3
     assert tag.progress.isHidden()
 
 
@@ -2112,6 +2114,7 @@ def test_activity_history(qtbot, settings, server, monkeypatch, tmp_path, direct
         "Stash Logs",
         "Task Logs",
         "History",
+        "Errors",
     ]
     assert tabs.isMovable()
     tabs.tabBar().moveTab(2, 0)
@@ -4582,7 +4585,7 @@ def test_log_rotation(qtbot, settings, monkeypatch):
     window.show_logs(entries[3:-1])
     assert logs.topLevelItem(2) is row
     assert observe.call_count == 3001
-    window.clear_logs()
+    window.stash_output.clear_output.click()
     window.show_logs([*entries[3:-1], extra, extra])
     assert logs.topLevelItemCount() == 2
     assert not logs.selectedItems()
@@ -5141,7 +5144,7 @@ def test_running_task_click(task_window, qtbot):
         assert item.text(3) == message
         jobs.pop(0)
     window.show_logs([{"time": TIME, "level": "Info", "message": message}] * 2)
-    tracker.track([job("42", "RUNNING")], stash_entry=window.log_snapshot[1])
+    tracker.track([job("42", "RUNNING")], stash_entry=window.stash_output.snapshot[1])
     qtbot.mouseClick(tracker, Qt.MouseButton.LeftButton)
     assert window.activity_tabs.currentWidget() == window.stash_output
     assert window.stash_output.logs.topLevelItem(1).isSelected()
@@ -5540,6 +5543,28 @@ def test_quick_tag_background_tabs(qtbot, task_window, monkeypatch):
     assert len(pending) == 1 and pending[0][0]["q"] == "changed"
     deliver(["keep-new"], 1)
     assert title(first) == "Quick Tag Scenes (1)"
+    first.timer.timeout.emit()
+    second.timer.timeout.emit()
+    assert first.search_button.text() == second.search_button.text() == "Stop"
+    first.search_button.click()
+    assert first.search_button.text() == "Search" and first.timer.isActive()
+    assert second.search_button.text() == "Stop"
+    first.search_button.click()
+    deliver(["keep-stale"], 2)
+    assert title(first) == "Quick Tag Scenes (1)"
+    deliver([], 0)
+    assert second.search_button.text() == "Search"
+    deliver(["keep-newest"], 1)
+    assert tree.topLevelItem(0).text(0) == "/keep-newest.mp4"
+    first.search.setText("fresh")
+    first.search_button.click()
+    deliver(["keep-page", "other"], 4)
+    assert pending[0][0]["page"] == 2
+    first.search_button.click()
+    deliver(["keep-late"], 4)
+    assert not pending and first.progress.isHidden()
+    assert title(first) == "Quick Tag Scenes (1)"
+    assert first.select_all.isEnabled() and tree.topLevelItemCount() == 2
     second.close_button.click()
     assert not second.timer.isActive()
 
@@ -5628,6 +5653,8 @@ def test_tag_recent_pairs(qtbot, task_window, settings, recent_cast, both):
         (v["performer"], v["ids"]) for _, _, q, v in requests if q == api.ADD_PERFORMER
     )
     assert tagged == ([("7", ["21"]), ("8", ["21"])] if both else [("7", ["21"])])
+    assert sum(r[2] == api.UNTAGGED_SCENES for r in requests) == 2
+    assert page.path_filter.text() == "21.MP4"
     assert ("21", "7") not in rows()
     assert title() == f"Quick Tag Recent Performers ({0 if both else 1})"
     if not both:
@@ -5649,6 +5676,13 @@ def test_recent_pages(qtbot, task_window, recent_cast):
         for _, _, q, v in requests
         if q == api.UNTAGGED_SCENES
     ] == [("7", 1), ("7", 2), ("8", 1), ("8", 2)]
+
+    page.select_all.click()
+    page.add.click()
+    qtbot.waitUntil(page.progress.isHidden)
+    assert page.visible_count == 0 and page.isEnabled()
+    assert sum(r[2] == api.UNTAGGED_SCENES for r in requests) == 4
+    assert sum(r[2] == api.ADD_PERFORMER for r in requests) == 6
 
 
 def test_recent_timer(task_window, recent_cast, settings, monkeypatch):
@@ -5684,6 +5718,12 @@ def test_recent_timer(task_window, recent_cast, settings, monkeypatch):
     window.quick_recent_action.trigger()
     tabs = window.tabs
     page = tabs.currentWidget()
+    page.search_button.click()
+    assert page.search_button.text() == "Stop"
+    page.search_button.click()
+    deliver("7", ["late"])
+    assert not pending and page.visible_count == 0
+    assert page.search_button.text() == "Search"
     page.search_button.click()
     deliver("7", ["hit", "hit", "other"])
     assert page.progress.value() == 1
@@ -5855,3 +5895,83 @@ def test_recent_dock_sync(qtbot, task_window, settings, recent_cast, monkeypatch
     assert not any(q == api.ADD_PERFORMER for _, _, q, _ in requests)
     window.open_quick_tag(recent_cast[0])
     assert dock.listing.topLevelItem(0).text(1) == "Alex (UK)"
+
+
+def test_oshash_errors(qtbot, task_window):
+    window, _, _ = task_window
+    window.log_poll.stop()
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    window.errors_action.trigger()
+    tool = window.errors
+    assert window.tabs.currentWidget() == tool
+    raw = window.error_output
+    window.activity_tabs.setCurrentWidget(raw)
+    entries = []
+    messages = []
+    cause = "cannot calculate oshash for non-readcloser"
+    for index in range(16):
+        path = f"/media/archive {index // 8}.zip/clip{index}.mp4"
+        if index < 14:
+            entries.append(
+                {"time": TIME, "level": "Info", "message": f"Fingerprinting {path}"}
+            )
+        messages.append(f"Error calculating fingerprint for {path}: {cause}")
+        entries.append({"time": TIME, "level": "Error", "message": messages[-1]})
+    window.show_logs(entries)
+    assert window.stash_output.logs.topLevelItemCount() == 30
+    assert raw.logs.topLevelItemCount() == tool.logs.topLevelItemCount() == 16
+    assert [raw.logs.topLevelItem(i).text(2) for i in range(16)] == messages
+    unrelated = {"time": TIME, "level": "Error", "message": "Other failure"}
+    window.show_logs([unrelated, dict(entries[-1], level="Info"), *entries])
+    assert window.stash_output.logs.topLevelItemCount() == 32
+    assert raw.logs.topLevelItemCount() == tool.logs.topLevelItemCount() == 16
+    tree = tool.logs
+    row = tree.topLevelItem(1)
+    assert row.text(1).endswith(cause) and "fingerprint" in row.text(1)
+    assert row.text(2) == "clip1.mp4"
+    server = "/media/archive 0.zip/clip1.mp4"
+    assert row.text(3) == server and not row.text(4)
+    tree.setCurrentItem(tree.topLevelItem(0))
+    tool.context_menu(tree.visualItemRect(row).center())
+    tool.menu.hide()
+    assert tree.selectedItems() == [row]
+    actions = window.history.path_actions
+    assert [a.data() for a in actions.copy.actions()] == [server]
+    assert not actions.open.isVisible()
+    window.history.set_mappings({"/media": r"D:\library"})
+    local = r"D:\library\archive 0.zip\clip1.mp4"
+    assert row.text(4) == raw.logs.topLevelItem(1).text(4) == local
+    window.history.prepare_path_actions(row.paths)
+    assert [a.data() for a in actions.copy.actions()] == [server, local]
+    assert actions.open.isVisible()
+    raw.clear_output.click()
+    window.show_logs([*entries, entries[-1]])
+    assert raw.logs.topLevelItemCount() == 1
+    assert tool.logs.topLevelItemCount() == 17
+
+
+@pytest.mark.parametrize("recent", [False, True])
+def test_tag_preserves_timer(qtbot, task_window, recent_cast, recent):
+    window, requests, _ = task_window
+    if recent:
+        window.quick_recent_action.trigger()
+        window.tabs.currentWidget().search_button.click()
+    else:
+        window.open_quick_tag(recent_cast[0])
+    page = window.tabs.currentWidget()
+    qtbot.waitUntil(page.select_all.isEnabled)
+    page.auto_search.click()
+    timer_id = page.timer.timerId()
+    page.scenes.setCurrentItem(page.scenes.topLevelItem(0))
+    before = page.visible_count
+    page.add.click()
+    qtbot.waitUntil(page.progress.isHidden)
+    assert page.visible_count == before - 1
+    assert page.timer.isActive() and page.timer.timerId() == timer_id
+    searches = [r for r in requests if r[2] == api.UNTAGGED_SCENES]
+    assert len(searches) == (2 if recent else 1)
+    page.timer.timeout.emit()
+    assert page.search_button.text() == "Stop"
+    qtbot.waitUntil(lambda: page.search_button.text() == "Search")
+    assert sum(r[2] == api.UNTAGGED_SCENES for r in requests) == 2 * len(searches)

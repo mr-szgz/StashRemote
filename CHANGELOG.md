@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Stop a manual or scheduled search in either Quick Tag tab without losing displayed results or interrupting other tabs.
+- Activity → Errors shows the original Stash log entries for OSHash fingerprint failures on non-readcloser files. Tools → Errors shows the cause, filename, server path and mapped path for each occurrence.
+
+### Changed
+
+- Both Quick Tag tabs now remove successfully tagged matches without searching again. Other matches, filters, scroll position and the automatic search schedule stay in place.
+
 ## [0.50.0] - 2026-12-31
 
 ### Added

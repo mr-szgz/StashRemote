@@ -243,7 +243,14 @@ class LogPanel(QWidget):
         self.performer_filter.changed.connect(self.apply_filter)
         actions.addWidget(self.performer_filter, 1)
         self.logs = table([*labels, "Server Path", "Mapped Path"])
-        widths = {"Time": 180, "Level": 85, "ID": 70, "Task": 180, "Message": 320}
+        widths = {
+            "Time": 180,
+            "Level": 85,
+            "ID": 70,
+            "Task": 180,
+            "Message": 320,
+            "Filename": 200,
+        }
         for column, label in enumerate(labels):
             self.logs.setColumnWidth(column, widths[label])
         self.logs.setColumnWidth(len(labels), 240)
@@ -283,10 +290,10 @@ class LogPanel(QWidget):
         self.follow.reveal()
 
     def insert_logs(self, index, entries):
-        items = [
-            LogItem([time, *values], self.history.mappings) for time, *values in entries
-        ]
-        self.insert_items(index, items)
+        self.insert_items(index, [self.make_item(entry) for entry in entries])
+
+    def make_item(self, entry):
+        return LogItem(entry, self.history.mappings)
 
     def insert_items(self, index, items):
         self.logs.insertTopLevelItems(index, items)
@@ -294,8 +301,6 @@ class LogPanel(QWidget):
             self.filter_item(item)
 
     def update_logs(self, previous, current):
-        if previous == current:
-            return
         scroll = self.logs.verticalScrollBar()
         position = scroll.value()
         # Occurrence numbers distinguish identical messages. Work backwards
@@ -355,6 +360,63 @@ class LogPanel(QWidget):
                 continue
             rows.append("\t".join(item.text(i) for i in range(self.logs.columnCount())))
         QApplication.clipboard().setText("\n".join(rows))
+
+
+OSHASH_CAUSE = "cannot calculate oshash for non-readcloser"
+
+
+def recognized_error(level, message):
+    return level.casefold() == "error" and message.endswith(OSHASH_CAUSE)
+
+
+class ServerLogPanel(LogPanel):
+    def __init__(self, history, refresh, *, analyzed=False):
+        self.analyzed = analyzed
+        labels = (
+            ["Time", "Message", "Filename"]
+            if analyzed
+            else ["Time", "Level", "Message"]
+        )
+
+        def reload():
+            self.cleared = Counter()
+            refresh()
+
+        super().__init__(history, labels, reload, self.clear_output_rows)
+
+    def clear_output_rows(self):
+        self.cleared = self.entries
+        self.snapshot = ()
+        self.logs.clear()
+
+    def reset(self):
+        self.entries = Counter()
+        self.clear_output_rows()
+
+    def display(self, occurrences, counts):
+        self.entries = counts
+        self.cleared = self.cleared & counts
+        visible = []
+        for key, number in occurrences:
+            if number > self.cleared[key]:
+                visible.append((key, number))
+                if len(visible) == STASH_LOG_LIMIT:
+                    break
+        snapshot = tuple(visible)
+        changed = self.snapshot != snapshot
+        if changed:
+            self.update_logs(self.snapshot, snapshot)
+            self.snapshot = snapshot
+        return changed
+
+    def make_item(self, entry):
+        item = super().make_item(entry)
+        if self.analyzed:
+            message = f"Failed to calculate OSHash fingerprint: {OSHASH_CAUSE}"
+            item.setText(1, message)
+            item.setToolTip(1, message)
+            item.set_paths(2, [folder_path(path).name for path in item.paths])
+        return item
 
 
 class TaskLogPanel(LogPanel):
@@ -1126,17 +1188,16 @@ class Window(QMainWindow):
         activity_layout.setContentsMargins(0, 0, 0, 0)
         activity_layout.addWidget(self.activity_tabs)
         self.history = History(settings)
-        self.stash_output = LogPanel(
-            self.history,
-            ["Time", "Level", "Message"],
-            self.reload_logs,
-            self.clear_logs,
-        )
+        self.stash_output = ServerLogPanel(self.history, self.refresh_logs)
+        self.error_output = ServerLogPanel(self.history, self.refresh_logs)
+        self.errors = ServerLogPanel(self.history, self.refresh_logs, analyzed=True)
+        self.server_panels = (self.stash_output, self.error_output, self.errors)
         self.task_output = TaskLogPanel(self.history, self.reload_task_logs)
         activity_pages = {
             "Stash Logs": self.stash_output,
             "Task Logs": self.task_output,
             "History": self.history,
+            "Errors": self.error_output,
         }
         for title, page in activity_pages.items():
             self.activity_tabs.addTab(page, title)
@@ -1153,13 +1214,19 @@ class Window(QMainWindow):
             self.tasks.drafts,
             self.paths.tree,
             self.performers.grid,
+            self.errors.logs,
         ):
             tree.itemSelectionChanged.connect(self.select_main_details)
             tree.itemClicked.connect(self.select_main_details)
         self.queue.currentItemChanged.connect(self.update_details)
         self.tabs.currentChanged.connect(self.select_main_details)
         self.paths.details_changed.connect(self.update_details)
-        for tree in (self.history.table, self.stash_output.logs, self.task_output.logs):
+        for tree in (
+            self.history.table,
+            self.stash_output.logs,
+            self.task_output.logs,
+            self.error_output.logs,
+        ):
             tree.itemSelectionChanged.connect(self.select_activity_details)
             tree.itemClicked.connect(self.select_activity_details)
         for page in activity_pages.values():
@@ -1214,6 +1281,7 @@ class Window(QMainWindow):
         self.performers_action = self.add_tab_action(
             self.tools, self.performers, "Performers"
         )
+        self.errors_action = self.add_tab_action(self.tools, self.errors, "Errors")
         self.quick_tag_action = self.tools.addAction(
             "Quick Tag Scenes", lambda: self.open_quick_tag()
         )
@@ -1226,6 +1294,8 @@ class Window(QMainWindow):
         activity_headers = {
             "activity": self.stash_output.logs.header(),
             "taskLogs": self.task_output.logs.header(),
+            "errorLogs": self.error_output.logs.header(),
+            "errors": self.errors.logs.header(),
             "history": self.history.table.header(),
         }
         self.layout_widgets = {
@@ -1575,11 +1645,10 @@ class Window(QMainWindow):
         self.tasks.templates.timer.stop()
         self.task_type.setCurrentIndex(0)
         self.show_queue([])
-        self.log_snapshot = ()
         self.log_entries = Counter()
         self.task_snapshot = {}
-        self.cleared_logs = Counter()
-        self.stash_output.logs.clear()
+        for panel in self.server_panels:
+            panel.reset()
         self.task_output.logs.clear()
         self.task_output.filter_run(None)
         self.history.reset()
@@ -1591,7 +1660,8 @@ class Window(QMainWindow):
         self.plugins.enabled_filter.setCurrentIndex(-1)
         active = self.instances.currentIndex() >= 0
         self.launch_button.setEnabled(active)
-        self.stash_output.refresh_output.setEnabled(active)
+        for panel in self.server_panels:
+            panel.refresh_output.setEnabled(active)
         self.task_output.refresh_output.setEnabled(active)
         self.settings_button.setEnabled(active)
         for action in self.tools.actions():
@@ -1670,10 +1740,6 @@ class Window(QMainWindow):
             self.paths.reload_dates()
         self.update_details()
 
-    def reload_logs(self):
-        self.cleared_logs = Counter()
-        self.refresh_logs()
-
     def refresh_logs(self):
         self.log_poll.stop()
         self.log_serial += 1
@@ -1704,6 +1770,9 @@ class Window(QMainWindow):
 
     def refresh_current(self):
         page = self.tabs.currentWidget()
+        if page == self.errors:
+            self.errors.refresh_output.click()
+            return
         if page == self.performers or isinstance(page, QuickTagScenes):
             page.refresh()
             return
@@ -1804,7 +1873,7 @@ class Window(QMainWindow):
             panel = self.stash_output
             panel.performer_filter.setCurrentIndex(0)
             self.show_activity_log(panel)
-            for index, entry in enumerate(self.log_snapshot):
+            for index, entry in enumerate(self.stash_output.snapshot):
                 if entry == tracker.stash_entry:
                     self.select_log_entry(panel.logs, panel.logs.topLevelItem(index))
                     break
@@ -2058,9 +2127,13 @@ class Window(QMainWindow):
         self.update_details()
 
     def update_details(self):
-        if self.activity_selection:
-            item = self.activity_selection.selectedItems()[0]
-            if self.activity_selection == self.history.table:
+        page = self.tabs.currentWidget()
+        tree = self.activity_selection
+        if tree is None and page == self.errors and self.errors.logs.selectedItems():
+            tree = self.errors.logs
+        if tree:
+            item = tree.selectedItems()[0]
+            if tree == self.history.table:
                 self.details.show_history(item)
                 return
             if item.media:
@@ -2072,13 +2145,12 @@ class Window(QMainWindow):
                     paths=item.paths,
                 )
                 return
-            header = self.activity_selection.headerItem()
+            header = tree.headerItem()
             self.details.show_details(
                 [(header.text(i), item.text(i)) for i in range(item.server_column)],
                 paths=item.paths,
             )
             return
-        page = self.tabs.currentWidget()
         if page == self.performers and self.performers.grid.selectedItems():
             item = self.performers.grid.currentItem()
             performer = item.data(Qt.ItemDataRole.UserRole)
@@ -2161,32 +2233,28 @@ class Window(QMainWindow):
                 item.setSelected(self.is_done(item))
         self.selection()
 
-    def clear_logs(self):
-        self.cleared_logs = self.log_entries
-        self.log_snapshot = ()
-        self.stash_output.logs.clear()
-
     def show_logs(self, entries):
         counts = Counter()
-        visible = []
+        occurrences = []
+        errors = []
         for entry in entries:
             key = entry["time"], entry["level"], entry["message"]
             counts[key] += 1
             if counts[key] == 1 and key not in self.log_entries:
                 self.history.observe(key[0], key[2])
-            if len(visible) < STASH_LOG_LIMIT and counts[key] > self.cleared_logs[key]:
-                visible.append((key, counts[key]))
-        if self.cleared_logs:
-            self.cleared_logs = self.cleared_logs & counts
+            occurrence = key, counts[key]
+            occurrences.append(occurrence)
+            if recognized_error(key[1], key[2]):
+                errors.append(occurrence)
         self.log_entries = counts
         self.history.flush()
-        snapshot = tuple(visible)
-        if self.log_snapshot == snapshot:
-            return
-        self.stash_output.update_logs(self.log_snapshot, snapshot)
-        self.log_snapshot = snapshot
-        if self.activity_selection:
-            self.update_details()
+        for panel in self.server_panels:
+            rows = occurrences if panel == self.stash_output else errors
+            if panel.display(rows, counts) and (
+                self.activity_selection == panel.logs
+                or self.tabs.currentWidget() == panel
+            ):
+                self.update_details()
 
     def selection(self):
         for item in self.rows():

@@ -152,7 +152,7 @@ def create_performer(page, name, select):
     send(api.PERFORMER_NAME, {"name": name}, checked)
 
 
-def search_field(layout, placeholder, submit, new=None):
+def search_field(layout, placeholder, submit, button, new=None):
     row = QHBoxLayout()
     layout.addLayout(row)
     field = QLineEdit()
@@ -162,8 +162,6 @@ def search_field(layout, placeholder, submit, new=None):
     row.addWidget(field)
     if new is not None:
         row.addWidget(new)
-    button = QPushButton("Search")
-    button.clicked.connect(submit)
     row.addWidget(button)
     return field
 
@@ -183,7 +181,11 @@ class Performers(QWidget):
         self.new.clicked.connect(
             lambda: create_performer(self, self.search.text(), self.show_created)
         )
-        self.search = search_field(layout, "Search performers", self.refresh, self.new)
+        button = QPushButton("Search")
+        button.clicked.connect(self.refresh)
+        self.search = search_field(
+            layout, "Search performers", self.refresh, button, self.new
+        )
         self.search.textChanged.connect(self.update_new)
         row = QHBoxLayout()
         layout.addLayout(row)
@@ -363,12 +365,13 @@ class QuickTagScenes(QWidget):
         self.query_panel = QWidget()
         query_layout = QVBoxLayout(self.query_panel)
         query_layout.setContentsMargins(0, 0, 0, 0)
-        if recent:
-            self.search_button = QPushButton("Search")
-            self.search_button.clicked.connect(self.refresh)
-        else:
+        self.search_button = QPushButton("Search")
+        self.search_button.clicked.connect(self.toggle_search)
+        if not recent:
             self.setup_picker(layout)
-            self.search = search_field(query_layout, "Search scenes", self.refresh)
+            self.search = search_field(
+                query_layout, "Search scenes", self.refresh, self.search_button
+            )
             self.search.textChanged.connect(self.clear_results)
         self.filter_key = f"instances/{host.instances.currentData()}/recentPathFilters"
         self.path_filter = PerformerPicker()
@@ -636,6 +639,7 @@ class QuickTagScenes(QWidget):
     def clear_results(self):
         self.serial += 1
         self.queued = False
+        self.search_button.setText("Search")
         self.visible_count = 0
         self.update_title()
         self.progress.hide()
@@ -709,6 +713,25 @@ class QuickTagScenes(QWidget):
         if tree.topLevelItemCount() != count:
             self.filter_paths()
 
+    def toggle_search(self):
+        if self.loading == self.serial:
+            self.stop_search()
+        else:
+            self.refresh()
+
+    def stop_search(self):
+        self.serial += 1
+        self.queued = False
+        self.finish_search()
+
+    def finish_search(self):
+        self.loading = None
+        self.search_button.setText("Search")
+        self.update_title()
+        self.progress.hide()
+        self.scenes.setEnabled(True)
+        self.update_selection()
+
     def refresh(self, *, background=False):
         if not self.recent and (
             self.performer is None or not self.search.text().strip()
@@ -731,6 +754,7 @@ class QuickTagScenes(QWidget):
             self.searches = [(self.performer, self.search.text())]
         self.seen_pairs = set()
         self.loading = self.serial
+        self.search_button.setText("Stop")
         if not background:
             self.scenes.setEnabled(False)
             self.add.setEnabled(False)
@@ -779,6 +803,8 @@ class QuickTagScenes(QWidget):
         person, query = self.searches[index]
 
         def receive(data):
+            if self.loading != serial:
+                return
             if serial != self.serial:
                 self.loading = None
                 if self.queued:
@@ -838,11 +864,7 @@ class QuickTagScenes(QWidget):
                         item for item in replacement if item.pair[1] in self.recent_ids
                     ]
                 self.replace_results(replacement)
-            self.loading = None
-            self.update_title()
-            self.progress.hide()
-            self.scenes.setEnabled(True)
-            self.update_selection()
+            self.finish_search()
 
         self.host.client.send(
             self.host.instances.currentText(),
@@ -852,8 +874,35 @@ class QuickTagScenes(QWidget):
             receive,
         )
 
+    def remove_tagged(self, tagged):
+        tree = self.scenes
+        position = tree.verticalScrollBar().value()
+        with QSignalBlocker(tree):
+            sorting = tree.isSortingEnabled()
+            tree.setSortingEnabled(False)
+            for index in reversed(range(tree.topLevelItemCount())):
+                item = tree.topLevelItem(index)
+                scene, performer = item.pair
+                if scene not in tagged:
+                    continue
+                if performer in tagged[scene]:
+                    tree.takeTopLevelItem(index)
+                else:
+                    item.performers = [*item.performers, *tagged[scene].values()]
+                    names = [performer_label(person) for person in item.performers]
+                    item.setText(3, list_summary(names))
+                    item.setToolTip(3, "\n".join(names))
+            tree.setSortingEnabled(sorting)
+            self.filter_paths()
+            tree.verticalScrollBar().setValue(position)
+        if self.host.tabs.currentWidget() == self:
+            self.host.update_details()
+
     def apply(self):
-        self.serial += 1
+        if self.loading is not None:
+            self.stop_search()
+        people = {person["id"]: person for person, _ in self.searches}
+        tagged = {}
         groups = {}
         for item in self.scenes.selectedItems():
             if not item.isHidden():
@@ -878,12 +927,15 @@ class QuickTagScenes(QWidget):
             performer, batch = next(batches)
 
             def complete(data):
-                progress.setValue(progress.value() + len(data["bulkSceneUpdate"]))
+                for scene in data["bulkSceneUpdate"]:
+                    tagged.setdefault(scene["id"], {})[performer] = people[performer]
+                progress.setValue(progress.value() + len(batch))
                 if progress.value() < total:
                     send_batch()
                     return
+                progress.hide()
+                self.remove_tagged(tagged)
                 set_controls_enabled(self, True)
-                self.refresh()
 
             self.host.client.send(
                 self.host.instances.currentText(),
