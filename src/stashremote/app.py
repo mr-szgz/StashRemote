@@ -1225,16 +1225,14 @@ class Window(QMainWindow):
         page.performer_changed.connect(select_details)
         page.scenes.itemSelectionChanged.connect(select_details)
         page.scenes.itemClicked.connect(select_details)
-        self.open_tab(page, "Quick Tag Scenes", lambda: self.close_quick_tag(page))
+        self.open_tab(page, page.tab_title(), lambda: self.close_quick_tag(page))
         if performer is None:
             page.picker.setFocus()
         else:
             page.select_performer(performer)
 
     def close_quick_tag(self, page):
-        page.delay.stop()
-        page.lookup_serial += 1
-        page.serial += 1
+        page.suspend()
         self.quick_tags.remove(page)
         self.tabs.removeTab(self.tabs.indexOf(page))
         page.deleteLater()
@@ -1274,6 +1272,8 @@ class Window(QMainWindow):
         if not self.confirm_settings(self.close):
             event.ignore()
             return
+        for page in self.quick_tags:
+            page.suspend()
         self.tasks.templates.timer.stop()
         self.poll.stop()
         self.queue_serial += 1
@@ -1396,9 +1396,7 @@ class Window(QMainWindow):
         pages = self.quick_tags.copy()
         with QSignalBlocker(self.tabs):
             for page in pages:
-                page.delay.stop()
-                page.lookup_serial += 1
-                page.serial += 1
+                page.suspend()
                 self.tabs.removeTab(self.tabs.indexOf(page))
         self.quick_tags.clear()
         edits = [section.changes() for section in self.instance_settings.sections]
@@ -1419,9 +1417,10 @@ class Window(QMainWindow):
                 self.quick_tags.append(page)
                 self.open_tab(
                     page,
-                    "Quick Tag Scenes",
+                    page.tab_title(),
                     lambda checked=False, page=page: self.close_quick_tag(page),
                 )
+                page.schedule()
                 if not page.progress.isHidden():
                     page.refresh()
             self.tabs.setCurrentWidget(current)

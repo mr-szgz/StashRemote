@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added the number of scenes matching the path filter to each Quick Tag Scenes tab title.
+- Added optional automatic searches for each Quick Tag Scenes tab. Background searches keep the previous results visible and preserve selections that still match.
+
 ## [0.47.0] - 2026-12-23
 
 ### Added

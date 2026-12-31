@@ -1480,9 +1480,10 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
     action.trigger()
     tag = window.tabs.currentWidget()
     assert tabs.currentWidget() == tag
-    assert tabs.tabText(tabs.indexOf(tag)) == "Quick Tag Scenes"
+    assert tabs.tabText(tabs.indexOf(tag)) == "Quick Tag Scenes (0)"
     assert tag.search.text() == '"Alex" OR "A Smith" OR "Lex"'
     qtbot.waitUntil(lambda: tag.scenes.topLevelItemCount() == 2)
+    assert tabs.tabText(tabs.indexOf(tag)) == "Quick Tag Scenes (2)"
     qtbot.waitUntil(window.details.preview.isVisible)
     header = tag.scenes.header()
     assert header.sectionsMovable() and header.isFirstSectionMovable()
@@ -4774,16 +4775,20 @@ def test_notification_instance(qtbot, settings, server):
     window.quick_tag_action.trigger()
     page = window.quick_tags[0]
     page.picker.setText("unsaved")
+    page.auto_search.setChecked(True)
+    assert page.timer.isActive()
     control = window.instance_settings.generation.numbers["parallelTasks"]
     control.setValue(17)
     window.notifications.clicked.emit(("a", server[0], "8", TIME))
     qtbot.waitUntil(window.poll.isActive)
     assert window.instances.currentData() == "a"
     assert not window.quick_tags
+    assert not page.timer.isActive()
     window.instances.setCurrentIndex(1)
     qtbot.waitUntil(window.instance_settings.isEnabled)
     assert window.quick_tags == [page]
     assert page.picker.text() == "unsaved"
+    assert page.timer.isActive()
     assert control.value() == 17
     window.instance_settings.revert()
 
@@ -5431,3 +5436,132 @@ def test_manual_queue_refresh(task_window, queue_state, qtbot):
     assert [row.text(0) for row in window.rows()] == ["9"]
     assert window.queue.selectedItems()[0].text(0) == "9"
     assert window.running_task.isHidden()
+
+
+def test_quick_tag_background_tabs(qtbot, task_window, monkeypatch):
+    window, _, _ = task_window
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    tabs = window.tabs
+    pending = []
+    send = window.client.send
+
+    def capture(url, key, query, variables, receive):
+        if query == api.UNTAGGED_SCENES:
+            pending.append((variables, receive))
+        else:
+            return send(url, key, query, variables, receive)
+
+    monkeypatch.setattr(window.client, "send", capture)
+
+    def deliver(ids, count):
+        scenes = [
+            {
+                "id": i,
+                "created_at": TIME,
+                "files": [{"path": f"/{i}.mp4"}],
+                "tags": [],
+                "performers": [],
+            }
+            for i in ids
+        ]
+        pending.pop(0)[1]({"findScenes": {"count": count, "scenes": scenes}})
+
+    def title(page):
+        return tabs.tabText(tabs.indexOf(page))
+
+    for uid, name, minutes in (("8", "Sam", 2), ("9", "Kim", 7)):
+        window.open_quick_tag(
+            {
+                "id": uid,
+                "name": name,
+                "alias_list": [],
+                "disambiguation": None,
+                "image_path": None,
+            }
+        )
+        page = tabs.currentWidget()
+        assert title(page) == "Quick Tag Scenes (0)"
+        assert not page.timer.isActive() and not page.auto_search.isChecked()
+        assert page.minutes.text() == "10 minutes"
+        deliver(["keep1", "keep2", "drop"], 3)
+        assert title(page) == "Quick Tag Scenes (3)"
+        page.minutes.setValue(minutes)
+        page.auto_search.click()
+        assert page.timer.interval() == minutes * 60000
+    first, second = window.quick_tags
+    first.path_filter.setText("KEEP")
+    assert title(first) == "Quick Tag Scenes (2)"
+    tree = first.scenes
+    tree.setCurrentItem(
+        next(
+            tree.topLevelItem(i)
+            for i in range(3)
+            if tree.topLevelItem(i).text(0) == "/keep2.mp4"
+        )
+    )
+    first.select_all.click()
+    assert len(tree.selectedItems()) == 2
+    tabs.setCurrentWidget(window.tasks)
+    window.tasks.drafts.setFocus()
+    focus = window.focusWidget()
+    first.timer.timeout.emit()
+    first.timer.timeout.emit()
+    first.refresh()
+    assert len(pending) == 1
+    assert pending[0][0] == {"q": first.search.text(), "performer": "8", "page": 1}
+    deliver(["keep1"], 4)
+    assert title(first) == "Quick Tag Scenes (2)"
+    assert tree.topLevelItemCount() == 3
+    first.timer.timeout.emit()
+    assert len(pending) == 1 and pending[0][0]["page"] == 2
+    deliver(["keep2", "keep3", "other"], 4)
+    assert title(first) == "Quick Tag Scenes (3)"
+    assert {row.text(0) for row in tree.selectedItems()} == {"/keep1.mp4", "/keep2.mp4"}
+    assert tree.currentItem().text(0) == "/keep2.mp4"
+    assert first.status.text() == "2 of 3 scenes selected"
+    first.auto_search.click()
+    assert not first.timer.isActive()
+    first.timer.timeout.emit()
+    second.timer.timeout.emit()
+    assert len(pending) == 1 and pending[0][0]["performer"] == "9"
+    deliver([], 0)
+    assert title(second) == "Quick Tag Scenes (0)"
+    assert title(first) == "Quick Tag Scenes (3)"
+    assert tabs.currentWidget() == window.tasks and window.focusWidget() == focus
+    first.auto_search.click()
+    first.timer.timeout.emit()
+    first.search.setText("changed")
+    assert title(first) == "Quick Tag Scenes (0)"
+    first.search.returnPressed.emit()
+    assert len(pending) == 1
+    deliver(["keep-old"], 1)
+    assert title(first) == "Quick Tag Scenes (0)"
+    assert len(pending) == 1 and pending[0][0]["q"] == "changed"
+    deliver(["keep-new"], 1)
+    assert title(first) == "Quick Tag Scenes (1)"
+    second.close_button.click()
+    assert not second.timer.isActive()
+
+
+def test_quick_tag_timed_search(task_window, qtbot):
+    window, requests, _ = task_window
+    window.open_quick_tag(
+        {"id": "8", "name": "Sam", "alias_list": [], "disambiguation": None}
+    )
+    page = window.tabs.currentWidget()
+    qtbot.waitUntil(page.select_all.isEnabled)
+    window.tabs.setCurrentWidget(window.tasks)
+    page.search.setText("new query")
+    page.path_filter.setText("22")
+    page.auto_search.click()
+    page.minutes.setValue(3)
+    assert page.timer.interval() == 180000
+    page.timer.setInterval(100)
+    qtbot.waitUntil(lambda: page.visible_count == 1)
+    page.auto_search.click()
+    assert window.tabs.currentWidget() == window.tasks
+    assert window.tabs.tabText(window.tabs.indexOf(page)) == "Quick Tag Scenes (1)"
+    assert any(
+        q == api.UNTAGGED_SCENES and v["q"] == "new query" for _, _, q, v in requests
+    )

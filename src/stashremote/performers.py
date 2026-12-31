@@ -5,6 +5,7 @@ from secrets import randbelow
 from PySide6.QtCore import (
     QDateTime,
     QEvent,
+    QItemSelectionModel,
     QModelIndex,
     QSignalBlocker,
     QSize,
@@ -18,6 +19,7 @@ from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QCompleter,
     QHBoxLayout,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -350,6 +353,8 @@ class QuickTagScenes(QWidget):
         super().__init__()
         self.host = host
         self.serial = 0
+        self.loading = None
+        self.queued = False
         self.lookup_serial = 0
         self.performer = None
         layout = QVBoxLayout(self)
@@ -403,6 +408,21 @@ class QuickTagScenes(QWidget):
         self.suggestions.activated[str].connect(self.path_filter.setText)
         self.suggestions.activated[str].connect(self.remember_path)
         query_layout.addWidget(self.path_filter)
+        timing = QHBoxLayout()
+        query_layout.addLayout(timing)
+        self.auto_search = QCheckBox("Automatically search every")
+        self.minutes = QSpinBox()
+        self.minutes.setRange(1, 2_147_483_647 // 60_000)
+        self.minutes.setValue(10)
+        self.minutes.setSuffix(" minutes")
+        self.minutes.setAccessibleName("Search interval")
+        timing.addWidget(self.auto_search)
+        timing.addWidget(self.minutes)
+        timing.addStretch()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.background_search)
+        self.auto_search.toggled.connect(self.schedule)
+        self.minutes.valueChanged.connect(self.schedule)
         layout.addWidget(self.query_panel)
         self.progress = QProgressBar()
         layout.addWidget(self.progress)
@@ -549,16 +569,52 @@ class QuickTagScenes(QWidget):
         self.recents_changed.emit()
         self.picker.setText(performer_label(performer))
         self.query_panel.setEnabled(True)
-        self.search.setText(scene_search(performer))
+        self.clear_results()
+        with QSignalBlocker(self.search):
+            self.search.setText(scene_search(performer))
         self.search.setCursorPosition(0)
         self.refresh()
         self.performer_changed.emit()
 
+    def schedule(self):
+        if self.auto_search.isChecked():
+            self.timer.start(self.minutes.value() * 60_000)
+        else:
+            self.timer.stop()
+
+    def suspend(self):
+        self.timer.stop()
+        self.delay.stop()
+        self.lookup_serial += 1
+        self.serial += 1
+        self.queued = False
+
+    def background_search(self):
+        if (
+            self.timer.isActive()
+            and self.isEnabled()
+            and self.progress.isHidden()
+            and self.loading is None
+        ):
+            self.refresh(background=True)
+
+    def tab_title(self):
+        return f"Quick Tag Scenes ({self.visible_count})"
+
+    def update_title(self):
+        tabs = self.host.tabs
+        index = tabs.indexOf(self)
+        if index >= 0:
+            tabs.setTabText(index, self.tab_title())
+
     def clear_results(self):
         self.serial += 1
+        self.queued = False
         self.visible_count = 0
+        self.update_title()
         self.progress.hide()
         self.scenes.clear()
+        self.scenes.setEnabled(True)
         self.status.clear()
         self.select_all.setEnabled(False)
         self.add.setEnabled(False)
@@ -598,6 +654,7 @@ class QuickTagScenes(QWidget):
         )
         if selected and current.isHidden() and self.host.tabs.currentWidget() == self:
             self.host.details.show_details([])
+        self.update_title()
         if self.progress.isHidden():
             self.update_selection()
 
@@ -610,21 +667,60 @@ class QuickTagScenes(QWidget):
             f"{selected} of {total} scenes selected" if total else "No matching scenes"
         )
 
-    def refresh(self):
-        self.clear_results()
+    def refresh(self, *, background=False):
         if self.performer is None or not self.search.text().strip():
             return
-        self.scenes.setEnabled(False)
-        self.status.setText("Searching…")
-        progress = self.progress
-        progress.setRange(0, 0)
-        progress.setFormat("Searching scenes %v / %m")
-        progress.show()
-        self.load_page(self.serial, 1)
+        if self.loading is not None:
+            self.queued = self.loading != self.serial
+            return
+        self.loading = self.serial
+        if not background:
+            self.scenes.setEnabled(False)
+            self.add.setEnabled(False)
+            self.select_all.setEnabled(False)
+            self.status.setText("Searching…")
+            self.progress.setRange(0, 0)
+            self.progress.setFormat("Searching scenes %v / %m")
+            self.progress.show()
+        # Keep completed rows interactive while assembling a replacement.
+        replacement = [] if background or self.scenes.topLevelItemCount() else None
+        self.load_page(self.serial, 1, replacement)
 
-    def load_page(self, serial, page):
+    def replace_results(self, items):
+        tree = self.scenes
+        role = Qt.ItemDataRole.UserRole
+        selected = {item.data(0, role) for item in tree.selectedItems()}
+        current = tree.currentItem()
+        current_id = current.data(0, role) if current else None
+        position = tree.verticalScrollBar().value()
+        with QSignalBlocker(tree):
+            tree.clear()
+            tree.addTopLevelItems(items)
+            self.visible_count = 0
+            self.filter_items(items)
+            for item in items:
+                uid = item.data(0, role)
+                if uid in selected and not item.isHidden():
+                    if uid == current_id:
+                        tree.setCurrentItem(
+                            item, 0, QItemSelectionModel.SelectionFlag.NoUpdate
+                        )
+                    item.setSelected(True)
+            tree.verticalScrollBar().setValue(position)
+        if (
+            selected
+            and self.host.tabs.currentWidget() == self
+            and not self.host.activity_selection
+        ):
+            self.host.update_details()
+
+    def load_page(self, serial, page, replacement):
         def receive(data):
             if serial != self.serial:
+                self.loading = None
+                if self.queued:
+                    self.queued = False
+                    self.refresh()
                 return
             result = data["findScenes"]
             items = []
@@ -645,14 +741,23 @@ class QuickTagScenes(QWidget):
                     item.setToolTip(column, "\n".join(values))
                 item.setData(0, Qt.ItemDataRole.UserRole, scene["id"])
                 items.append(item)
-            self.scenes.addTopLevelItems(items)
-            self.filter_items(items)
-            loaded = self.scenes.topLevelItemCount()
-            self.progress.setMaximum(result["count"])
-            self.progress.setValue(loaded)
+            if replacement is None:
+                self.scenes.addTopLevelItems(items)
+                self.filter_items(items)
+                loaded = self.scenes.topLevelItemCount()
+            else:
+                replacement.extend(items)
+                loaded = len(replacement)
+            if not self.progress.isHidden():
+                self.progress.setMaximum(result["count"])
+                self.progress.setValue(loaded)
             if loaded < result["count"]:
-                self.load_page(serial, page + 1)
+                self.load_page(serial, page + 1, replacement)
                 return
+            if replacement is not None:
+                self.replace_results(replacement)
+            self.loading = None
+            self.update_title()
             self.progress.hide()
             self.scenes.setEnabled(True)
             self.update_selection()
@@ -666,6 +771,7 @@ class QuickTagScenes(QWidget):
         )
 
     def apply(self):
+        self.serial += 1
         ids = [
             item.data(0, Qt.ItemDataRole.UserRole)
             for item in self.scenes.selectedItems()
