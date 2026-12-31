@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-31
+
 ### Added
 
 - Stop a manual or scheduled search in either Quick Tag tab without losing displayed results or interrupting other tabs.
