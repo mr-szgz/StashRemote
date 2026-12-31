@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.50.0] - 2026-12-31
+
 ### Added
 
 - Added a Recent Performers dock with sortable, resizable columns. Use the buttons or right-click menu to remove selected entries or clear the active instance’s recent list.
