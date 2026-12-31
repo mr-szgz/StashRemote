@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-30
+
 ### Added
 
 - Added the number of scenes matching the path filter to each Quick Tag Scenes tab title.
