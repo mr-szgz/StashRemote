@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.53.0] - 2027-01-02
+
 ### Added
 
 - Added Open in New Performers Tab and Launch Performer to Recent Performers. Each new tab keeps its own search and selection.
