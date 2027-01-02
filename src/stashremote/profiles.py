@@ -134,6 +134,7 @@ def save_instance(settings, uid, url, key):
     if settings.value(path + "/url") != url:
         settings.remove(path + "/recentPerformers")
         settings.remove(path + "/recentPathFilters")
+        settings.remove(path + "/quickTag")
     settings.setValue(path + "/url", url)
     settings.setValue("current", uid)
 

@@ -463,7 +463,7 @@ class QuickTagScenes(QWidget):
     recents_changed = Signal()
     performer_changed = Signal()
 
-    def __init__(self, host, *, recent=False):
+    def __init__(self, host, *, recent=False, state=None):
         super().__init__()
         self.recent = recent
         self.tagging = False
@@ -515,7 +515,18 @@ class QuickTagScenes(QWidget):
         self.auto_search = QCheckBox("Automatically search every")
         self.minutes = QSpinBox()
         self.minutes.setRange(1, 2_147_483_647 // 60_000)
-        self.minutes.setValue(10)
+        tool = "recent" if recent else "scenes"
+        self.defaults_key = f"instances/{host.instances.currentData()}/quickTag/{tool}"
+        if state is None:
+            self.minutes.setValue(
+                host.settings.value(f"{self.defaults_key}/minutes", 10, type=int)
+            )
+            self.auto_search.setChecked(
+                host.settings.value(f"{self.defaults_key}/enabled", False, type=bool)
+            )
+        else:
+            self.minutes.setValue(state["minutes"])
+            self.auto_search.setChecked(state["enabled"])
         self.minutes.setSuffix(" minutes")
         self.minutes.setAccessibleName("Search interval")
         timing.addWidget(self.auto_search)
@@ -523,8 +534,8 @@ class QuickTagScenes(QWidget):
         timing.addStretch()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.background_search)
-        self.auto_search.toggled.connect(self.schedule)
-        self.minutes.valueChanged.connect(self.schedule)
+        self.auto_search.toggled.connect(self.save_schedule)
+        self.minutes.valueChanged.connect(self.save_schedule)
         layout.addWidget(self.query_panel)
         self.progress = QProgressBar()
         layout.addWidget(self.progress)
@@ -565,6 +576,38 @@ class QuickTagScenes(QWidget):
         self.scenes.itemSelectionChanged.connect(self.update_selection)
         row.addWidget(self.add)
         self.reset()
+        if state is not None:
+            self.path_filter.setText(state["path"])
+            if not recent:
+                self.performer = state["performer"]
+                self.picker.setText(state["picker"])
+                self.query_panel.setEnabled(self.performer is not None)
+                self.search.setText(state["query"])
+        if not recent:
+            self.search.textChanged.connect(self.schedule)
+        self.schedule()
+
+    def session_state(self):
+        state = {
+            "recent": self.recent,
+            "path": self.path_filter.text(),
+            "enabled": self.auto_search.isChecked(),
+            "minutes": self.minutes.value(),
+        }
+        if not self.recent:
+            state.update(
+                performer=(
+                    {
+                        key: self.performer[key]
+                        for key in ("id", "name", "alias_list", "disambiguation")
+                    }
+                    if self.performer is not None
+                    else None
+                ),
+                picker=self.picker.text(),
+                query=self.search.text(),
+            )
+        return state
 
     def setup_picker(self, layout):
         self.picker = PerformerPicker()
@@ -743,6 +786,7 @@ class QuickTagScenes(QWidget):
         with QSignalBlocker(self.search):
             self.search.setText(scene_search(performer))
         self.search.setCursorPosition(0)
+        self.schedule()
         self.refresh()
         self.performer_changed.emit()
 
@@ -782,11 +826,22 @@ class QuickTagScenes(QWidget):
                 item.setText(3, list_summary(names))
                 item.setToolTip(3, "\n".join(names))
 
+    def save_schedule(self):
+        settings = self.host.settings
+        settings.setValue(f"{self.defaults_key}/enabled", self.auto_search.isChecked())
+        settings.setValue(f"{self.defaults_key}/minutes", self.minutes.value())
+        self.schedule()
+
     def schedule(self):
-        if self.auto_search.isChecked():
-            self.timer.start(self.minutes.value() * 60_000)
-        else:
+        ready = self.recent or (
+            self.performer is not None and self.search.text().strip()
+        )
+        if not self.auto_search.isChecked() or not ready:
             self.timer.stop()
+            return
+        interval = self.minutes.value() * 60_000
+        if not self.timer.isActive() or self.timer.interval() != interval:
+            self.timer.start(interval)
 
     def suspend(self):
         self.timer.stop()

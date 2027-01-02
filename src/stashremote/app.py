@@ -1,3 +1,4 @@
+import json
 import sys
 from collections import Counter, deque
 from dataclasses import replace
@@ -1161,6 +1162,8 @@ class Window(QMainWindow):
         self.notifications.clicked.connect(self.open_notification)
         self.notification_run = None
         self.parked_work = {}
+        self.parked_tags = {}
+        self.quick_instance = None
         self.deferred_notification = None
         self.resize(1320, 720)
         self.settings_serial = 0
@@ -1537,8 +1540,8 @@ class Window(QMainWindow):
         self.performers.refresh(select_id=performer["id"])
         self.performers_action.trigger()
 
-    def open_quick_tag(self, performer=None, *, recent=False):
-        page = QuickTagScenes(self, recent=recent)
+    def open_quick_tag(self, performer=None, *, recent=False, state=None):
+        page = QuickTagScenes(self, recent=recent, state=state)
         self.quick_tags.append(page)
 
         def select_details():
@@ -1557,6 +1560,7 @@ class Window(QMainWindow):
             page.picker.setFocus()
         else:
             page.select_performer(performer)
+        return page
 
     def close_quick_tag(self, page):
         page.suspend()
@@ -1599,6 +1603,7 @@ class Window(QMainWindow):
         if not self.confirm_settings(self.close):
             event.ignore()
             return
+        self.save_quick_tabs()
         for page in self.quick_tags:
             page.suspend()
         self.tasks.templates.timer.stop()
@@ -1718,39 +1723,85 @@ class Window(QMainWindow):
             self.instances_page.listing.removeRow(self.instances.currentIndex())
         self.instances.removeItem(self.instances.currentIndex())
 
+    def save_quick_tabs(self, *, park=False):
+        if self.quick_instance is None:
+            return
+        uid, url = self.quick_instance
+        if self.settings.value(f"instances/{uid}/url") != url:
+            return
+        key = f"instances/{uid}/quickTag/session"
+        if not self.quick_tags:
+            self.settings.remove(key)
+            return
+        pages = sorted(
+            [self.queue_page, self.tasks, *self.quick_tags], key=self.tabs.indexOf
+        )
+        current = self.tabs.currentWidget()
+        fixed = {self.queue_page: "queue", self.tasks: "tasks"}
+        session = {
+            "tabs": [
+                fixed[page] if page in fixed else page.session_state() for page in pages
+            ],
+            "active": pages.index(current) if current in pages else None,
+        }
+        self.settings.setValue(key, json.dumps(session))
+        if park:
+            self.parked_tags[self.quick_instance] = {
+                i: page for i, page in enumerate(pages) if page in self.quick_tags
+            }
+
+    def restore_quick_tabs(self):
+        uid, _ = self.quick_instance
+        key = f"instances/{uid}/quickTag/session"
+        if not self.settings.contains(key):
+            return
+        session = json.loads(self.settings.value(key))
+        fixed = {"queue": self.queue_page, "tasks": self.tasks}
+        parked = self.parked_tags.pop(self.quick_instance, None)
+        with QSignalBlocker(self.tabs):
+            current = self.tabs.currentWidget()
+            for index, state in enumerate(session["tabs"]):
+                if isinstance(state, str):
+                    page = fixed[state]
+                elif parked is not None:
+                    page = parked[index]
+                    self.quick_tags.append(page)
+                    self.open_tab(
+                        page,
+                        page.tab_title(),
+                        lambda checked=False, page=page: self.close_quick_tag(page),
+                    )
+                    page.schedule()
+                    if not page.progress.isHidden():
+                        page.refresh()
+                else:
+                    page = self.open_quick_tag(recent=state["recent"], state=state)
+                self.tabs.tabBar().moveTab(self.tabs.indexOf(page), index)
+                if index == session["active"] and self.notification_run is None:
+                    current = page
+            self.tabs.setCurrentWidget(current)
+        self.select_main_details()
+
     def park_work(self):
         key = self.instances.currentData(), self.instances.currentText()
-        pages = self.quick_tags.copy()
+        self.save_quick_tabs(park=True)
+        self.quick_instance = None
         with QSignalBlocker(self.tabs):
-            for page in pages:
+            for page in self.quick_tags:
                 page.suspend()
                 self.tabs.removeTab(self.tabs.indexOf(page))
         self.quick_tags.clear()
         edits = [section.changes() for section in self.instance_settings.sections]
         self.parked_work[key] = (
-            pages,
             edits,
             self.performers.search.text(),
             self.plugins.search.text(),
         )
 
     def restore_work(self, work):
-        pages, edits, performer, plugin = work
+        edits, performer, plugin = work
         self.performers.search.setText(performer)
         self.plugins.search.setText(plugin)
-        with QSignalBlocker(self.tabs):
-            current = self.tabs.currentWidget()
-            for page in pages:
-                self.quick_tags.append(page)
-                self.open_tab(
-                    page,
-                    page.tab_title(),
-                    lambda checked=False, page=page: self.close_quick_tag(page),
-                )
-                page.schedule()
-                if not page.progress.isHidden():
-                    page.refresh()
-            self.tabs.setCurrentWidget(current)
         for section, changes in zip(self.instance_settings.sections, edits):
             for key, value in changes.items():
                 if key in section.numbers:
@@ -1759,6 +1810,8 @@ class Window(QMainWindow):
                     section.flags[key].setChecked(value)
 
     def switch(self, *, notification_run=None):
+        self.save_quick_tabs()
+        self.quick_instance = None
         self.notification_run = notification_run
         self.job_states = None
         self.serial += 1
@@ -1814,6 +1867,8 @@ class Window(QMainWindow):
             self.load_task_logs()
             self.tasks.load(uid)
             self.tasks.templates.load(uid)
+            self.quick_instance = uid, self.instances.currentText()
+            self.restore_quick_tabs()
             self.refresh(force_queue=True)
         else:
             self.settings.remove("current")

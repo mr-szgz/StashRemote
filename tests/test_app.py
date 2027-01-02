@@ -1607,8 +1607,10 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
     window.close()
     reopened = Window(settings)
     qtbot.addWidget(reopened)
-    assert reopened.tabs.currentWidget() == reopened.queue_page
-    qtbot.waitUntil(reopened.poll.isActive)
+    assert reopened.quick_tags == [reopened.tabs.currentWidget()]
+    assert reopened.quick_tags[0].performer["id"] == "7"
+    assert reopened.quick_tags[0].search.text() == tag.search.text()
+    qtbot.waitUntil(lambda: not reopened.client.network.findChildren(QNetworkReply))
 
 
 @pytest.mark.parametrize("server", [501], indirect=True)
@@ -4824,19 +4826,23 @@ def test_notification_instance(qtbot, settings, server):
     page = window.quick_tags[0]
     page.picker.setText("unsaved")
     page.auto_search.setChecked(True)
-    assert page.timer.isActive()
+    assert not page.timer.isActive()
+    recent = window.open_quick_tag(recent=True)
+    recent.auto_search.setChecked(True)
+    assert recent.timer.isActive()
     control = window.instance_settings.generation.numbers["parallelTasks"]
     control.setValue(17)
     window.notifications.clicked.emit(("a", server[0], "8", TIME))
     qtbot.waitUntil(window.poll.isActive)
     assert window.instances.currentData() == "a"
     assert not window.quick_tags
-    assert not page.timer.isActive()
+    assert not page.timer.isActive() and not recent.timer.isActive()
     window.instances.setCurrentIndex(1)
     qtbot.waitUntil(window.instance_settings.isEnabled)
-    assert window.quick_tags == [page]
+    assert window.quick_tags == [page, recent]
+    assert window.tabs.currentWidget() == recent and recent.timer.isActive()
     assert page.picker.text() == "unsaved"
-    assert page.timer.isActive()
+    assert page.auto_search.isChecked() and not page.timer.isActive()
     assert control.value() == 17
     window.instance_settings.revert()
 
@@ -5531,12 +5537,12 @@ def test_quick_tag_background_tabs(qtbot, task_window, monkeypatch):
         )
         page = tabs.currentWidget()
         assert title(page) == "Quick Tag Scenes (0)"
-        assert not page.timer.isActive() and not page.auto_search.isChecked()
-        assert page.minutes.text() == "10 minutes"
+        assert page.timer.isActive() == page.auto_search.isChecked() == (uid == "9")
+        assert page.minutes.value() == (10 if uid == "8" else 2)
         deliver(["keep1", "keep2", "drop"], 3)
         assert title(page) == "Quick Tag Scenes (3)"
         page.minutes.setValue(minutes)
-        page.auto_search.click()
+        page.auto_search.setChecked(True)
         assert page.timer.interval() == minutes * 60000
     first, second = window.quick_tags
     first.path_filter.setText("KEEP")
@@ -6306,3 +6312,147 @@ def test_performer_editor(qtbot, task_window, performer_data, settings, monkeypa
         view.close_button.click()
     assert window.performer_pages == [original]
     qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
+
+
+@pytest.mark.parametrize("recent", [True, False])
+def test_quick_tag_defaults(qtbot, settings, server, recent):
+    profiles.save_instance(settings, "local", server[0], "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+    first = window.open_quick_tag(recent=recent)
+    assert not first.auto_search.isChecked() and first.minutes.value() == 10
+    first.minutes.setValue(5)
+    first.auto_search.setChecked(True)
+    first.close_button.click()
+    page = window.open_quick_tag(recent=recent)
+    assert page.auto_search.isChecked() and page.minutes.value() == 5
+    assert page.timer.isActive() == recent
+    if not recent:
+        page.select_performer(
+            {"id": "8", "name": "Sam", "disambiguation": None, "alias_list": []}
+        )
+        assert page.timer.interval() == 300000 and page.timer.isActive()
+        page.search.setText(" ")
+        assert not page.timer.isActive()
+        page.search.setText("custom")
+        assert page.timer.isActive()
+    page.auto_search.setChecked(False)
+    page.close_button.click()
+    qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
+    window.close()
+    reopened = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+    qtbot.addWidget(reopened)
+    assert not reopened.quick_tags
+    new = reopened.open_quick_tag(recent=recent)
+    assert new.minutes.value() == 5 and not new.auto_search.isChecked()
+    other = reopened.open_quick_tag(recent=not recent)
+    assert other.minutes.value() == 10 and not other.auto_search.isChecked()
+    qtbot.waitUntil(lambda: not reopened.client.network.findChildren(QNetworkReply))
+
+
+def test_quick_tag_session(qtbot, settings, server):
+    url, requests = server
+    profiles.save_instance(settings, "other", url + "/other", "")
+    profiles.save_instance(settings, "local", url, "")
+    window = Window(settings)
+    qtbot.addWidget(window)
+
+    def idle(host):
+        qtbot.waitUntil(lambda: not host.client.network.findChildren(QNetworkReply))
+
+    def select(host, uid):
+        host.instances.setCurrentIndex(host.instances.findData(uid))
+        idle(host)
+
+    people = [
+        {"id": uid, "name": name, "disambiguation": None, "alias_list": []}
+        for uid, name in (("8", "Sam"), ("7", "Alex"))
+    ]
+    first = window.open_quick_tag(people[0])
+    first.minutes.setValue(5)
+    first.auto_search.setChecked(True)
+    first.path_filter.setText("filter a")
+    first.search.setText("custom a")
+    second = window.open_quick_tag(people[1])
+    second.minutes.setValue(7)
+    second.auto_search.setChecked(False)
+    second.path_filter.setText("filter b")
+    second.search.setText("custom b")
+    recent = window.open_quick_tag(recent=True)
+    recent.minutes.setValue(11)
+    recent.auto_search.setChecked(True)
+    recent.path_filter.setText("filter c")
+    closed = window.open_quick_tag(recent=True)
+    closed.minutes.setValue(13)
+    closed.auto_search.setChecked(False)
+    closed.close_button.click()
+    tabs = window.tabs
+    tabs.tabBar().moveTab(tabs.indexOf(recent), 0)
+    tabs.tabBar().moveTab(tabs.indexOf(second), 2)
+    tabs.setCurrentWidget(first)
+    idle(window)
+    before = profiles.recent_performers(settings, "local")
+    assert first.timer.isActive() and first.timer.interval() == 300000
+    window.close()
+    assert not first.timer.isActive() and not recent.timer.isActive()
+    requests.clear()
+
+    def restart():
+        host = Window(QSettings(settings.fileName(), QSettings.Format.IniFormat))
+        qtbot.addWidget(host)
+        idle(host)
+        return host
+
+    def verify(host):
+        c, b, a = host.quick_tags
+        assert [host.tabs.widget(i) for i in range(host.tabs.count())] == [
+            c,
+            host.queue_page,
+            b,
+            host.tasks,
+            a,
+        ]
+        assert host.tabs.currentWidget() == a
+        assert (a.performer, b.performer) == tuple(people)
+        assert [a.search.text(), b.search.text()] == ["custom a", "custom b"]
+        assert [p.path_filter.text() for p in (a, b, c)] == [
+            "filter a",
+            "filter b",
+            "filter c",
+        ]
+        assert [p.minutes.value() for p in (a, b, c)] == [5, 7, 11]
+        assert [p.timer.isActive() for p in (a, b, c)] == [True, False, True]
+        assert a.timer.interval() == 300000 and c.timer.interval() == 660000
+        assert profiles.recent_performers(host.settings, "local") == before
+
+    reopened = restart()
+    verify(reopened)
+    for recent_mode, minutes in ((False, 7), (True, 13)):
+        page = reopened.open_quick_tag(recent=recent_mode)
+        assert not page.auto_search.isChecked() and page.minutes.value() == minutes
+        page.close_button.click()
+    reopened.tabs.setCurrentWidget(reopened.quick_tags[-1])
+    select(reopened, "other")
+    assert not reopened.quick_tags
+    other = reopened.open_quick_tag(recent=True)
+    assert other.minutes.value() == 10 and not other.auto_search.isChecked()
+    other.minutes.setValue(3)
+    other.auto_search.setChecked(True)
+    reopened.close()
+    last = restart()
+    assert len(last.quick_tags) == 1 and last.quick_tags[0].timer.interval() == 180000
+    for _ in range(2):
+        select(last, "local")
+        verify(last)
+        select(last, "other")
+        assert len(last.quick_tags) == 1 and last.quick_tags[0].timer.isActive()
+    assert not any(
+        q in (api.ADD_PERFORMER, api.UNTAGGED_SCENES) for _, _, q, _ in requests
+    )
+    select(last, "local")
+    last.quick_tags[0].timer.timeout.emit()
+    idle(last)
+    assert [v["performer"] for _, _, q, v in requests if q == api.UNTAGGED_SCENES] == [
+        "7",
+        "8",
+    ]
