@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.54.0] - 2027-01-02
+
 ### Added
 
 - Restored open Quick Tag tabs after restart or an instance switch, including their order, active tab, performer, search text, path filter and individual schedules. Only enabled searches on the active instance resume.
