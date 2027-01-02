@@ -481,6 +481,7 @@ class History(QWidget):
     mappings_changed = Signal()
     quick_tag_requested = Signal(dict)
     open_performer_requested = Signal(dict)
+    edit_performer_requested = Signal(dict)
 
     def __init__(self, settings):
         super().__init__()
@@ -538,6 +539,10 @@ class History(QWidget):
             lambda action: self.quick_tag_requested.emit(action.data())
         )
         self.open_performer_menu = self.menu.addMenu("Open in Performers")
+        self.edit_performer_menu = self.menu.addMenu("Edit Performer")
+        self.edit_performer_menu.triggered.connect(
+            lambda action: self.edit_performer_requested.emit(action.data())
+        )
         self.open_performer_menu.triggered.connect(
             lambda action: self.open_performer_requested.emit(action.data())
         )
@@ -780,7 +785,11 @@ class History(QWidget):
     def prepare_path_actions(self, paths):
         local = self.path_actions.prepare(paths, self.mappings)
         matches = self.matching_performers([*paths, *local])
-        for menu in (self.quick_tag_menu, self.open_performer_menu):
+        for menu in (
+            self.quick_tag_menu,
+            self.open_performer_menu,
+            self.edit_performer_menu,
+        ):
             menu.clear()
             for performer in matches.values():
                 menu.addAction(performer_label(performer).replace("&", "&&")).setData(

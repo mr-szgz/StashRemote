@@ -67,7 +67,13 @@ from .paths import (
     mapped_path,
     path_mappings,
 )
-from .performers import Performers, QuickTagScenes, performer_label
+from .performers import (
+    PerformerEditor,
+    Performers,
+    QuickTagScenes,
+    launch_performer,
+    performer_label,
+)
 from .profiles import (
     APP,
     Instances,
@@ -94,7 +100,7 @@ class RecentPerformerItem(QTreeWidgetItem):
     def __lt__(self, other):
         tree = self.treeWidget()
         column = tree.sortColumn()
-        if 4 <= column <= 6:
+        if 3 <= column <= 5:
             left = self.data(column, Qt.ItemDataRole.UserRole)
             right = other.data(column, Qt.ItemDataRole.UserRole)
             return (left is not None, left) < (right is not None, right)
@@ -118,7 +124,6 @@ class RecentPerformersDock(QDockWidget):
         self.items = {}
         self.listing = table(
             [
-                "#",
                 "Performer",
                 "Aliases",
                 "ID",
@@ -132,15 +137,14 @@ class RecentPerformersDock(QDockWidget):
         self.listing.collator = QCollator()
         self.listing.collator.setNumericMode(True)
         self.listing.collator.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self.listing.headerItem().setToolTip(0, "Recency rank")
         self.listing.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         header = self.listing.header()
         header.setSectionsMovable(True)
         header.setFirstSectionMovable(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for column, width in enumerate((44, 135, 110, 55, 180, 180, 180, 110, 110)):
+        for column, width in enumerate((135, 110, 55, 180, 180, 180, 110, 110)):
             header.resizeSection(column, width)
-        self.listing.sortItems(0, Qt.SortOrder.AscendingOrder)
+        self.listing.sortItems(-1, Qt.SortOrder.AscendingOrder)
         self.listing.setSortingEnabled(True)
         layout.addWidget(self.listing, 1)
         buttons = QHBoxLayout()
@@ -150,6 +154,14 @@ class RecentPerformersDock(QDockWidget):
         self.remove_button.clicked.connect(self.remove_selected)
         self.clear_button.clicked.connect(self.clear_all)
         self.menu = QMenu(self.listing)
+        self.menu.addAction(
+            "Open in New Performers Tab",
+            lambda: host.new_performers_tab(self.target["id"]),
+        )
+        self.menu.addAction(
+            "Launch Performer", lambda: launch_performer(host, self.target["id"])
+        )
+        self.menu.addAction("Edit Performer", lambda: host.edit_performer(self.target))
         for button in (self.remove_button, self.clear_button):
             buttons.addWidget(button)
             self.menu.addAction(button.text(), button.click)
@@ -165,7 +177,7 @@ class RecentPerformersDock(QDockWidget):
         self.remove_button.setEnabled(bool(self.listing.selectedItems()))
         self.clear_button.setEnabled(bool(self.listing.topLevelItemCount()))
         self.fetch_button.setEnabled(bool(self.items))
-        remove, clear = self.menu.actions()
+        remove, clear = self.menu.actions()[-2:]
         remove.setEnabled(self.remove_button.isEnabled())
         clear.setEnabled(self.clear_button.isEnabled())
 
@@ -173,6 +185,7 @@ class RecentPerformersDock(QDockWidget):
         item = self.listing.itemAt(point)
         if item is None:
             return
+        self.target = item.person
         if not item.isSelected():
             self.listing.setCurrentItem(item)
         self.menu.popup(self.listing.viewport().mapToGlobal(point))
@@ -181,25 +194,25 @@ class RecentPerformersDock(QDockWidget):
         self.people = people
         previous = self.items
         self.items = {}
-        selected = {item.text(3) for item in self.listing.selectedItems()}
+        selected = {item.text(2) for item in self.listing.selectedItems()}
         with QSignalBlocker(self.listing):
             self.listing.setSortingEnabled(False)
             while self.listing.topLevelItemCount():
                 self.listing.takeTopLevelItem(0)
-            for rank, person in enumerate(people, 1):
+            for person in people:
                 uid = person["id"]
                 item = previous[uid] if uid in previous else RecentPerformerItem()
                 self.items[uid] = item
+                item.person = person
                 name = performer_label(person)
                 aliases = person["alias_list"]
-                item.setData(0, Qt.ItemDataRole.DisplayRole, rank)
-                item.setText(1, name)
-                item.setText(2, ", ".join(aliases))
-                item.setText(3, uid)
-                item.setToolTip(1, name)
-                item.setToolTip(2, "\n".join(aliases))
+                item.setText(0, name)
+                item.setText(1, ", ".join(aliases))
+                item.setText(2, uid)
+                item.setToolTip(0, name)
+                item.setToolTip(1, "\n".join(aliases))
                 if "added_at" in person:
-                    item.set_date(6, person["added_at"])
+                    item.set_date(5, person["added_at"])
                 self.listing.addTopLevelItem(item)
                 item.setSelected(uid in selected)
             self.listing.setSortingEnabled(True)
@@ -220,11 +233,11 @@ class RecentPerformersDock(QDockWidget):
                     continue
                 item = items[uid]
                 if request is self.date_request:
-                    item.set_date(4, person["created_at"])
-                    item.set_date(5, person["updated_at"])
+                    item.set_date(3, person["created_at"])
+                    item.set_date(4, person["updated_at"])
                 if counts and request is self.count_request:
-                    item.setData(7, Qt.ItemDataRole.DisplayRole, person["scene_count"])
-                    item.setData(8, Qt.ItemDataRole.DisplayRole, person["image_count"])
+                    item.setData(6, Qt.ItemDataRole.DisplayRole, person["scene_count"])
+                    item.setData(7, Qt.ItemDataRole.DisplayRole, person["image_count"])
 
         self.host.client.send(
             self.host.instances.currentText(),
@@ -241,7 +254,7 @@ class RecentPerformersDock(QDockWidget):
         self.host.update_details()
 
     def remove_selected(self):
-        ids = {item.text(3) for item in self.listing.selectedItems()}
+        ids = {item.text(2) for item in self.listing.selectedItems()}
         self.save([p for p in self.people if p["id"] not in ids])
 
     def clear_all(self):
@@ -337,6 +350,7 @@ class LogPanel(QWidget):
         self.menu.addAction(history.path_actions.open)
         self.menu.addMenu(history.quick_tag_menu)
         self.menu.addMenu(history.open_performer_menu)
+        self.menu.addMenu(history.edit_performer_menu)
         for button in (
             self.refresh_output,
             self.copy_output,
@@ -772,12 +786,15 @@ class DetailsDock(QDockWidget):
             return
         label, value = item.text(0), item.text(1)
         performer = item.data(1, Qt.ItemDataRole.UserRole)
+        if label == "Performer" and self.selection_key[3]:
+            performer = self.selection_key[3]
         if performer or (label == "Performers" and self.matches):
             menu = self.performer_menu
             menu.clear()
             for title, callback in (
                 ("Quick Tag", self.host.open_quick_tag),
                 ("Open in Performers", self.host.open_performer),
+                ("Edit Performer", self.host.edit_performer),
             ):
                 if performer:
                     menu.addAction(
@@ -825,6 +842,11 @@ class DetailsDock(QDockWidget):
                 ("ID", performer["id"]),
                 ("Performer", performer_label(performer)),
                 *list_rows("Alias", "Aliases", performer["alias_list"]),
+                *(
+                    list_rows("Tag", "Tags", [tag["name"] for tag in performer["tags"]])
+                    if "tags" in performer
+                    else []
+                ),
             ],
             performer=performer,
         )
@@ -921,19 +943,16 @@ class DetailsDock(QDockWidget):
             self.host.history.matching_performers(names) if sources or local else {}
         )
         if self.matches or cast is not None:
-            people = (
-                {p["id"]: performer_label(p) for p in cast} if cast is not None else {}
-            )
-            for uid, match in self.matches.items():
-                people.setdefault(uid, performer_label(match))
-            start = len(rows) + int(len(people) > 1)
-            self.links = {
-                start + i: self.matches[uid]
-                for i, uid in enumerate(people)
-                if uid in self.matches
-            }
+            if cast is not None:
+                self.matches = {p["id"]: p for p in cast} | self.matches
+            start = len(rows) + int(len(self.matches) > 1)
+            self.links = {start + i: p for i, p in enumerate(self.matches.values())}
             self.rows.extend(
-                list_rows("Performer", "Performers", list(people.values()))
+                list_rows(
+                    "Performer",
+                    "Performers",
+                    [performer_label(p) for p in self.matches.values()],
+                )
             )
         key = (local, history, self.host.dates if local else None, performer)
         if self.selection_key != key:
@@ -1190,6 +1209,7 @@ class Window(QMainWindow):
         self.tabs.addTab(self.tasks, "Tasks")
         self.paths = Paths(self)
         self.performers = Performers(self)
+        self.performer_pages = [self.performers]
         self.quick_tags = []
         self.performers.chosen.connect(self.open_quick_tag)
         layout = QVBoxLayout(self.queue_page)
@@ -1273,6 +1293,7 @@ class Window(QMainWindow):
                 self.activity_tabs.tabBar().moveTab(source, index)
         self.history.quick_tag_requested.connect(self.open_quick_tag)
         self.history.open_performer_requested.connect(self.open_performer)
+        self.history.edit_performer_requested.connect(self.edit_performer)
         self.activity_selection = None
         for tree in (
             self.queue,
@@ -1369,7 +1390,7 @@ class Window(QMainWindow):
             "plugins": self.plugins.listing.header(),
             **activity_headers,
             "taskDetails": self.details.properties.header(),
-            "recentPerformers": self.recent_dock.listing.header(),
+            "recentPerformersV2": self.recent_dock.listing.header(),
         }
         if settings.contains("layout/geometry"):
             self.restoreGeometry(settings.value("layout/geometry"))
@@ -1469,6 +1490,47 @@ class Window(QMainWindow):
                 self.refresh()
 
         advance()
+
+    def new_performers_tab(self, uid):
+        page = Performers(self)
+        self.performer_pages.append(page)
+        page.chosen.connect(self.open_quick_tag)
+
+        def selected():
+            if self.tabs.currentWidget() == page:
+                self.select_main_details()
+
+        page.grid.itemSelectionChanged.connect(selected)
+        page.grid.itemClicked.connect(selected)
+        page.refresh(select_id=uid)
+        self.open_tab(page, "Performers", lambda: self.close_performers_tab(page))
+
+    def close_performers_tab(self, page):
+        self.performer_pages.remove(page)
+        page.serial += 1
+        self.tabs.removeTab(self.tabs.indexOf(page))
+        page.deleteLater()
+
+    def edit_performer(self, person):
+        self.editor = PerformerEditor(self, person["id"])
+        self.editor.open()
+
+    def performer_saved(self, instance, person):
+        if self.instances.currentData() != instance:
+            return
+        people = self.recent_dock.people
+        for index, old in enumerate(people):
+            if old["id"] == person["id"]:
+                people[index] = old | {
+                    k: person[k]
+                    for k in ("name", "alias_list", "disambiguation", "tags")
+                }
+                save_recent_performers(self.settings, instance, people)
+                self.history.refresh_performers()
+                break
+        for page in (*self.performer_pages, *self.quick_tags):
+            page.performer_saved(person)
+        self.update_details()
 
     def open_performer(self, performer):
         self.performers.search.clear()
@@ -1705,6 +1767,8 @@ class Window(QMainWindow):
         self.paths.reset()
         self.performers.reset()
         with QSignalBlocker(self.tabs):
+            for page in self.performer_pages[1:]:
+                self.close_performers_tab(page)
             for page in self.quick_tags.copy():
                 self.close_quick_tag(page)
         self.tasks.templates.timer.stop()
@@ -1838,7 +1902,7 @@ class Window(QMainWindow):
         if page == self.errors:
             self.errors.refresh_output.click()
             return
-        if page == self.performers or isinstance(page, QuickTagScenes):
+        if isinstance(page, (Performers, QuickTagScenes)):
             page.refresh()
             return
         if page == self.paths:
@@ -2216,8 +2280,8 @@ class Window(QMainWindow):
                 paths=item.paths,
             )
             return
-        if page == self.performers and self.performers.grid.selectedItems():
-            item = self.performers.grid.currentItem()
+        if isinstance(page, Performers) and page.grid.selectedItems():
+            item = page.grid.currentItem()
             performer = item.data(Qt.ItemDataRole.UserRole)
             self.details.show_performer(performer)
             return

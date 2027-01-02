@@ -172,6 +172,18 @@ def server(request, directories, server_logs, file_delay, queue_state, performer
                 data = {
                     "jobQueue": jobs,
                 }
+            elif query in (api.EDIT_PERFORMER, api.UPDATE_PERFORMER):
+                tags = [{"id": "31", "name": "Blue"}, {"id": "32", "name": "Red"}]
+                if query == api.EDIT_PERFORMER:
+                    person = performer_data[body["variables"]["id"]]
+                    data = {"findPerformer": person, "findTags": {"tags": tags}}
+                else:
+                    values = body["variables"]["input"]
+                    person = performer_data[values["id"]]
+                    person["name"] = values["name"]
+                    person["alias_list"] = values["alias_list"]
+                    person["tags"] = [t for t in tags if t["id"] in values["tag_ids"]]
+                    data = {"performerUpdate": person}
             elif query == api.RECENT_PERFORMERS:
                 variables = body["variables"]
                 people = []
@@ -207,6 +219,9 @@ def server(request, directories, server_logs, file_delay, queue_state, performer
                         dict(performer, id=str(i), name=f"Person {i}", image_path=None)
                         for i in order[start : start + 40]
                     ]
+                    for record in matches:
+                        if record["id"] in performer_data:
+                            record.update(performer_data[record["id"]])
                     data = {"findPerformers": {"count": 121, "performers": matches}}
                 elif body["variables"]["q"] in created_performers:
                     name = body["variables"]["q"]
@@ -1364,7 +1379,8 @@ def test_recent_performers(qtbot, settings, server, monkeypatch):
     pos = popup.visualRect(popup.model().index(1, 0)).center()
     qtbot.mouseClick(popup.viewport(), Qt.MouseButton.RightButton, pos=pos)
     assert tag.recent_menu.isVisible()
-    open_browser, copy_name, copy_search = tag.recent_menu.actions()
+    open_browser, copy_name, copy_search, edit = tag.recent_menu.actions()
+    assert edit.text() == "Edit Performer"
     open_browser.trigger()
     browser.assert_called_once_with(QUrl(f"{url}/performers/7"))
     copy_name.trigger()
@@ -1494,7 +1510,8 @@ def test_quick_tag(qtbot, settings, server, monkeypatch):
         "A Smith",
         "Lex",
     ]
-    action, open_browser, copy_name, copy_search = page.menu.actions()
+    action, open_browser, copy_name, copy_search, edit = page.menu.actions()
+    assert edit.text() == "Edit Performer"
     assert [a.text() for a in (open_browser, copy_name, copy_search)] == [
         "Open in Browser",
         "Copy Name",
@@ -2543,6 +2560,7 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
         "Open in Explorer",
         "Quick Tag",
         "Open in Performers",
+        "Edit Performer",
         "Refresh",
         "Copy Output",
         "Clear Output",
@@ -2591,7 +2609,7 @@ def test_log_menu(qtbot, settings, server, monkeypatch, source):
     assert first.text(local_column) == r"D:\Alex\A Smith.mp4"
     assert right_click(1)["Quick Tag"].menu().actions()[0].data() == alex
     history.set_mappings({"/media": "D:/Sam"})
-    for action in ("Quick Tag", "Open in Performers"):
+    for action in ("Quick Tag", "Open in Performers", "Edit Performer"):
         assert [a.data() for a in right_click(0)[action].menu().actions()] == [
             alex,
             sam,
@@ -5086,6 +5104,7 @@ def test_details_performer_links(qtbot, settings, server, monkeypatch):
     assert [a.text() for a in dock.performer_menu.actions()] == [
         "Quick Tag",
         "Open in Performers",
+        "Edit Performer",
     ]
     assert [a.text() for a in dock.performer_menu.actions()[1].menu().actions()] == [
         "Sam",
@@ -5816,13 +5835,13 @@ def test_recent_dock(qtbot, settings, server, monkeypatch):
     assert header.sectionsMovable() and header.isFirstSectionMovable()
     assert all(
         header.sectionResizeMode(i) == QHeaderView.ResizeMode.Interactive
-        for i in range(4)
+        for i in range(8)
     )
     assert not dock.remove_button.isEnabled()
-    assert tree.topLevelItem(0).text(1) == "Zoe"
-    assert tree.topLevelItem(0).text(2) == "Zoe alias"
-    tree.sortItems(3, Qt.SortOrder.AscendingOrder)
-    assert [tree.topLevelItem(i).text(3) for i in range(4)] == ["2", "7", "10", "13"]
+    assert tree.topLevelItem(0).text(0) == "Zoe"
+    assert tree.topLevelItem(0).text(1) == "Zoe alias"
+    tree.sortItems(2, Qt.SortOrder.AscendingOrder)
+    assert [tree.topLevelItem(i).text(2) for i in range(4)] == ["2", "7", "10", "13"]
     assert profiles.recent_performers(settings, "local") == people
     tree.setCurrentItem(tree.topLevelItem(0))
     monkeypatch.setattr(dock.menu, "popup", Mock())
@@ -5834,7 +5853,7 @@ def test_recent_dock(qtbot, settings, server, monkeypatch):
         dock.menu.popup.assert_called()
 
     right_click(1)
-    remove, clear = dock.menu.actions()
+    remove, clear = dock.menu.actions()[-2:]
     assert tree.selectedItems() == [tree.topLevelItem(1)]
     remove.trigger()
     assert profiles.recent_performers(settings, "local") == people[:3]
@@ -5861,8 +5880,8 @@ def test_recent_dock(qtbot, settings, server, monkeypatch):
     assert tree.topLevelItemCount() == 1
     assert not tree.selectedItems()
     assert not any(q.startswith("mutation") for _, _, q, _ in requests)
-    header.resizeSection(1, 207)
-    header.moveSection(2, 1)
+    header.resizeSection(0, 207)
+    header.moveSection(1, 2)
     window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
     dock.close()
     dock.toggleViewAction().trigger()
@@ -5872,9 +5891,9 @@ def test_recent_dock(qtbot, settings, server, monkeypatch):
     qtbot.addWidget(reopened)
     restored = reopened.recent_dock
     assert reopened.dockWidgetArea(restored) == Qt.DockWidgetArea.LeftDockWidgetArea
-    assert restored.listing.columnWidth(1) == 207
-    assert restored.listing.header().visualIndex(2) == 1
-    assert restored.listing.sortColumn() == 3
+    assert restored.listing.columnWidth(0) == 207
+    assert restored.listing.header().visualIndex(1) == 2
+    assert restored.listing.sortColumn() == 2
     qtbot.waitUntil(reopened.poll.isActive)
 
 
@@ -5921,7 +5940,7 @@ def test_recent_dock_sync(qtbot, task_window, settings, recent_cast, monkeypatch
     assert not dock.listing.topLevelItemCount() and page.visible_count == 0
     assert not any(q == api.ADD_PERFORMER for _, _, q, _ in requests)
     window.open_quick_tag(recent_cast[0])
-    assert dock.listing.topLevelItem(0).text(1) == "Alex (UK)"
+    assert dock.listing.topLevelItem(0).text(0) == "Alex (UK)"
 
 
 def test_oshash_errors(qtbot, task_window):
@@ -6078,46 +6097,212 @@ def test_recent_metadata(qtbot, settings, server, performer_data):
     dock = window.recent_dock
     tree = dock.listing
     first = dock.items["10"]
-    qtbot.waitUntil(lambda: bool(first.text(4)))
-    assert first.text(4) == timestamp("2020-01-02T10:20:00Z")
-    assert first.text(5) == timestamp(TIME)
-    assert all(not first.text(i) for i in (6, 7, 8))
+    qtbot.waitUntil(lambda: bool(first.text(3)))
+    assert first.text(3) == timestamp("2020-01-02T10:20:00Z")
+    assert first.text(4) == timestamp(TIME)
+    assert all(not first.text(i) for i in (5, 6, 7))
     assert not any(v["counts"] for _, _, q, v in requests if q == api.RECENT_PERFORMERS)
-    tree.sortItems(4, Qt.SortOrder.DescendingOrder)
-    assert tree.topLevelItem(0).text(3) == "2"
+    tree.sortItems(3, Qt.SortOrder.DescendingOrder)
+    assert tree.topLevelItem(0).text(2) == "2"
     tree.setCurrentItem(first)
     dock.fetch_button.click()
-    tree.sortItems(7, Qt.SortOrder.AscendingOrder)
-    qtbot.waitUntil(lambda: first.text(7) == "10")
-    assert tree.topLevelItem(0).text(7) == "2"
-    assert first.text(8) == "0"
+    tree.sortItems(6, Qt.SortOrder.AscendingOrder)
+    qtbot.waitUntil(lambda: first.text(6) == "10")
+    assert tree.topLevelItem(0).text(6) == "2"
+    assert first.text(7) == "0"
     window.open_quick_tag(people[2])
     new = dock.items["7"]
-    assert not new.text(7) and not new.text(8)
-    assert first.text(7) == "10"
+    assert not new.text(6) and not new.text(7)
+    assert first.text(6) == "10"
     added = profiles.recent_performers(settings, "local")[0]["added_at"]
-    assert new.text(6) == timestamp(added)
+    assert new.text(5) == timestamp(added)
     window.open_quick_tag(people[0])
-    assert not first.text(6)
+    assert not first.text(5)
     window.open_quick_tag(people[2])
     assert profiles.recent_performers(settings, "local")[0]["added_at"] == added
     edited = "2026-12-18T11:20:00Z"
     performer_data["10"] = {"updated_at": edited, "scene_count": 0, "image_count": 12}
     performer_data["2"]["image_count"] = 3
     dock.fetch_button.click()
-    qtbot.waitUntil(lambda: first.text(7) == "0")
-    assert first.text(4) == timestamp("2020-01-02T10:20:00Z")
-    assert first.text(5) == timestamp(edited)
-    assert new.text(6) == timestamp(added)
-    tree.sortItems(8, Qt.SortOrder.DescendingOrder)
-    assert tree.topLevelItem(0).text(8) == "12"
+    qtbot.waitUntil(lambda: first.text(6) == "0")
+    assert first.text(3) == timestamp("2020-01-02T10:20:00Z")
+    assert first.text(4) == timestamp(edited)
+    assert new.text(5) == timestamp(added)
+    tree.sortItems(7, Qt.SortOrder.DescendingOrder)
+    assert tree.topLevelItem(0).text(7) == "12"
     window.instances.setCurrentIndex(window.instances.findData("other"))
-    qtbot.waitUntil(lambda: bool(dock.items["10"].text(4)))
-    assert not dock.items["10"].text(7)
+    qtbot.waitUntil(lambda: bool(dock.items["10"].text(3)))
+    assert not dock.items["10"].text(6)
     window.instances.setCurrentIndex(window.instances.findData("local"))
     qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))
     window.close()
     reopened = Window(settings)
     qtbot.addWidget(reopened)
     qtbot.waitUntil(lambda: not reopened.client.network.findChildren(QNetworkReply))
-    assert reopened.recent_dock.items["7"].text(6) == timestamp(added)
+    assert reopened.recent_dock.items["7"].text(5) == timestamp(added)
+
+
+def test_performer_editor(qtbot, task_window, performer_data, settings, monkeypatch):
+    window, requests, _ = task_window
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    people = [
+        {
+            "id": uid,
+            "name": name,
+            "alias_list": [],
+            "disambiguation": None,
+            "added_at": TIME,
+        }
+        for uid, name in [("82", "Sam A"), ("7", "Sam")]
+    ]
+    for person in people:
+        performer_data[person["id"]] = dict(
+            person,
+            alias_list=["Old"],
+            image_path=None,
+            tags=[{"id": "31", "name": "Blue"}],
+            rating100=80,
+        )
+    profiles.save_recent_performers(settings, "local", people)
+    window.history.refresh_performers()
+    window.open_quick_tag(people[1])
+    tag = window.tabs.currentWidget()
+    qtbot.waitUntil(tag.select_all.isEnabled)
+    window.quick_recent_action.trigger()
+    recent = window.tabs.currentWidget()
+    recent.search_button.click()
+    qtbot.waitUntil(recent.select_all.isEnabled)
+    recent.path_filter.setText("21")
+    window.performers_action.trigger()
+    original = window.performers
+    qtbot.waitUntil(lambda: original.grid.count() == 40)
+    original.search.setText("keep")
+    original.grid.setCurrentRow(7)
+    dock = window.recent_dock
+    tree = dock.listing
+    assert tree.columnCount() == 8 and tree.headerItem().text(0) == "Performer"
+    assert [tree.topLevelItem(i).text(2) for i in range(2)] == ["7", "82"]
+    tree.selectAll()
+    monkeypatch.setattr(dock.menu, "popup", Mock())
+    browser = Mock()
+    monkeypatch.setattr(QDesktopServices, "openUrl", browser)
+    dock.context_menu(tree.visualItemRect(dock.items["7"]).center())
+    new, launch, edit, _, _ = dock.menu.actions()
+    launch.trigger()
+    browser.assert_called_once_with(
+        QUrl(window.instances.currentText() + "/performers/7")
+    )
+    pages = []
+    for uid in ("82", "7", "7"):
+        dock.context_menu(tree.visualItemRect(dock.items[uid]).center())
+        new.trigger()
+        page = window.tabs.currentWidget()
+        pages.append(page)
+        qtbot.waitUntil(lambda page=page: page.grid.currentItem() is not None)
+        assert page.grid.currentItem().data(Qt.ItemDataRole.UserRole)["id"] == uid
+        assert window.details.rows[0] == ("ID", uid)
+    assert len(set(pages)) == 3
+    assert original.search.text() == "keep" and original.grid.currentRow() == 7
+
+    def opened():
+        dialog = window.editor
+        qtbot.waitUntil(dialog.save_button.isEnabled)
+        return dialog
+
+    edit.trigger()
+    editor = opened()
+    assert editor.name.text() == "Sam" and editor.aliases.toPlainText() == "Old"
+    assert editor.tags.item(0).checkState() == Qt.CheckState.Checked
+    editor.name.setText("Taylor")
+    editor.aliases.setPlainText("One\nTwo")
+    editor.tags.item(0).setCheckState(Qt.CheckState.Unchecked)
+    editor.search.setText("RED")
+    assert editor.tags.item(0).isHidden() and not editor.tags.item(1).isHidden()
+    editor.tags.item(1).setCheckState(Qt.CheckState.Checked)
+    editor.save_button.click()
+    qtbot.waitUntil(editor.isHidden)
+    assert window.tabs.currentWidget() == page
+    assert [v["input"] for _, _, q, v in requests if q == api.UPDATE_PERFORMER] == [
+        {"id": "7", "name": "Taylor", "alias_list": ["One", "Two"], "tag_ids": ["32"]}
+    ]
+    assert (
+        performer_data["82"]["name"] == "Sam A"
+        and performer_data["7"]["rating100"] == 80
+    )
+    assert pages[0].grid.currentItem().text() == "Sam A"
+    assert all(view.grid.item(7).text() == "Taylor" for view in [original, *pages])
+    assert ("Tag", "Red") in window.details.rows
+    assert tag.search.text() == '"Taylor" OR "One" OR "Two"'
+    assert tag.picker.text() == "Taylor"
+    assert recent.path_filter.text() == "21"
+    assert all(
+        recent.scenes.topLevelItem(i).text(4) == "Taylor"
+        for i in range(recent.scenes.topLevelItemCount())
+        if recent.scenes.topLevelItem(i).pair[1] == "7"
+    )
+    assert dock.items["7"].text(1) == "One, Two" and len(tree.selectedItems()) == 2
+    assert [
+        (p["id"], p["added_at"]) for p in profiles.recent_performers(settings, "local")
+    ] == [("7", TIME), ("82", TIME)]
+    details = window.details
+    monkeypatch.setattr(details.performer_menu, "popup", Mock())
+    details.path_context_menu(
+        details.properties.visualItemRect(details.properties.topLevelItem(1)).center()
+    )
+    details.performer_menu.actions()[-1].trigger()
+    editor = opened()
+    assert editor.name.text() == "Taylor" and editor.aliases.toPlainText() == "One\nTwo"
+    assert editor.tags.item(1).checkState() == Qt.CheckState.Checked
+    editor.name.setText("Cancelled")
+    editor.reject()
+    assert performer_data["7"]["name"] == "Taylor"
+    window.tabs.setCurrentWidget(recent)
+    row = next(
+        recent.scenes.topLevelItem(i)
+        for i in range(recent.scenes.topLevelItemCount())
+        if recent.scenes.topLevelItem(i).pair == ("21", "7")
+    )
+    recent.matched_menu(recent.scenes.visualItemRect(row).center())
+    recent.match_menu.hide()
+    recent.match_menu.actions()[0].trigger()
+    editor = opened()
+    editor.aliases.clear()
+    editor.tags.item(1).setCheckState(Qt.CheckState.Unchecked)
+    editor.save_button.click()
+    qtbot.waitUntil(editor.isHidden)
+    assert performer_data["7"]["alias_list"] == performer_data["7"]["tags"] == []
+    assert sum(q == api.UPDATE_PERFORMER for _, _, q, _ in requests) == 2
+    assert tag.search.text() == '"Taylor"'
+    window.history.prepare_path_actions({"/media/Sam A Taylor.mp4": "Video"})
+    choices = window.history.edit_performer_menu.actions()
+    assert {a.data()["id"] for a in choices} == {"7", "82"}
+    next(a for a in choices if a.data()["id"] == "82").trigger()
+    editor = opened()
+    assert editor.name.text() == "Sam A"
+    editor.reject()
+    window.tabs.setCurrentWidget(tag)
+    tag.picker_menu(tag.picker.rect().center())
+    tag.picker_context.actions()[-1].trigger()
+    tag.picker_context.hide()
+    editor = opened()
+    assert editor.name.text() == "Taylor" and not editor.aliases.toPlainText()
+    editor.reject()
+    window.tabs.setCurrentWidget(page)
+    monkeypatch.setattr(page.menu, "popup", Mock())
+    page.context_menu(page.grid.visualItemRect(page.grid.currentItem()).center())
+    page.menu.actions()[-1].trigger()
+    editor = opened()
+    assert editor.name.text() == "Taylor"
+    editor.reject()
+    assert len([q for _, _, q, _ in requests if q == api.UPDATE_PERFORMER]) == 2
+    window.tabs.setCurrentWidget(recent)
+    recent.search_button.click()
+    qtbot.waitUntil(recent.progress.isHidden)
+    assert any(
+        q == api.UNTAGGED_SCENES and v["q"] == '"Taylor"' for _, _, q, v in requests
+    )
+    for view in pages:
+        view.close_button.click()
+    assert window.performer_pages == [original]
+    qtbot.waitUntil(lambda: not window.client.network.findChildren(QNetworkReply))

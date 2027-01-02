@@ -23,7 +23,7 @@ query Performers($q: String!, $page: Int!, $sort: String, $direction: SortDirect
     q: $q, page: $page, per_page: 40, sort: $sort, direction: $direction
   }) {
     count
-    performers { id name disambiguation alias_list image_path }
+    performers { id name disambiguation alias_list image_path tags { id name } }
   }
 }
 """
@@ -35,6 +35,19 @@ query RecentPerformers($ids: [ID!]!, $counts: Boolean!) {
       scene_count @include(if: $counts)
       image_count @include(if: $counts)
     }
+  }
+}
+"""
+EDIT_PERFORMER = """
+query EditPerformer($id: ID!) {
+  findPerformer(id: $id) { id name alias_list tags { id } }
+  findTags(filter: {per_page: -1, sort: "name"}) { tags { id name } }
+}
+"""
+UPDATE_PERFORMER = """
+mutation UpdatePerformer($input: PerformerUpdateInput!) {
+  performerUpdate(input: $input) {
+    id name disambiguation alias_list image_path tags { id name }
   }
 }
 """
@@ -65,7 +78,7 @@ query UntaggedScenes($q: String!, $performer: ID!, $page: Int!) {
       created_at
       files { path }
       tags { name }
-      performers { id name disambiguation }
+      performers { id name disambiguation alias_list }
     }
   }
 }

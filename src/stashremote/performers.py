@@ -23,12 +23,16 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QCompleter,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSpinBox,
@@ -82,13 +86,112 @@ def scene_search(performer):
     return " OR ".join(f'"{name}"' for name in names)
 
 
+def launch_performer(host, uid):
+    base = host.instances.currentText().rstrip("/")
+    QDesktopServices.openUrl(QUrl(f"{base}/performers/{uid}"))
+
+
+class PerformerEditor(QDialog):
+    def __init__(self, host, uid):
+        super().__init__(host)
+        self.setWindowTitle("Edit Performer")
+        self.finished.connect(lambda: self.setParent(None))
+        self.host = host
+        self.uid = uid
+        self.url = host.instances.currentText()
+        self.key = host.key
+        self.instance = host.instances.currentData()
+        self.resize(440, 510)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.name = QLineEdit()
+        form.addRow("Name", self.name)
+        self.aliases = QPlainTextEdit()
+        self.aliases.setPlaceholderText("One alias per line")
+        self.aliases.setMaximumHeight(110)
+        form.addRow("Aliases", self.aliases)
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        form.addRow("Tags", self.search)
+        self.tags = QListWidget()
+        layout.addWidget(self.tags)
+        self.search.textChanged.connect(self.filter_tags)
+        button = QDialogButtonBox.StandardButton
+        self.buttons = QDialogButtonBox(button.Save | button.Cancel)
+        layout.addWidget(self.buttons)
+        self.buttons.rejected.connect(self.reject)
+        self.buttons.accepted.connect(self.save)
+        self.save_button = self.buttons.button(button.Save)
+        self.save_button.setEnabled(False)
+        self.name.setEnabled(False)
+        self.aliases.setEnabled(False)
+        self.search.setEnabled(False)
+        host.client.send(
+            self.url, self.key, api.EDIT_PERFORMER, {"id": uid}, self.loaded
+        )
+
+    def loaded(self, data):
+        person = data["findPerformer"]
+        self.name.setText(person["name"])
+        self.aliases.setPlainText("\n".join(person["alias_list"]))
+        assigned = {tag["id"] for tag in person["tags"]}
+        for tag in data["findTags"]["tags"]:
+            item = QListWidgetItem(tag["name"], self.tags)
+            item.setData(Qt.ItemDataRole.UserRole, tag["id"])
+            item.setCheckState(
+                Qt.CheckState.Checked
+                if tag["id"] in assigned
+                else Qt.CheckState.Unchecked
+            )
+        self.name.setEnabled(True)
+        self.aliases.setEnabled(True)
+        self.search.setEnabled(True)
+        self.save_button.setEnabled(True)
+        self.name.textChanged.connect(
+            lambda text: self.save_button.setEnabled(bool(text.strip()))
+        )
+        self.name.setFocus()
+
+    def filter_tags(self, text):
+        for i in range(self.tags.count()):
+            item = self.tags.item(i)
+            item.setHidden(text.casefold() not in item.text().casefold())
+
+    def save(self):
+        self.setEnabled(False)
+        values = {
+            "id": self.uid,
+            "name": self.name.text().strip(),
+            "alias_list": [
+                line.strip()
+                for line in self.aliases.toPlainText().splitlines()
+                if line.strip()
+            ],
+            "tag_ids": [
+                self.tags.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.tags.count())
+                if self.tags.item(i).checkState() == Qt.CheckState.Checked
+            ],
+        }
+
+        def saved(data):
+            self.host.performer_saved(self.instance, data["performerUpdate"])
+            self.accept()
+
+        self.host.client.send(
+            self.url, self.key, api.UPDATE_PERFORMER, {"input": values}, saved
+        )
+
+
 class PerformerMenu(QMenu):
     def __init__(self, parent, host, chosen=None):
         super().__init__(parent)
-        self.host = host
         if chosen is not None:
             self.addAction("Quick Tag Performer", lambda: chosen.emit(self.performer))
-        self.addAction("Open in Browser", self.open_browser)
+        self.addAction(
+            "Open in Browser", lambda: launch_performer(host, self.performer["id"])
+        )
         self.addAction(
             "Copy Name",
             lambda: QApplication.clipboard().setText(self.performer["name"]),
@@ -98,9 +201,7 @@ class PerformerMenu(QMenu):
             lambda: QApplication.clipboard().setText(scene_search(self.performer)),
         )
 
-    def open_browser(self):
-        base = self.host.instances.currentText().rstrip("/")
-        QDesktopServices.openUrl(QUrl(f"{base}/performers/{self.performer['id']}"))
+        self.addAction("Edit Performer", lambda: host.edit_performer(self.performer))
 
     def show_for(self, performer, position):
         self.performer = performer
@@ -113,14 +214,15 @@ PERFORMER_EXISTS = "Performer already exists"
 def set_controls_enabled(page, enabled, *, tagging=False):
     host = page.host
     controls = (
-        host.performers,
+        *host.performer_pages,
         host.recent_dock,
         *(tab for tab in host.quick_tags if not tagging or tab != page),
         page.close_button,
         host.instances,
         host.instances_page,
         host.menuBar(),
-        host.performers.menu,
+        *(view.menu for view in host.performer_pages),
+        host.history.edit_performer_menu,
         host.history.quick_tag_menu,
         host.history.open_performer_menu,
     )
@@ -325,6 +427,14 @@ class Performers(QWidget):
             url, key, api.PERFORMERS, {**self.query, "page": self.page}, receive
         )
 
+    def performer_saved(self, person):
+        for index in range(self.grid.count()):
+            item = self.grid.item(index)
+            if item.data(Qt.ItemDataRole.UserRole)["id"] == person["id"]:
+                item.setData(Qt.ItemDataRole.UserRole, person)
+                item.setText(performer_label(person))
+                item.setToolTip(item.text())
+
     def show_image(self, serial, item, data):
         if serial == self.serial:
             image = QPixmap()
@@ -363,6 +473,8 @@ class QuickTagScenes(QWidget):
         self.queued = False
         self.lookup_serial = 0
         self.performer = None
+        self.searches = []
+        self.search_edits = {}
         layout = QVBoxLayout(self)
         self.query_panel = QWidget()
         query_layout = QVBoxLayout(self.query_panel)
@@ -429,6 +541,9 @@ class QuickTagScenes(QWidget):
         for column, width in enumerate((380, 180, 200, 200)):
             header.resizeSection(column, width)
         if recent:
+            self.scenes.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.match_menu = QMenu(self.scenes)
+            self.scenes.customContextMenuRequested.connect(self.matched_menu)
             header.moveSection(4, 1)
             header.resizeSection(4, 200)
         header.setSortIndicator(1, Qt.SortOrder.DescendingOrder)
@@ -454,6 +569,8 @@ class QuickTagScenes(QWidget):
     def setup_picker(self, layout):
         self.picker = PerformerPicker()
         self.picker.clicked.connect(self.show_recent)
+        self.picker.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.picker.customContextMenuRequested.connect(self.picker_menu)
         self.picker.setPlaceholderText("Search performers")
         self.picker.setClearButtonEnabled(True)
         picker_row = QHBoxLayout()
@@ -479,6 +596,25 @@ class QuickTagScenes(QWidget):
         self.delay.timeout.connect(self.lookup)
         self.picker.textEdited.connect(self.edit_performer)
 
+    def picker_menu(self, point):
+        menu = self.picker_context = self.picker.createStandardContextMenu()
+        if self.performer:
+            menu.addAction(
+                "Edit Performer", lambda: self.host.edit_performer(self.performer)
+            )
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.popup(self.picker.mapToGlobal(point))
+
+    def matched_menu(self, point):
+        item = self.scenes.itemAt(point)
+        if item:
+            person = next(p for p, _ in self.searches if p["id"] == item.pair[1])
+            self.match_menu.clear()
+            self.match_menu.addAction(
+                "Edit Performer", lambda: self.host.edit_performer(person)
+            )
+            self.match_menu.popup(self.scenes.viewport().mapToGlobal(point))
+
     def open_performers(self):
         page = self.host.performers
         page.search.setText(self.picker.text())
@@ -491,7 +627,7 @@ class QuickTagScenes(QWidget):
             and event.button() == Qt.MouseButton.RightButton
         ):
             index = self.completer.popup().indexAt(event.position().toPoint())
-            if index.isValid() and index.row() < self.recent_count:
+            if index.isValid():
                 self.recent_menu.show_for(
                     self.matches[index.row()], event.globalPosition().toPoint()
                 )
@@ -542,7 +678,6 @@ class QuickTagScenes(QWidget):
     def show_matches(self, recent, live=()):
         self.live_matches = live
         matches = {p["id"]: p for p in recent}
-        self.recent_count = len(matches)
         matches.update((p["id"], p) for p in live)
         self.matches = list(matches.values())
         self.names.setStringList([performer_label(p) for p in self.matches])
@@ -610,6 +745,42 @@ class QuickTagScenes(QWidget):
         self.search.setCursorPosition(0)
         self.refresh()
         self.performer_changed.emit()
+
+    def performer_saved(self, person):
+        uid = person["id"]
+        if self.loading is not None:
+            self.search_edits[uid] = person
+        if not self.recent:
+            if self.performer and self.performer["id"] == uid:
+                if self.search.text() == scene_search(self.performer):
+                    with QSignalBlocker(self.search):
+                        self.search.setText(scene_search(person))
+                self.performer = person
+                self.picker.setText(performer_label(person))
+            self.matches = [person if p["id"] == uid else p for p in self.matches]
+            self.live_matches = [
+                person if p["id"] == uid else p for p in self.live_matches
+            ]
+            self.names.setStringList([performer_label(p) for p in self.matches])
+        self.searches = [(person if p["id"] == uid else p, q) for p, q in self.searches]
+        self.update_scene_people(person)
+
+    def update_scene_people(self, person):
+        uid = person["id"]
+        rows = [
+            self.scenes.topLevelItem(i) for i in range(self.scenes.topLevelItemCount())
+        ]
+        for item in rows:
+            if self.recent and item.pair[1] == uid:
+                item.setText(4, performer_label(person))
+                item.setToolTip(4, item.text(4))
+            if any(p["id"] == uid for p in item.performers):
+                item.performers = [
+                    person if p["id"] == uid else p for p in item.performers
+                ]
+                names = [performer_label(p) for p in item.performers]
+                item.setText(3, list_summary(names))
+                item.setToolTip(3, "\n".join(names))
 
     def schedule(self):
         if self.auto_search.isChecked():
@@ -737,6 +908,8 @@ class QuickTagScenes(QWidget):
 
     def finish_search(self):
         self.loading = None
+        for person in self.search_edits.values():
+            self.update_scene_people(person)
         self.search_button.setText("Search")
         self.update_title()
         self.progress.hide()
@@ -765,6 +938,7 @@ class QuickTagScenes(QWidget):
                 return
         else:
             self.searches = [(self.performer, self.search.text())]
+        self.search_edits = {}
         self.seen_pairs = set()
         self.loading = self.serial
         self.search_button.setText("Stop")
